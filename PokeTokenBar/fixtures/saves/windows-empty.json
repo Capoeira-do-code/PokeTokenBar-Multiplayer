@@ -1,0 +1,27 @@
+{
+  "companion": {
+    "hatched": false,
+    "path": [],
+    "stage": 0,
+    "shiny": false,
+    "nature": "Hardy",
+    "rarity": "Common",
+    "anchor": 0,
+    "bonus": 0,
+    "born_at": "",
+    "egg_floor": [
+      "Rare",
+      "Very Rare",
+      "Legendary"
+    ]
+  },
+  "pokedex": {},
+  "catch_log": [],
+  "candies": 0,
+  "mints": 0,
+  "shiny_charms": 0,
+  "spent": 0,
+  "currency_anchor": 0,
+  "started_at": "2026-08-21T00:00:00+00:00",
+  "credited_blocks": []
+}

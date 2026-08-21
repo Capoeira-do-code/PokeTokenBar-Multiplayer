@@ -1,0 +1,99 @@
+{
+  "format": "poketokenbar.save",
+  "schema": 1,
+  "appVersion": "1.9.0",
+  "exportedAt": "2026-08-21T09:15:00Z",
+  "sourceDevice": "Roberto's MacBook Pro",
+  "state": {
+    "installBaselineSet": true,
+    "usedSinceInstall": 4200000000,
+    "spentTokens": 1100000000,
+    "eggUsage": 0,
+    "eggTier": null,
+    "pendingHatchID": null,
+    "claimedTodayTokensByProvider": {
+      "claude": 120000000,
+      "codex": 30000000
+    },
+    "lastDate": "2026-08-20",
+    "active": {
+      "baseID": 133,
+      "pathIDs": [
+        133,
+        196
+      ],
+      "plannedPathIDs": [
+        133,
+        196
+      ],
+      "stageIndex": 1,
+      "usedAtStage": 322500000,
+      "rarity": "uncommon",
+      "totalForms": 2,
+      "isShiny": true,
+      "nature": "modest",
+      "dittoRevealed": false
+    },
+    "representativeSpeciesID": 149,
+    "dex": [
+      {
+        "id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+        "baseID": 147,
+        "finalID": 149,
+        "chainOrder": [
+          147,
+          148,
+          149
+        ],
+        "rarity": "rare",
+        "caughtAt": "2025-06-15T15:06:40Z",
+        "isShiny": true,
+        "nature": "adamant",
+        "names": [
+          147,
+          {
+            "en": "Dratini",
+            "ko": "미뇽"
+          },
+          148,
+          {
+            "en": "Dragonair"
+          },
+          149,
+          {
+            "en": "Dragonite",
+            "ja": "カイリュー"
+          }
+        ]
+      },
+      {
+        "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        "baseID": 172,
+        "finalID": 26,
+        "chainOrder": [
+          172,
+          25,
+          26
+        ],
+        "rarity": "common",
+        "caughtAt": "2025-07-08T18:40:00Z",
+        "isShiny": false,
+        "nature": "jolly"
+      }
+    ],
+    "collectedFinals": [
+      "147:149",
+      "172:26"
+    ],
+    "language": "ko",
+    "inventory": {
+      "rareCandy": 3,
+      "mint": 1,
+      "shinyCharm": 1
+    },
+    "candyGrantTier": {
+      "claude:weekly:2026-W34": 1
+    },
+    "candyFeatureSeeded": true
+  }
+}

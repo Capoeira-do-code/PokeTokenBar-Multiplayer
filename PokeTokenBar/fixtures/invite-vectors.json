@@ -1,0 +1,30 @@
+{
+  "cases": [
+    {
+      "code": "PTB1-cf6ZM-6LTX3-tTtMF-GB2qB-kyXVa-u1eHx-bvVAP-62HFE-wV2N9-Ntc6r-Lyup8-tHbun-QDaeJ-cSrSQ-ZY2ho-ZA98U-Nf8ih-bY4V9-P66DR-aP5ua-y2zUx-LPfxt-AXTZV-mqCNs-qQCyL-6TQqo-hhjHU-i37f5-wVLUw-QbRNY-9Df85-LgXUi-M2Qx",
+      "fields": {
+        "kind": 1,
+        "protocolVersion": 1,
+        "sessionId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+        "hostPublicKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "inviteSecretHex": "abababababababababababababababab",
+        "expiresAt": 1800000000,
+        "endpoint": "https://calm-forest-1234.trycloudflare.com",
+        "profileId": null
+      }
+    },
+    {
+      "code": "PTBSYNC1-2qicW-Gq7Ms-6neXq-8tFNi-pGYm5-Lub6d-ag3R7-f1WFL-fLAqo-awuYA-bdLpJ-VBEGG-d4rA2-Bh8LC-Zrhha-g56Ti-V6vNp-3L7iK-fY4ZZ-hL81L-Qv7YY-KKuDi-SMQS3-i3geM-Zdcpr-SiahQ-G5gtW-ti1jL-HXu9v-kLsYq-PQm1f-ibBAp-Te",
+      "fields": {
+        "kind": 2,
+        "protocolVersion": 1,
+        "sessionId": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+        "hostPublicKeyHex": "0707070707070707070707070707070707070707070707070707070707070707",
+        "inviteSecretHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+        "expiresAt": 1800000600,
+        "endpoint": "tcp://192.168.1.44:52431",
+        "profileId": "1c2f3a4b-5c6d-4e8f-9a0b-1c2d3e4f5a6b"
+      }
+    }
+  ]
+}

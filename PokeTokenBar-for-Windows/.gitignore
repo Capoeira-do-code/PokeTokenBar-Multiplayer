@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build and test output
+build/
+dist/
+*.spec
+.pytest_cache/
+
+# Local artwork overrides (fetched at runtime by default)
+poketokenbar/assets/

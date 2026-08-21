@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "namespace": "ptb.event.v1",
+      "name": "device-a:1",
+      "uuid": "edcd628e-7477-82d8-b005-ee7cc2e6b2aa"
+    },
+    {
+      "namespace": "ptb.event.v1",
+      "name": "device-a:2",
+      "uuid": "3e93eca7-9dae-8fc9-91b3-e4ab847219fb"
+    },
+    {
+      "namespace": "ptb.pokemon.v1",
+      "name": "profile:0:2026-01-01T00:00:00Z",
+      "uuid": "4e5174be-f757-86eb-8bee-acb50a0072ea"
+    },
+    {
+      "namespace": "ptb.usage.v1",
+      "name": "claude|msg_123|req_456",
+      "uuid": "28aa3c18-ac87-8209-b100-be896cebebf9"
+    },
+    {
+      "namespace": "ptb.test",
+      "name": "",
+      "uuid": "2f59e6f2-e306-8f99-9673-b7b377e2c12c"
+    },
+    {
+      "namespace": "",
+      "name": "ünïcödé",
+      "uuid": "216b3f8a-1487-8a2e-ae78-9e34b4553e04"
+    }
+  ]
+}

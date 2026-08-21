@@ -1,0 +1,75 @@
+{
+  "companion": {
+    "hatched": true,
+    "path": [
+      252,
+      253,
+      254
+    ],
+    "stage": 1,
+    "shiny": false,
+    "nature": "Timid",
+    "rarity": "Very Rare",
+    "anchor": 3000000000,
+    "bonus": 0,
+    "born_at": "2026-08-01T12:00:00+00:00",
+    "egg_floor": null
+  },
+  "pokedex": {
+    "147": {
+      "shiny": true,
+      "count": 1
+    },
+    "148": {
+      "shiny": true,
+      "count": 1
+    },
+    "149": {
+      "shiny": true,
+      "count": 1
+    },
+    "252": {
+      "shiny": false,
+      "count": 1
+    },
+    "253": {
+      "shiny": false,
+      "count": 1
+    }
+  },
+  "catch_log": [
+    {
+      "line": [
+        147,
+        148,
+        149
+      ],
+      "final": 149,
+      "shiny": true,
+      "nature": "Adamant",
+      "rarity": "Rare",
+      "caught_at": "2026-07-15T08:30:00+00:00"
+    },
+    {
+      "line": [
+        4,
+        5,
+        6
+      ],
+      "final": 6,
+      "shiny": false,
+      "nature": "Brave",
+      "rarity": "Uncommon",
+      "caught_at": "2026-06-02T19:05:00+00:00"
+    }
+  ],
+  "candies": 5,
+  "mints": 2,
+  "shiny_charms": 1,
+  "spent": 640000000,
+  "currency_anchor": 1000000000,
+  "started_at": "2026-05-01T00:00:00+00:00",
+  "credited_blocks": [
+    "2026-08-20T10:00:00+00:00"
+  ]
+}

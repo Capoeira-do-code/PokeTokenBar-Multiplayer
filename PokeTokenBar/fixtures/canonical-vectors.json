@@ -1,0 +1,110 @@
+{
+  "tag": "ptb.test",
+  "cases": [
+    {
+      "value": {},
+      "encoded": "{}",
+      "sha256": "6e8c89bc5d330fa7c52ad3f37e5fe80671787013b9d7d15374a5b8d48036e780"
+    },
+    {
+      "value": [],
+      "encoded": "[]",
+      "sha256": "85925cdc786ee7993730379e7bbe88a4738285d19fac72c6c23bd8e82d58e855"
+    },
+    {
+      "value": {
+        "a": 1,
+        "b": 2
+      },
+      "encoded": "{\"a\":1,\"b\":2}",
+      "sha256": "5c93c5afc58fdeb117c826c864ba7d230a9e0de6cc18e3c346f2203bbb810cb0"
+    },
+    {
+      "value": {
+        "b": 2,
+        "a": 1
+      },
+      "encoded": "{\"a\":1,\"b\":2}",
+      "sha256": "5c93c5afc58fdeb117c826c864ba7d230a9e0de6cc18e3c346f2203bbb810cb0"
+    },
+    {
+      "value": {
+        "z": null,
+        "y": true,
+        "x": false
+      },
+      "encoded": "{\"x\":false,\"y\":true,\"z\":null}",
+      "sha256": "aa313b7cc98b173f269c3ea3de5d4431aeab85204a83c61eac8dd35befca99d6"
+    },
+    {
+      "value": {
+        "nested": {
+          "deep": [
+            1,
+            [
+              2,
+              [
+                3
+              ]
+            ]
+          ]
+        }
+      },
+      "encoded": "{\"nested\":{\"deep\":[1,[2,[3]]]}}",
+      "sha256": "6420a1528e46e7a6fd67b216f362ea0f87bc7fa8cf22335c0cd6f8d92fec80fc"
+    },
+    {
+      "value": {
+        "neg": -42,
+        "zero": 0,
+        "big": 9007199254740993
+      },
+      "encoded": "{\"big\":9007199254740993,\"neg\":-42,\"zero\":0}",
+      "sha256": "ac6aa27ce2554ca8f1d1e55be14e8b4c454bb668fe17b90a859e9b4e102f179b"
+    },
+    {
+      "value": {
+        "unicode": "포켓몬 ✨ ポケモン"
+      },
+      "encoded": "{\"unicode\":\"포켓몬 ✨ ポケモン\"}",
+      "sha256": "bf6b80263f98823c51079b129251bd141ab35f4a85537e2c479d4c61345aa1d1"
+    },
+    {
+      "value": {
+        "escapes": "quote \" backslash \\ tab \t newline \n"
+      },
+      "encoded": "{\"escapes\":\"quote \\\" backslash \\\\ tab \\u0009 newline \\u000a\"}",
+      "sha256": "33e2e863b329f385dd0dc5affab674d8bbd5aeb6bb5425955151721101edd188"
+    },
+    {
+      "value": {
+        "é": 1,
+        "z": 2,
+        "a": 3
+      },
+      "encoded": "{\"a\":3,\"z\":2,\"é\":1}",
+      "sha256": "158f9e6f99e0abf9d695880c08422d90cb120730fee3b4ed2d77aef96ab09cad"
+    },
+    {
+      "value": {
+        "": "empty key"
+      },
+      "encoded": "{\"\":\"empty key\"}",
+      "sha256": "37eba57b9658f8daf16d28b079ad4dfba41fddf429b7c46a57635193993f5abf"
+    },
+    {
+      "value": [
+        {
+          "k": [
+            true,
+            false,
+            null
+          ]
+        },
+        0
+      ],
+      "encoded": "[{\"k\":[true,false,null]},0]",
+      "sha256": "c1d728ed15c2e2a82d7e264db8f49ae86c2b1a88ce6dacb2c3259c1f9ed1586b"
+    }
+  ]
+}

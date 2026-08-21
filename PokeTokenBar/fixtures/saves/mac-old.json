@@ -1,0 +1,25 @@
+{
+  "usedSinceInstall": 900000000,
+  "spentTokens": 0,
+  "eggUsage": 2500000,
+  "claimedTodayTokens": 44000000,
+  "lastDate": "2025-11-02",
+  "active": null,
+  "dex": [
+    {
+      "baseID": 1,
+      "finalID": 3,
+      "chainOrder": [
+        1,
+        2,
+        3
+      ],
+      "rarity": "uncommon"
+    }
+  ],
+  "collectedFinals": [
+    "1:3"
+  ],
+  "language": "en",
+  "inventory": {}
+}

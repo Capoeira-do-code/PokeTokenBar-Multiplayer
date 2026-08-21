@@ -1,0 +1,69 @@
+{
+  "x25519": {
+    "private_a_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "private_b_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "public_a_hex": "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f",
+    "public_b_hex": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254",
+    "shared_hex": "9663aa1da97e848a914a436d04163dfbb89178f107f1b5b77ed3854203382854"
+  },
+  "hkdf": [
+    {
+      "secret_hex": "9663aa1da97e848a914a436d04163dfbb89178f107f1b5b77ed3854203382854",
+      "salt_hex": "3f2504e04f8941d39a0c0305e82c3301abababababababababababababababab",
+      "info": "poketokenbar/trade/v1",
+      "length": 64,
+      "okm_hex": "29cb2389a881c27892497462d2ce8545f0ea2b9eb984503a39ea819ab413e3a26871aec7e1de8f4ec13d14998c48321b96a79d8f75cfa8fe7df12e3a9568ef7a"
+    },
+    {
+      "secret_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "salt_hex": "",
+      "info": "",
+      "length": 32,
+      "okm_hex": "df7204546f1bee78b85324a7898ca119b387e01386d1aef037781d4a8a036aee"
+    }
+  ],
+  "session_keys": {
+    "session_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+    "invite_secret_hex": "abababababababababababababababab",
+    "purpose": "trade",
+    "protocol_version": 1,
+    "initiator_to_responder_hex": "29cb2389a881c27892497462d2ce8545f0ea2b9eb984503a39ea819ab413e3a2",
+    "responder_to_initiator_hex": "6871aec7e1de8f4ec13d14998c48321b96a79d8f75cfa8fe7df12e3a9568ef7a"
+  },
+  "nonce": [
+    {
+      "sequence": 0,
+      "nonce_hex": "000000000000000000000000"
+    },
+    {
+      "sequence": 1,
+      "nonce_hex": "000000000000000000000001"
+    },
+    {
+      "sequence": 7,
+      "nonce_hex": "000000000000000000000007"
+    },
+    {
+      "sequence": 4294967296,
+      "nonce_hex": "000000000000000100000000"
+    },
+    {
+      "sequence": 18446744073709551615,
+      "nonce_hex": "00000000ffffffffffffffff"
+    }
+  ],
+  "aead": {
+    "key_hex": "29cb2389a881c27892497462d2ce8545f0ea2b9eb984503a39ea819ab413e3a2",
+    "sequence": 7,
+    "aad_utf8": "header-bytes",
+    "plaintext_utf8": "the quick brown fox",
+    "ciphertext_hex": "dfb2153a4e7c842fbc6fa72089f41b086f0ccf8b784246861e542c92eaa271aefc7eae"
+  },
+  "ed25519": {
+    "private_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "public_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "message_utf8": "poketokenbar device challenge",
+    "signature_hex": "26b25e2e3c79bdf1625ba94523d0c14928eba355af15613fdd3314f8b302382336141eaabcefa09e63d0e85377291af3e0499a8c7fe9d990ffac43f4e0ebb10b",
+    "signature_is_deterministic": false
+  }
+}

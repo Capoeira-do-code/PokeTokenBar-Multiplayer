@@ -1,0 +1,48 @@
+{
+  "companion": {
+    "hatched": false,
+    "path": [],
+    "stage": 0,
+    "shiny": false,
+    "nature": "Hardy",
+    "rarity": "Common",
+    "anchor": 500000000,
+    "bonus": 0,
+    "born_at": ""
+  },
+  "pokedex": {
+    "25": {
+      "shiny": false,
+      "count": 2
+    }
+  },
+  "catch_log": [
+    {
+      "line": [
+        172,
+        25
+      ],
+      "final": 25,
+      "shiny": false,
+      "nature": "Naive",
+      "rarity": "Common",
+      "caught_at": "2026-01-01T00:00:00+00:00"
+    },
+    {
+      "line": [
+        172,
+        25
+      ],
+      "final": 25,
+      "shiny": false,
+      "nature": "Naive",
+      "rarity": "Common",
+      "caught_at": "2026-01-01T00:00:00+00:00"
+    }
+  ],
+  "candies": 0,
+  "mints": 0,
+  "shiny_charms": 0,
+  "spent": 0,
+  "currency_anchor": 500000000
+}
