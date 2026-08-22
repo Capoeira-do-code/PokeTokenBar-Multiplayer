@@ -14,6 +14,13 @@ Peers exchange only display name, platform, tradeable collection, available
 Rare Candy/Mints/Shiny Charms, and spendable game-token balance. A capability
 flag keeps Pokémon/token-only trades compatible with older v1 builds. Each
 offer update clears both locks and confirmations.
+
+Offer editing is live: selecting or removing a Pokemon, changing an item
+quantity, or editing game tokens publishes a debounced `PROPOSAL_UPDATE` to the
+other trainer. Lock flushes the current draft first. Authenticated `PING`/`PONG`
+frames keep review sessions alive, and closing an active trade requires
+confirmation and sends `ABORT` before the transport is removed.
+
 Commit uses two phases:
 
 1. Reserve offered UUIDs, game tokens and item quantities and persist the journal.

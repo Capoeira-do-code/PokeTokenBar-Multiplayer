@@ -22,6 +22,25 @@ final class TradeWindowRouter {
 }
 
 @MainActor
+final class TradeWindowCloseDelegate: NSObject, NSWindowDelegate {
+    var shouldConfirm: () -> Bool = { false }
+    var cancelTrade: () -> Void = {}
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard shouldConfirm() else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Cancel this trade?"
+        alert.informativeText = "Closing this window will cancel the trade for both trainers. Nothing will be exchanged."
+        alert.addButton(withTitle: "Cancel Trade and Close")
+        alert.addButton(withTitle: "Stay in Trade")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        cancelTrade()
+        return true
+    }
+}
+
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
@@ -36,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let navigation = PopoverNavigation()
     private let tradeWindowRouter = TradeWindowRouter()
     private var tradeWindow: NSWindow?
+    private var tradeWindowCloseDelegate: TradeWindowCloseDelegate?
 
     // 메뉴바 캐릭터 애니메이션 — 단일 타이머로 프레임 순환.
     // 프레임 = 이미 22px 로 합성된 이미지 + delay. egg/static 은 2프레임 bob, animated 는 GIF 실제 프레임.
@@ -416,6 +436,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.contentViewController = controller
         window.minSize = NSSize(width: 700, height: 600)
         window.isReleasedWhenClosed = false
+        let closeDelegate = TradeWindowCloseDelegate()
+        closeDelegate.shouldConfirm = { [weak trade] in
+            guard let trade else { return false }
+            return trade.isActive && !trade.committed
+        }
+        closeDelegate.cancelTrade = { [weak trade] in trade?.cancel() }
+        window.delegate = closeDelegate
+        tradeWindowCloseDelegate = closeDelegate
         window.setFrameAutosaveName("PokeTokenBarTradeWindow")
         window.center()
         tradeWindow = window

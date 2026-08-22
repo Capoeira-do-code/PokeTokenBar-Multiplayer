@@ -16,6 +16,7 @@ struct MultiplayerView: View {
     @State private var selectedPokemon: Set<UUID> = []
     @State private var selectedItems: [ItemKind: Int] = [:]
     @State private var owned: [TradePokemon] = []
+    @State private var liveOfferTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,6 +35,11 @@ struct MultiplayerView: View {
         .onChange(of: trade.committed) { _, committed in
             if committed { reloadOwned() }
         }
+        .onChange(of: selectedPokemon) { _, _ in scheduleLiveOffer() }
+        .onChange(of: selectedItems) { _, _ in scheduleLiveOffer() }
+        .onChange(of: tokenText) { _, _ in scheduleLiveOffer() }
+        .onChange(of: trade.peerName) { _, _ in scheduleLiveOffer() }
+        .onDisappear { liveOfferTask?.cancel() }
     }
 
     private var header: some View {
@@ -163,8 +169,19 @@ struct MultiplayerView: View {
 
     private var peerCollectionPreview: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("\(trade.peerName.uppercased())'S POKÉMON · preview")
+            Text("\(trade.peerName.uppercased())'S POKÉMON · live selection")
                 .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            HStack(spacing: 5) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .foregroundStyle(.green)
+                Text("Selections appear here in real time")
+                Spacer()
+            }
+            .font(.caption2)
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
             if trade.peerCollection.isEmpty {
                 Text("No tradeable Pokémon")
                     .font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
@@ -209,13 +226,10 @@ struct MultiplayerView: View {
             Text("of \(TokenFormatter.grouped((try? multiplayer.spendableTokens()) ?? 0))")
                 .font(.caption2).foregroundStyle(.secondary)
             Spacer()
-            Button("1 · Update Exact Offer") {
-                trade.updateOffer(pokemon: Array(selectedPokemon),
-                                  tokens: Int(tokenText.filter(\.isNumber)) ?? 0,
-                                  items: selectedItemOffer)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(trade.selfLocked)
+            Label("Offer updates live", systemImage: "dot.radiowaves.left.and.right")
+                .font(.caption.weight(.semibold)).foregroundStyle(.green)
+            Button("Sync now", action: publishLiveOffer)
+                .disabled(trade.selfLocked || trade.peerName.isEmpty)
         }
         .controlSize(.small)
     }
@@ -268,7 +282,7 @@ struct MultiplayerView: View {
                 if trade.selfLocked {
                     Button("Unlock Offer") { trade.unlockOffer() }
                 } else {
-                    Button("2 · Lock Exact Offer") { trade.lockOffer() }
+                    Button("2 · Lock Exact Offer", action: lockDraftOffer)
                         .disabled(trade.peerName.isEmpty || trade.selfOffer.isEmpty)
                 }
                 Spacer()
@@ -365,6 +379,7 @@ struct MultiplayerView: View {
     }
 
     private func newTrade() {
+        liveOfferTask?.cancel()
         trade.cancel()
         tradeCode = ""
         search = ""
@@ -372,6 +387,34 @@ struct MultiplayerView: View {
         selectedPokemon.removeAll()
         selectedItems.removeAll()
         reloadOwned()
+    }
+
+    private func scheduleLiveOffer() {
+        liveOfferTask?.cancel()
+        guard !trade.peerName.isEmpty, !trade.selfLocked, !trade.committed else { return }
+        liveOfferTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            publishLiveOffer()
+        }
+    }
+
+    private func publishLiveOffer() {
+        guard !trade.peerName.isEmpty, !trade.selfLocked, !trade.committed else { return }
+        let tokens = Int(tokenText.filter(\.isNumber)) ?? 0
+        let spendable = (try? multiplayer.spendableTokens()) ?? 0
+        guard tokens <= spendable else { return }
+        trade.updateOffer(
+            pokemon: Array(selectedPokemon), tokens: tokens,
+            items: trade.peerSupportsItems ? selectedItemOffer : PortableInventory())
+    }
+
+    private func lockDraftOffer() {
+        liveOfferTask?.cancel()
+        let tokens = Int(tokenText.filter(\.isNumber)) ?? 0
+        trade.lockOffer(
+            pokemon: Array(selectedPokemon), tokens: tokens,
+            items: trade.peerSupportsItems ? selectedItemOffer : PortableInventory())
     }
 
     private func copy(_ value: String) {
@@ -394,7 +437,7 @@ struct MultiplayerView: View {
                     .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                 Spacer()
                 Text(trade.peerSupportsItems
-                     ? "Peer available: \(itemSummary(trade.peerInventory))"
+                     ? "Selected now: \(itemSummary(trade.peerOffer.items)) · available: \(itemSummary(trade.peerInventory))"
                      : "Waiting for item-trade support from peer")
                     .font(.caption2).foregroundStyle(.secondary)
             }
@@ -456,6 +499,7 @@ struct SyncSettingsView: View {
     @State private var syncCode = ""
     @State private var trainerName = ""
     @State private var peerNames: [UUID: String] = [:]
+    @State private var showingConflictChoice = false
 
     var body: some View {
         @Bindable var sync = sync
@@ -504,9 +548,17 @@ struct SyncSettingsView: View {
             Toggle("Automatically sync with trusted local devices",
                    isOn: $sync.autoLocalSync).font(.caption)
 
+            HStack(spacing: 7) {
+                syncStep("1", "Connect", done: !sync.peerName.isEmpty)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                syncStep("2", "Review", done: sync.preview != nil)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                syncStep("3", "Approve on both", done: sync.selfApproved && sync.peerApproved)
+            }
+
             HStack {
-                Button("Host on LAN") { sync.hostLAN() }
-                Button("Host on Internet") { sync.hostInternet() }
+                Button("1 · Host on LAN") { sync.hostLAN() }
+                Button("1 · Host on Internet") { sync.hostInternet() }
                 Button("Cancel") { sync.cancel() }.disabled(sync.status == "Idle")
             }
             .controlSize(.small)
@@ -515,7 +567,7 @@ struct SyncSettingsView: View {
                 TextField("PTBSYNC1-…", text: $syncCode)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.caption, design: .monospaced))
-                Button("Connect") { sync.join(code: syncCode) }
+                Button("1 · Connect") { sync.join(code: syncCode) }
             }
             .controlSize(.small)
 
@@ -543,10 +595,16 @@ struct SyncSettingsView: View {
                 .font(.caption)
                 if sync.awaitingApproval {
                     HStack {
-                        Button("Apply Sync") { sync.approve() }
+                        Button("3 · Keep Safe Combined Save", action: requestSyncApproval)
                             .buttonStyle(.borderedProminent)
                         Button("Cancel") { sync.cancel() }
                     }
+                } else if sync.selfApproved && !sync.committed {
+                    Label(sync.peerApproved
+                          ? "Both devices approved; committing…"
+                          : "This device approved · approve on \(sync.peerName) too",
+                          systemImage: "hourglass")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.orange)
                 }
             }
             if sync.committed {
@@ -593,6 +651,36 @@ struct SyncSettingsView: View {
             peerNames = Dictionary(uniqueKeysWithValues:
                 multiplayer.deviceRecords.map { ($0.deviceID, $0.displayName) })
         }
+        .confirmationDialog(
+            "Choose which save to keep",
+            isPresented: $showingConflictChoice,
+            titleVisibility: .visible
+        ) {
+            Button("Keep Safe Combined Save") { sync.approve() }
+            Button("Keep This Mac Save (Cancel Sync)", role: .destructive) {
+                sync.cancel()
+            }
+            Button("Review Again", role: .cancel) {}
+        } message: {
+            Text("Both devices changed the game. The combined save preserves valid progress from both. Keeping this Mac unchanged cancels the sync and changes neither save.")
+        }
+    }
+
+    private func requestSyncApproval() {
+        if let preview = sync.preview, !preview.isTrivial {
+            showingConflictChoice = true
+        } else {
+            sync.approve()
+        }
+    }
+
+    private func syncStep(_ number: String, _ title: String, done: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: done ? "checkmark.circle.fill" : "\(number).circle")
+            Text(title)
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(done ? Color.green : Color.secondary)
     }
 
     private func copy(_ value: String) {

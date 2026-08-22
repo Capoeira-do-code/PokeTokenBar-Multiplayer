@@ -3,10 +3,48 @@ import Observation
 import PokeTokenBarKit
 import Darwin
 
+/// Secure-channel sequence numbers are minted before an async transport write.
+/// Queue the writes so two UI/network tasks cannot deliver N+1 before N over
+/// the HTTP bridge (separate POST requests may otherwise race one another).
+private actor MacMultiplayerFrameSender {
+    private struct Job {
+        let frames: [Data]
+        let connection: PTBByteConnection
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    private var jobs: [Job] = []
+    private var draining = false
+
+    func send(_ frames: [Data], to connection: PTBByteConnection) async throws {
+        guard !frames.isEmpty else { return }
+        try await withCheckedThrowingContinuation { continuation in
+            jobs.append(Job(frames: frames, connection: connection,
+                            continuation: continuation))
+            guard !draining else { return }
+            draining = true
+            Task { await drain() }
+        }
+    }
+
+    private func drain() async {
+        while !jobs.isEmpty {
+            let job = jobs.removeFirst()
+            do {
+                for frame in job.frames { try await job.connection.send(frame) }
+                job.continuation.resume()
+            } catch {
+                job.continuation.resume(throwing: error)
+            }
+        }
+        draining = false
+    }
+}
+
 @MainActor
 @Observable
 final class MacTradeController {
     private let store: MultiplayerStore
+    private let frameSender = MacMultiplayerFrameSender()
     private var driver: TradeDriver?
     private var connection: PTBByteConnection?
     private var listener: PTBTCPListener?
@@ -14,6 +52,7 @@ final class MacTradeController {
     private var tunnel = PTBCloudflaredManager()
     private var sessionTask: Task<Void, Never>?
     private var expiryTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
     private var sessionAllowed: @MainActor () -> Bool = { true }
     private var generation = 0
 
@@ -127,6 +166,7 @@ final class MacTradeController {
                     hostPublicKey: payload.hostPublicKey,
                     inviteSecret: payload.inviteSecret))
                 self.inviteCode = ""
+                self.startHeartbeat(token: token)
                 try await self.readLoop(connection, token: token)
             } catch is CancellationError {
             } catch {
@@ -138,35 +178,51 @@ final class MacTradeController {
     func updateOffer(pokemon: [UUID], tokens: Int,
                      items: PortableInventory = PortableInventory()) {
         perform { driver in
-            guard tokens >= 0, tokens <= (try self.store.spendableTokens()) else {
-                throw MacMultiplayerControllerError.invalidTokenOffer
-            }
-            guard (try self.store.tradeableInventory()).covers(items) else {
-                throw MacMultiplayerControllerError.invalidItemOffer
-            }
-            guard items.isEmpty || driver.peerSupportsItems else {
-                throw MacMultiplayerControllerError.itemTradeUnsupported
-            }
+            let offer = try self.validatedOffer(
+                pokemon: pokemon, tokens: tokens, items: items, driver: driver)
+            guard offer != driver.selfOffer else { return }
             try await self.send(driver.setOffer(
-                pokemon: Array(Set(pokemon)), tokens: tokens, items: items))
+                pokemon: offer.pokemon, tokens: offer.tokens, items: offer.items))
         }
     }
 
     func lockOffer() { perform { try await self.send($0.lock()) } }
+    func lockOffer(pokemon: [UUID], tokens: Int,
+                   items: PortableInventory = PortableInventory()) {
+        perform { driver in
+            let offer = try self.validatedOffer(
+                pokemon: pokemon, tokens: tokens, items: items, driver: driver)
+            if offer != driver.selfOffer {
+                try await self.send(driver.setOffer(
+                    pokemon: offer.pokemon, tokens: offer.tokens, items: offer.items))
+            }
+            try await self.send(driver.lock())
+        }
+    }
     func unlockOffer() { perform { try await self.send($0.unlock()) } }
     func confirm() { perform { try await self.send($0.confirm()) } }
 
     func cancel() {
-        let currentDriver = driver
-        let currentConnection = connection
-        reset()
-        if let currentDriver, let currentConnection {
-            Task {
-                if let frames = try? currentDriver.abortTrade(reason: "cancelled by trainer") {
-                    for frame in frames { try? await currentConnection.send(frame) }
-                }
-                currentConnection.close()
-            }
+        guard let currentDriver = driver, let currentConnection = connection,
+              let frames = try? currentDriver.abortTrade(
+                reason: "cancelled by the other trainer") else {
+            reset()
+            return
+        }
+        generation += 1
+        let cancelToken = generation
+        sessionTask?.cancel(); expiryTask?.cancel(); heartbeatTask?.cancel()
+        sessionTask = nil; expiryTask = nil; heartbeatTask = nil
+        listener?.close(); listener = nil
+        status = "Cancelling trade…"
+        Task { [weak self] in
+            try? await self?.frameSender.send(frames, to: currentConnection)
+            // An HTTP host needs a moment for the peer's next poll to drain the
+            // encrypted ABORT before its public route disappears.
+            if self?.httpHost != nil { try? await Task.sleep(for: .milliseconds(500)) }
+            currentConnection.close()
+            guard let self, self.generation == cancelToken else { return }
+            self.reset()
         }
     }
 
@@ -180,9 +236,27 @@ final class MacTradeController {
             }
             do {
                 try await operation(driver)
+                self.errorMessage = nil
                 self.syncPublished()
             } catch { self.errorMessage = error.localizedDescription }
         }
+    }
+
+    private func validatedOffer(pokemon: [UUID], tokens: Int,
+                                items: PortableInventory,
+                                driver: TradeDriver) throws -> TradeProtocol.Offer {
+        guard tokens >= 0, tokens <= (try store.spendableTokens()) else {
+            throw MacMultiplayerControllerError.invalidTokenOffer
+        }
+        guard (try store.tradeableInventory()).covers(items) else {
+            throw MacMultiplayerControllerError.invalidItemOffer
+        }
+        guard items.isEmpty || driver.peerSupportsItems else {
+            throw MacMultiplayerControllerError.itemTradeUnsupported
+        }
+        return TradeProtocol.Offer(
+            pokemon: Array(Set(pokemon)).sorted { $0.uuidString < $1.uuidString },
+            tokens: tokens, items: items)
     }
 
     private struct HostContext {
@@ -245,7 +319,24 @@ final class MacTradeController {
         try driver?.acceptClientHello(frameBody: hello,
                                       hostPrivateKey: privateKey, inviteSecret: secret)
         status = "Connected"
+        startHeartbeat(token: token)
         try await readLoop(connection, initialBuffer: buffer, token: token)
+    }
+
+    private func startHeartbeat(token: Int) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            while let self, self.generation == token, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Wire.pingInterval))
+                guard self.generation == token, !Task.isCancelled,
+                      let driver = self.driver else { return }
+                do { try await self.send(driver.keepalive()) }
+                catch {
+                    self.fail(error, token: token)
+                    return
+                }
+            }
+        }
     }
 
     private func readLoop(_ connection: PTBByteConnection, initialBuffer: Data = Data(),
@@ -256,6 +347,11 @@ final class MacTradeController {
                 guard let driver else { throw MacMultiplayerControllerError.noSession }
                 try await send(driver.handle(frameBody: body))
                 syncPublished()
+                if driver.session.state == .aborted {
+                    status = "Cancelled by the other trainer"
+                    connection.close()
+                    return
+                }
                 if driver.applied != nil {
                     status = "Trade committed"
                     committed = true
@@ -269,7 +365,7 @@ final class MacTradeController {
 
     private func send(_ frames: [Data]) async throws {
         guard let connection else { throw MacMultiplayerControllerError.noConnection }
-        for frame in frames { try await connection.send(frame) }
+        try await frameSender.send(frames, to: connection)
     }
 
     private func syncPublished() {
@@ -306,6 +402,7 @@ final class MacTradeController {
     private func finishSessionTask(token: Int) {
         guard generation == token else { return }
         sessionTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
         listener?.close()
         listener = nil
         if httpHost == nil {
@@ -324,8 +421,8 @@ final class MacTradeController {
 
     private func reset(clearCode: Bool = true) {
         generation += 1
-        sessionTask?.cancel(); expiryTask?.cancel()
-        sessionTask = nil; expiryTask = nil
+        sessionTask?.cancel(); expiryTask?.cancel(); heartbeatTask?.cancel()
+        sessionTask = nil; expiryTask = nil; heartbeatTask = nil
         connection?.close(); listener?.close(); httpHost?.close(); tunnel.stop()
         connection = nil; listener = nil; httpHost = nil; driver = nil
         status = "Idle"; if clearCode { inviteCode = "" }
@@ -343,6 +440,7 @@ final class MacTradeController {
         errorMessage = error.localizedDescription
         inviteCode = ""
         listener?.close(); httpHost?.close(); tunnel.stop(); connection?.close()
+        heartbeatTask?.cancel(); heartbeatTask = nil
     }
 
     private func stopWithMessage(_ message: String, token: Int) {
@@ -350,6 +448,7 @@ final class MacTradeController {
         generation += 1
         status = "Failed"; errorMessage = message; inviteCode = ""
         sessionTask?.cancel(); connection?.close(); listener?.close(); httpHost?.close(); tunnel.stop()
+        heartbeatTask?.cancel(); heartbeatTask = nil
     }
 
     private func ensureCurrent(_ token: Int) throws {
@@ -405,6 +504,7 @@ final class MacTradeController {
 final class MacSyncController {
     private enum Mode { case idle, lanPairing, remote, trusted }
     private let store: MultiplayerStore
+    private let frameSender = MacMultiplayerFrameSender()
     private var driver: SyncDriver?
     private var connection: PTBByteConnection?
     private var listener: PTBTCPListener?
@@ -412,6 +512,7 @@ final class MacSyncController {
     private var tunnel = PTBCloudflaredManager()
     private var sessionTask: Task<Void, Never>?
     private var expiryTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
     private var trustedServiceTask: Task<Void, Never>?
     private var autoTask: Task<Void, Never>?
     private var trustedListener: PTBTCPListener?
@@ -428,6 +529,8 @@ final class MacSyncController {
     private(set) var peerName = ""
     private(set) var preview: SyncPreview?
     private(set) var awaitingApproval = false
+    private(set) var selfApproved = false
+    private(set) var peerApproved = false
     private(set) var committed = false
     private(set) var reachableTrustedPeers: [PTBDiscoveredPeer] = []
     var autoLocalSync: Bool {
@@ -549,6 +652,7 @@ final class MacSyncController {
                 try await self.send(self.driver!.startAsJoiner(
                     hostPublicKey: payload.hostPublicKey, inviteSecret: payload.inviteSecret))
                 self.inviteCode = ""
+                self.startHeartbeat(token: token)
                 try await self.readLoop(connection, token: token)
             } catch is CancellationError {
             } catch { self.fail(error, token: token) }
@@ -591,6 +695,7 @@ final class MacSyncController {
                 try await self.send(self.driver!.startAsJoiner(
                     hostPublicKey: peer.hostPublicKey,
                     inviteSecret: peer.sessionNonce))
+                self.startHeartbeat(token: token)
                 try await self.readLoop(connection, token: token)
                 connection.close()
                 if self.connection === connection { self.connection = nil }
@@ -643,7 +748,24 @@ final class MacSyncController {
         inviteCode = ""
         try driver?.acceptClientHello(frameBody: hello,
                                       hostPrivateKey: privateKey, inviteSecret: secret)
+        startHeartbeat(token: token)
         try await readLoop(connection, initialBuffer: buffer, token: token)
+    }
+
+    private func startHeartbeat(token: Int) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            while let self, self.generation == token, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Wire.pingInterval))
+                guard self.generation == token, !Task.isCancelled,
+                      let driver = self.driver else { return }
+                do { try await self.send(driver.keepalive()) }
+                catch {
+                    self.fail(error, token: token)
+                    return
+                }
+            }
+        }
     }
 
     private func publishInvite(_ code: String, expiry: Date, token: Int) {
@@ -764,7 +886,7 @@ final class MacSyncController {
 
     private func send(_ frames: [Data]) async throws {
         guard let connection else { throw MacMultiplayerControllerError.noConnection }
-        for frame in frames { try await connection.send(frame) }
+        try await frameSender.send(frames, to: connection)
     }
 
     private func syncPublished() {
@@ -772,6 +894,8 @@ final class MacSyncController {
         peerName = driver.session.peerDisplayName
         preview = driver.preview
         awaitingApproval = driver.awaitingApproval
+        selfApproved = driver.session.selfReady
+        peerApproved = driver.session.peerReady
         committed = driver.committed
         if let last = driver.lastError { errorMessage = last }
         if awaitingApproval { status = "Review and approve the sync preview" }
@@ -799,6 +923,7 @@ final class MacSyncController {
     private func finishSessionTask(token: Int) {
         guard generation == token else { return }
         sessionTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
         mode = .idle
         if httpHost == nil {
             connection?.close()
@@ -819,13 +944,18 @@ final class MacSyncController {
     }
 
     private func reset(clearCode: Bool = true) {
-        generation += 1; sessionTask?.cancel(); expiryTask?.cancel()
-        sessionTask = nil; expiryTask = nil
+        if driver?.journal?.stage == .preview {
+            try? store.setPendingSyncJournal(nil)
+        }
+        generation += 1; sessionTask?.cancel(); expiryTask?.cancel(); heartbeatTask?.cancel()
+        sessionTask = nil; expiryTask = nil; heartbeatTask = nil
         connection?.close(); listener?.close(); httpHost?.close(); tunnel.stop()
+        heartbeatTask?.cancel(); heartbeatTask = nil
         connection = nil; listener = nil; httpHost = nil; driver = nil
         status = "Idle"; if clearCode { inviteCode = "" }
         errorMessage = nil; peerName = ""; preview = nil
-        awaitingApproval = false; committed = false
+        awaitingApproval = false; selfApproved = false; peerApproved = false
+        committed = false
         mode = .idle; peerSaved = false
     }
 
@@ -833,6 +963,7 @@ final class MacSyncController {
         guard generation == token else { return }
         status = "Failed"; errorMessage = error.localizedDescription; inviteCode = ""
         connection?.close(); listener?.close(); httpHost?.close(); tunnel.stop()
+        heartbeatTask?.cancel(); heartbeatTask = nil
     }
 
     private func stopWithMessage(_ message: String, token: Int) {
@@ -840,6 +971,7 @@ final class MacSyncController {
         generation += 1
         status = "Failed"; errorMessage = message; inviteCode = ""
         sessionTask?.cancel(); connection?.close(); listener?.close(); httpHost?.close(); tunnel.stop()
+        heartbeatTask?.cancel(); heartbeatTask = nil
     }
 }
 
@@ -863,7 +995,7 @@ enum MacMultiplayerControllerError: LocalizedError {
         case .itemTradeUnsupported: return "The other trainer needs a newer build to trade items."
         case .noConnection: return "No trainer or device is connected."
         case .noSession: return "The encrypted session is no longer available."
-        case .profileMismatch: return "That device belongs to another profile. Import its save instead."
+        case .profileMismatch: return "These are different game saves. Open Transfer and import the save you want to keep on the other device before pairing sync."
         case .missingPeerIdentity: return "The paired device did not provide a valid identity key."
         }
     }

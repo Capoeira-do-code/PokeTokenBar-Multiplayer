@@ -180,6 +180,17 @@ class TradeDriver:
             out.extend(self._begin_prepare())
         return out
 
+    def keepalive(self) -> list[bytes]:
+        """Return an authenticated heartbeat for an otherwise idle trade."""
+        return [self._send(tp.PING, {})]
+
+    def abort_trade(self, reason: str = "cancelled by trainer") -> list[bytes]:
+        """Tell the peer the user cancelled, then release local reservations."""
+        frames = [self._send(tp.ABORT, {"reason": reason})]
+        self._release()
+        self.session.abort()
+        return frames
+
     # ---- inbound -------------------------------------------------------
 
     def handle(self, frame_body: bytes) -> list[bytes]:
@@ -288,6 +299,7 @@ class TradeDriver:
     def _on_abort(self, payload: dict) -> list[bytes]:
         self.error = payload.get("reason") or "the other trainer cancelled"
         self._release()
+        self.session.abort()
         return []
 
     def _on_error(self, payload: dict) -> list[bytes]:

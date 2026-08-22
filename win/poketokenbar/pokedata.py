@@ -169,6 +169,14 @@ class Pokedex:
         return self._cached(self.item_dir / f"{item_name}.png",
                             f"{ITEM_BASE}/{item_name}.png")
 
+    def cached_item_sprite_path(self, item_name: str) -> Path | None:
+        """Return a cached item sprite without blocking the Tk UI on I/O."""
+        path = self.item_dir / f"{item_name}.png"
+        try:
+            return path if path.is_file() and path.stat().st_size > 0 else None
+        except OSError:
+            return None
+
     def egg_sprite_path(self) -> Path | None:
         """The egg shown before a companion hatches, fetched like any sprite."""
         return self._cached(self.item_dir / "egg.png", EGG_URL)

@@ -128,6 +128,45 @@ def _draw_egg(size: int) -> Image.Image:
     return img
 
 
+def _draw_item_icon(item_key: str, size: int) -> Image.Image:
+    """Built-in item art, so Windows never shows an empty icon offline."""
+    from PIL import ImageDraw
+
+    scale = 4
+    side = max(16, size) * scale
+    image = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    cx, cy = side // 2, side // 2
+    line = max(3, side // 18)
+    if item_key == "rare_candy":
+        radius = side // 5
+        draw.polygon([(cx - radius, cy), (side // 10, side // 4),
+                      (side // 8, side * 3 // 4)], fill="#64d7e7", outline="#17394a")
+        draw.polygon([(cx + radius, cy), (side * 9 // 10, side // 4),
+                      (side * 7 // 8, side * 3 // 4)], fill="#64d7e7", outline="#17394a")
+        draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius),
+                     fill="#f18ab7", outline="#fff2d0", width=line)
+        draw.ellipse((cx - radius // 3, cy - radius // 2,
+                      cx + radius // 5, cy - radius // 8), fill="#ffffff")
+    elif item_key == "mint":
+        draw.ellipse((side // 5, side // 8, side * 4 // 5, side * 7 // 8),
+                     fill="#75d48b", outline="#174f35", width=line)
+        draw.line((side // 3, side * 3 // 4, side * 2 // 3, side // 4),
+                  fill="#ecffe9", width=line)
+        draw.line((cx, cy, side * 2 // 3, cy), fill="#ecffe9", width=line)
+    elif item_key == "shiny_charm":
+        draw.ellipse((side // 9, side // 9, side * 8 // 9, side * 8 // 9),
+                     fill="#f2c84b", outline="#6e4b14", width=line)
+        draw.polygon([(cx, side // 4), (side * 3 // 4, cy),
+                      (cx, side * 3 // 4), (side // 4, cy)],
+                     fill="#fff4a6", outline="#a66c18")
+        draw.ellipse((cx - line, side // 16, cx + line, side // 6), fill="#6e4b14")
+    else:
+        draw.ellipse((side // 5, side // 5, side * 4 // 5, side * 4 // 5),
+                     fill="#7d8496", outline="#303440", width=line)
+    return image.resize((size, size), Image.Resampling.LANCZOS)
+
+
 def data_dir() -> Path:
     root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(root) / "PokeTokenBarWin"
@@ -603,7 +642,7 @@ class App:
             src = egg_image(size, self.dex)
         if src is None:
             name = ITEM_SPRITES.get(item_key)
-            path = self.dex.item_sprite_path(name) if name else None
+            path = self.dex.cached_item_sprite_path(name) if name else None
             if path is not None:
                 try:
                     src = Image.open(path).convert("RGBA")
@@ -611,7 +650,9 @@ class App:
                     src = None
         if src is not None:
             img = _fit(src, size)
-            self._item_cache[cache_key] = img
+        else:
+            img = _draw_item_icon(item_key, size)
+        self._item_cache[cache_key] = img
         return img
 
     def prefetch(self, species_ids) -> None:

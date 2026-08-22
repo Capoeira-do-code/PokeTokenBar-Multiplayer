@@ -383,6 +383,16 @@ def test_a_state_hash_mismatch_aborts_and_changes_nothing():
     assert pair.host.session.state == sp.ABORTED
 
 
+def test_heartbeats_keep_a_sync_alive_while_both_users_review():
+    pair = run_pair(EventLedger(), EventLedger(), require_confirmation=True)
+    assert pair.host.awaiting_approval and pair.join.awaiting_approval
+    state = (pair.host.session.state, pair.join.session.state)
+    pair._pump([("host", frame) for frame in pair.join.keepalive()])
+    pair._pump([("join", frame) for frame in pair.host.keepalive()])
+    assert (pair.host.session.state, pair.join.session.state) == state
+    assert not pair.host.committed and not pair.join.committed
+
+
 # ---- K/L/M: LAN trust ----------------------------------------------------
 
 def test_kl_a_trusted_peer_proves_itself_without_a_pairing_code():

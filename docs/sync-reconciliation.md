@@ -27,6 +27,13 @@ access. Remote sessions always require a fresh expiring `PTBSYNC1` code and do
 not create standing authorization. Synchronization is optional: failure leaves
 normal offline play available.
 
+Both clients show review and approval as separate steps, and both must approve
+before either save changes. Authenticated heartbeats keep the connection alive
+while a user reads the preview. A non-trivial preview asks whether to keep the
+safe combined save or cancel and leave the current device unchanged; keeping
+only the other device is handled explicitly through Transfer/import rather
+than silently discarding local events.
+
 After a successful coded LAN sync, both installations retain only the peer's
 public identity key. They advertise rotating ephemeral endpoints with a
 profile fingerprint, then permit one-click or optional five-minute auto-sync

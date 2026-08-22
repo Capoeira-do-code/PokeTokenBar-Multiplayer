@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from .interop import crypto, invite, wire
+from .interop import crypto, invite, trade_protocol, wire
 from .interop.cloudflared import CloudflaredManager
 from .interop.http_duplex import HTTPDuplexClient, HTTPDuplexHost
 from .interop.identity import WINDOWS
@@ -70,6 +70,8 @@ class TradeController:
         self._status = "Idle"
         self._error = ""
         self._closed = False
+        self._queued_offer = None
+        self._offer_worker_running = False
 
     def configure_session_guard(self, allowed) -> None:
         """Prevent trade and sync from mutating the live game concurrently."""
@@ -209,40 +211,109 @@ class TradeController:
         self._notify()
 
     def set_offer(self, pokemon_ids: list[str], tokens: int, items=None) -> None:
-        driver = self._require_driver()
-        tokens = max(0, int(tokens))
-        if isinstance(items, Inventory):
-            offered_items = items
-        else:
-            offered_items = Inventory.from_stored(items or {})
-        unknown = set(pokemon_ids) - set(driver.owned)
-        if unknown:
-            raise ValueError("The offer contains a Pokemon you do not own.")
-        if tokens > self.store.game.currency(self._lifetime_tokens()):
-            raise ValueError("The offer exceeds the available game-token balance.")
-        if not self.store.tradeable_inventory().covers(offered_items):
-            raise ValueError("The offer contains more items than are available.")
-        if not offered_items.is_empty and not driver.peer_supports_items:
-            raise ValueError("The other trainer needs a newer build to trade items.")
-        self._send(driver.set_offer(
-            list(dict.fromkeys(pokemon_ids)), tokens, offered_items))
+        with self._lock:
+            driver = self._require_driver()
+            tokens = max(0, int(tokens))
+            if isinstance(items, Inventory):
+                offered_items = items
+            else:
+                offered_items = Inventory.from_stored(items or {})
+            unknown = set(pokemon_ids) - set(driver.owned)
+            if unknown:
+                raise ValueError("The offer contains a Pokemon you do not own.")
+            if tokens > self.store.game.currency(self._lifetime_tokens()):
+                raise ValueError("The offer exceeds the available game-token balance.")
+            if not self.store.tradeable_inventory().covers(offered_items):
+                raise ValueError("The offer contains more items than are available.")
+            if not offered_items.is_empty and not driver.peer_supports_items:
+                raise ValueError("The other trainer needs a newer build to trade items.")
+            unique_pokemon = list(dict.fromkeys(pokemon_ids))
+            if (driver.self_offer.pokemon == unique_pokemon and
+                    driver.self_offer.tokens == tokens and
+                    driver.self_offer.items == offered_items):
+                self._error = ""
+                return
+            frames = driver.set_offer(unique_pokemon, tokens, offered_items)
+            self._send(frames)
+            self._error = ""
         self._notify()
 
+    def queue_offer(self, pokemon_ids: list[str], tokens: int, items=None) -> None:
+        """Coalesce live UI drafts and publish them away from Tk's thread."""
+        with self._lock:
+            self._queued_offer = (
+                self._generation, list(pokemon_ids), int(tokens), items)
+            if self._offer_worker_running:
+                return
+            self._offer_worker_running = True
+
+        def publish_latest() -> None:
+            while True:
+                with self._lock:
+                    draft, self._queued_offer = self._queued_offer, None
+                if draft is not None:
+                    generation, pokemon, offered_tokens, offered_items = draft
+                    with self._lock:
+                        current = generation == self._generation and not self._closed
+                    if current:
+                        try:
+                            self.set_offer(pokemon, offered_tokens, offered_items)
+                        except Exception as exc:
+                            with self._lock:
+                                if generation == self._generation and not self._closed:
+                                    self._error = str(exc) or type(exc).__name__
+                            self._notify()
+                with self._lock:
+                    if self._queued_offer is None:
+                        self._offer_worker_running = False
+                        return
+
+        threading.Thread(target=publish_latest, name="poke-trade-live-offer",
+                         daemon=True).start()
+
     def lock_offer(self) -> None:
-        driver = self._require_driver()
-        self._send(driver.lock())
+        with self._lock:
+            frames = self._require_driver().lock()
+            self._send(frames)
         self._notify()
 
     def unlock_offer(self) -> None:
-        driver = self._require_driver()
-        self._send(driver.unlock())
+        with self._lock:
+            frames = self._require_driver().unlock()
+            self._send(frames)
         self._notify()
 
     def confirm(self) -> None:
-        driver = self._require_driver()
-        self._send(driver.confirm())
+        with self._lock:
+            frames = self._require_driver().confirm()
+            self._send(frames)
         self.store.persist_trade_ledger()
         self._finish_if_applied()
+        self._notify()
+
+    def cancel(self) -> None:
+        """Best-effort peer notification followed by a local, durable abort."""
+        frames = []
+        with self._lock:
+            driver = self._driver
+            http_host = self._http_host
+            if (driver is not None and self._socket is not None and
+                    driver.channel is not None and driver.applied is None):
+                try:
+                    frames = driver.abort_trade("cancelled by the other trainer")
+                except Exception:
+                    frames = []
+            try:
+                self._send(frames)
+            except Exception:
+                pass
+        if frames and http_host is not None:
+            http_host.wait_until_drained(timeout=1.5)
+        self.store.persist_trade_ledger()
+        self.close()
+        with self._lock:
+            self._status = "Cancelled"
+            self._error = ""
         self._notify()
 
     def close(self) -> None:
@@ -257,6 +328,7 @@ class TradeController:
             self._http_host = None
             self._remote_session = False
             self._code = ""
+            self._queued_offer = None
         for sock in sockets:
             if sock is not None:
                 try:
@@ -393,17 +465,23 @@ class TradeController:
     def _read_loop(self, conn: socket.socket, buffered: bytes = b"") -> None:
         buffer = bytearray(buffered)
         last = time.monotonic()
+        last_ping = last
         while not self._closed:
             while True:
                 body = wire.next_frame(buffer)
                 if body is None:
                     break
-                replies = self._driver.handle(body)
+                with self._lock:
+                    replies = self._driver.handle(body)
+                    self._send(replies)
                 self.store.persist_trade_ledger()
-                self._send(replies)
                 self._finish_if_applied()
                 self._status = "Trade committed" if self._driver.applied else "Connected"
+                if self._driver.session.state == trade_protocol.ABORTED:
+                    self._status = "Cancelled by the other trainer"
                 self._notify()
+                if self._driver.session.state == trade_protocol.ABORTED:
+                    return
                 # Every final frame has already been flushed above. Direct TCP
                 # sessions and HTTP joiners can release immediately; a Quick
                 # Tunnel host remains until the peer drains the response.
@@ -418,18 +496,31 @@ class TradeController:
                 buffer.extend(chunk)
                 last = time.monotonic()
             except socket.timeout:
-                if time.monotonic() - last > wire.TIMEOUT:
+                now = time.monotonic()
+                if now - last_ping >= wire.PING_INTERVAL:
+                    with self._lock:
+                        frames = self._driver.keepalive()
+                        self._send(frames)
+                    last_ping = now
+                if now - last > wire.TIMEOUT:
                     raise TimeoutError("The trade connection timed out.")
                 continue
 
     @staticmethod
     def _receive_one(conn: socket.socket) -> tuple[bytes, bytes]:
         buffer = bytearray()
+        deadline = time.monotonic() + 15
         while True:
             body = wire.next_frame(buffer)
             if body is not None:
                 return body, bytes(buffer)
-            chunk = conn.recv(65536)
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "The secure trade handshake timed out. Check the connection and try again.")
+                continue
             if not chunk:
                 raise ConnectionError("Connection closed during handshake.")
             buffer.extend(chunk)

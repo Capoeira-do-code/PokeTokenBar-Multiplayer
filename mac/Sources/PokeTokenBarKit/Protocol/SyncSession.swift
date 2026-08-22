@@ -352,6 +352,11 @@ public final class SyncDriver {
         return try announceReady()
     }
 
+    /// Authenticated heartbeat used while either device reviews the preview.
+    public func keepalive() throws -> [Data] {
+        [try send(.ping, .object([:]))]
+    }
+
     private func announceReady() throws -> [Data] {
         journal?.stage = .ready
         journal?.updatedAtMs = clock()

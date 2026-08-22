@@ -328,6 +328,10 @@ class SyncDriver:
         self.awaiting_approval = False
         return self._announce_ready()
 
+    def keepalive(self) -> list[bytes]:
+        """Return an authenticated heartbeat while either user reviews."""
+        return [self._send(sp.PING, {})]
+
     def _announce_ready(self) -> list[bytes]:
         if self.journal is not None:
             self.journal.stage = "ready"

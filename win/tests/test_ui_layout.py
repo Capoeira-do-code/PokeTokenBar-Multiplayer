@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 from types import SimpleNamespace
 
+from poketokenbar.app import _draw_item_icon
 from poketokenbar.ui import MainWindow, action_button_options
 
 
@@ -82,3 +83,22 @@ def test_trade_item_controls_show_quantities_and_follow_peer_capability():
     assert "rare_candy" in build and "mint" in build and "shiny_charm" in build
     assert "peer_supports_items" in render
     assert '"rareCandy"' in send and '"shinyCharm"' in send
+
+
+def test_trade_offer_is_live_and_peer_cards_include_live_selection_state():
+    build = inspect.getsource(MainWindow._build_trade)
+    select = inspect.getsource(MainWindow._set_trade_selected)
+    peer = inspect.getsource(MainWindow._render_trade_peer_cards)
+    lock = inspect.getsource(MainWindow._lock_trade)
+
+    assert "trace_add" in build
+    assert "_schedule_trade_offer" in select
+    assert "selected_ids" in peer and "SELECTED LIVE" in peer
+    assert "_send_offer" in lock
+
+
+def test_every_traded_item_has_a_visible_offline_fallback_icon():
+    for key in ("rare_candy", "mint", "shiny_charm"):
+        icon = _draw_item_icon(key, 24)
+        assert icon.size == (24, 24)
+        assert icon.getbbox() is not None

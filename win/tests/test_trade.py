@@ -169,6 +169,26 @@ def test_an_oversized_frame_is_refused_before_allocation():
         wire.next_frame(buffer)
 
 
+def test_an_idle_trade_heartbeat_keeps_the_encrypted_session_usable():
+    pair = make_pair(host_owned=[GENGAR], host_wallet=0,
+                     join_owned=[DRAGONITE], join_wallet=0)
+    state = (pair.host.session.state, pair.join.session.state)
+    pair.pump(from_join=pair.join.keepalive())
+    pair.pump(from_host=pair.host.keepalive())
+    assert (pair.host.session.state, pair.join.session.state) == state
+    pair.pump(from_join=pair.join.set_offer([DRAGONITE.id], 0))
+    assert pair.host.peer_offer.pokemon == [DRAGONITE.id]
+
+
+def test_cancelling_tells_the_peer_and_aborts_both_sessions():
+    pair = make_pair(host_owned=[GENGAR], host_wallet=0,
+                     join_owned=[DRAGONITE], join_wallet=0)
+    pair.pump(from_join=pair.join.abort_trade("cancelled from the close button"))
+    assert pair.join.session.state == tp.ABORTED
+    assert pair.host.session.state == tp.ABORTED
+    assert pair.host.error == "cancelled from the close button"
+
+
 # ---- the proposal --------------------------------------------------------
 
 def test_both_sides_compute_the_same_proposal_hash():

@@ -25,6 +25,8 @@ class SyncSnapshot:
     connected: bool
     peer_name: str
     awaiting_approval: bool
+    self_approved: bool
+    peer_approved: bool
     committed: bool
     preview: object | None
 
@@ -255,7 +257,9 @@ class SyncController:
         if parsed.is_expired() or parsed.protocol_version != 1:
             raise ValueError("The sync code expired or uses another protocol version.")
         if parsed.profile_id != self.store.identity.profile_id:
-            raise ValueError("That device belongs to another profile. Import its save instead.")
+            raise ValueError(
+                "These are different game saves. Open Transfer and import the save "
+                "you want to keep on the other device before pairing sync.")
         endpoint = parsed.endpoint
         if endpoint.startswith("tcp://"):
             _tcp_endpoint(endpoint)
@@ -275,12 +279,16 @@ class SyncController:
         self._notify()
 
     def approve(self) -> None:
-        driver = self._require_driver()
-        self._send(driver.approve())
+        with self._lock:
+            frames = self._require_driver().approve()
+            self._send(frames)
         self._notify()
 
     def close(self) -> None:
         with self._lock:
+            clear_preview = bool(
+                self._driver and self._driver.journal and
+                self._driver.journal.stage == "preview")
             self._generation += 1
             self._closed = True
             sockets = (self._socket, self._listener, self._remote_connection)
@@ -289,6 +297,8 @@ class SyncController:
             self._http_host = None
             self._code = ""
             self._mode = "idle"
+        if clear_preview:
+            self.store.set_pending_sync_journal(None)
         for sock in sockets:
             if sock:
                 try:
@@ -307,7 +317,10 @@ class SyncController:
             return SyncSnapshot(
                 self._status, self._code, self._error, self._socket is not None,
                 d.session.peer_display_name if d else "",
-                bool(d and d.awaiting_approval), bool(d and d.committed),
+                bool(d and d.awaiting_approval),
+                bool(d and d.session.self_ready),
+                bool(d and d.session.peer_ready),
+                bool(d and d.committed),
                 d.preview if d else None)
 
     def _new_driver(self, session_id: str, host: bool, *, remote: bool = False,
@@ -422,16 +435,18 @@ class SyncController:
     def _read_loop(self, conn, buffered=b"") -> None:
         buffer = bytearray(buffered)
         last = time.monotonic()
+        last_ping = last
         while not self._closed:
             while True:
                 body = wire.next_frame(buffer)
                 if body is None:
                     break
-                replies = self._driver.handle(body)
+                with self._lock:
+                    replies = self._driver.handle(body)
+                    self._send(replies)
                 if self._driver.committed:
                     self._status = "Sync committed"
                     self._record_peer_after_commit()
-                self._send(replies)
                 if self._driver.committed:
                     self._finish_remote_soon()
                     # TCP sessions are complete once the final encrypted commit
@@ -453,17 +468,30 @@ class SyncController:
                 buffer.extend(chunk)
                 last = time.monotonic()
             except socket.timeout:
-                if time.monotonic() - last > wire.TIMEOUT:
+                now = time.monotonic()
+                if now - last_ping >= wire.PING_INTERVAL:
+                    with self._lock:
+                        frames = self._driver.keepalive()
+                        self._send(frames)
+                    last_ping = now
+                if now - last > wire.TIMEOUT:
                     raise TimeoutError("The sync connection timed out.")
 
     @staticmethod
     def _receive_one(conn):
         buffer = bytearray()
+        deadline = time.monotonic() + 15
         while True:
             body = wire.next_frame(buffer)
             if body is not None:
                 return body, bytes(buffer)
-            chunk = conn.recv(65536)
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "The secure sync handshake timed out. Check the connection and try again.")
+                continue
             if not chunk:
                 raise ConnectionError("Connection closed during sync handshake.")
             buffer.extend(chunk)
@@ -472,10 +500,11 @@ class SyncController:
         if not frames:
             return
         with self._send_lock:
-            if self._socket is None:
+            sock = self._socket
+            if sock is None:
                 raise ConnectionError("No device is connected.")
             for frame in frames:
-                self._socket.sendall(frame)
+                sock.sendall(frame)
 
     def _require_driver(self):
         if self._driver is None or self._socket is None:

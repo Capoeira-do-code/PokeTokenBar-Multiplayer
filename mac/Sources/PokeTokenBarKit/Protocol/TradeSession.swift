@@ -190,6 +190,11 @@ public final class TradeDriver {
         return out
     }
 
+    /// Authenticated heartbeat used while either trainer is reviewing an offer.
+    public func keepalive() throws -> [Data] {
+        [try send(.ping, .object([:]))]
+    }
+
     @discardableResult
     public func abortTrade(reason: String) throws -> [Data] {
         let frames = [try send(.abort, .object(["reason": .string(reason)]))]
