@@ -253,7 +253,7 @@ struct MultiplayerView: View {
     private var syncContent: some View {
         @Bindable var sync = sync
         let reachable = Set(sync.reachableTrustedPeers.map(\.deviceID))
-        VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 12) {
             statusCard(title: "Profile & devices", status: sync.status,
                        error: sync.errorMessage)
             VStack(alignment: .leading, spacing: 3) {
