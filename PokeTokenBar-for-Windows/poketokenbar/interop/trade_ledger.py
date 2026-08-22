@@ -226,7 +226,7 @@ class TradeLedger:
         journal.certificate = certificate
         journal.updated_at_ms = now_ms
 
-    def apply(self, trade_id: str, now_ms: int) -> AppliedTrade | None:
+    def apply(self, trade_id: str, now_ms: int, project=None) -> AppliedTrade | None:
         """Apply once, and only once.
 
         Returns None if the trade has already been applied, which is what makes
@@ -241,11 +241,7 @@ class TradeLedger:
         if journal.certificate is None or journal.stage != COMMITTED:
             raise NotAtCommitPoint(trade_id)
 
-        journal.stage = APPLIED
-        journal.updated_at_ms = now_ms
-        self.completed_trade_ids.add(trade_id)
-
-        return AppliedTrade(
+        result = AppliedTrade(
             trade_id=trade_id, proposal_hash=journal.certificate.proposal_hash,
             removed_pokemon=list(journal.reserved_pokemon),
             received_pokemon=list(journal.incoming_pokemon),
@@ -254,6 +250,15 @@ class TradeLedger:
             peer_trainer=journal.peer_trainer,
             peer_display_name=journal.peer_display_name,
             certificate_hex=journal.certificate.value())
+        # The native save is the valuable state. Project and durably write it
+        # while the journal still says COMMITTED; a crash/exception therefore
+        # leaves recovery able to retry. Only then close the idempotency gate.
+        if project is not None:
+            project(result)
+        journal.stage = APPLIED
+        journal.updated_at_ms = now_ms
+        self.completed_trade_ids.add(trade_id)
+        return result
 
     def abort(self, trade_id: str, now_ms: int) -> None:
         """Release everything a trade was holding.
@@ -292,13 +297,13 @@ class TradeLedger:
                 out.append((self.RELEASE_RESERVATIONS, trade_id))
         return out
 
-    def recover(self, now_ms: int) -> list[AppliedTrade]:
+    def recover(self, now_ms: int, project=None) -> list[AppliedTrade]:
         """Run the recovery decisions. Returns the trades that were finished off."""
         applied = []
         for action, trade_id in self.pending_recovery():
             try:
                 if action == self.FINISH_APPLYING:
-                    result = self.apply(trade_id, now_ms)
+                    result = self.apply(trade_id, now_ms, project)
                     if result is not None:
                         applied.append(result)
                 else:

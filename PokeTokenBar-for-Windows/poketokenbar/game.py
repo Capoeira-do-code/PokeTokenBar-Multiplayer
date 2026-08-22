@@ -13,6 +13,9 @@ from __future__ import annotations
 import json
 import os
 import random
+import tempfile
+import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +97,12 @@ class Companion:
     bonus: int = 0             # tokens granted by Rare Candy
     born_at: str = ""
     egg_floor: list[str] | None = None
+    # Immutable ownership id for the individual currently being raised. Older
+    # saves do not have it; MultiplayerStore assigns a deterministic migration
+    # id once the profile identity is known.
+    uuid: str = ""
+    original_trainer: str = ""
+    original_platform: str = "windows"
 
     @property
     def species_id(self) -> int | None:
@@ -104,7 +113,9 @@ class Companion:
             "hatched": self.hatched, "path": self.path, "stage": self.stage,
             "shiny": self.shiny, "nature": self.nature, "rarity": self.rarity,
             "anchor": self.anchor, "bonus": self.bonus, "born_at": self.born_at,
-            "egg_floor": self.egg_floor,
+            "egg_floor": self.egg_floor, "uuid": self.uuid,
+            "original_trainer": self.original_trainer,
+            "original_platform": self.original_platform,
         }
 
     @classmethod
@@ -123,6 +134,18 @@ class Game:
         self.mints = 0
         self.shiny_charms = 0
         self.spent = 0                          # tokens spent in the shop
+        # Net PokeTokenBar game currency moved by committed trades. This never
+        # changes provider usage, billing data, or progression counters.
+        self.trade_credits = 0
+        # Individually owned Pokemon, keyed by immutable UUID. `catch_log`
+        # remains historical (what this installation raised); trading removes
+        # ownership here without erasing Pokedex/catch history.
+        self.collection: dict[str, dict] = {}
+        self.collection_migrated = False
+        # Reservations are device-local and rebuilt from the transaction
+        # journal on launch. They are deliberately not written into save.json.
+        self.reserved_tokens = 0
+        self.reserved_pokemon: set[str] = set()
         # Shop currency accrues from install onward, like the companion's
         # progress. Counting a pre-existing multi-billion-token history would
         # make every item affordable on day one.
@@ -134,6 +157,7 @@ class Game:
         self.credited_blocks: list[str] = []    # block starts already paid out
         self.initialized = False
         self.rng = random.Random()
+        self._lock = threading.RLock()
 
     # ---- persistence -----------------------------------------------
 
@@ -149,6 +173,7 @@ class Game:
                 raise SaveUnreadable("save is not a JSON object")
 
         if data:
+            self.collection_migrated = "collection" in data
             self.companion = Companion.from_dict(data.get("companion", {}))
             self.pokedex = {int(k): v for k, v in data.get("pokedex", {}).items()}
             self.catch_log = data.get("catch_log", [])
@@ -156,6 +181,11 @@ class Game:
             self.mints = data.get("mints", 0)
             self.shiny_charms = data.get("shiny_charms", 0)
             self.spent = data.get("spent", 0)
+            self.trade_credits = data.get("trade_credits", 0)
+            self.collection = {
+                str(row.get("id")): row for row in (data.get("collection") or [])
+                if isinstance(row, dict) and row.get("id")
+            }
             self.currency_anchor = data.get("currency_anchor", 0)
             self.credited_blocks = data.get("credited_blocks", [])
             self.started_at = data.get("started_at", "")
@@ -167,28 +197,80 @@ class Game:
             self.companion = Companion(anchor=lifetime_tokens)
             self.currency_anchor = lifetime_tokens
             self.started_at = datetime.now(timezone.utc).isoformat()
+            self.collection_migrated = True
             self.initialized = True
             self.save()
 
     def save(self) -> None:
-        payload = {
+        with self._lock:
+            payload = self.native_state()
+            self._write_atomic(payload)
+
+    def native_state(self) -> dict:
+        """Return the complete native save without device-local secrets."""
+        return {
             "companion": self.companion.to_dict(),
             "pokedex": self.pokedex,
             "catch_log": self.catch_log,
+            "collection": [self.collection[k] for k in sorted(self.collection)],
             "candies": self.candies,
             "mints": self.mints,
             "shiny_charms": self.shiny_charms,
             "spent": self.spent,
+            "trade_credits": self.trade_credits,
             "currency_anchor": self.currency_anchor,
             "started_at": self.started_at,
             "credited_blocks": self.credited_blocks,
         }
+
+    def replace_state(self, data: dict) -> None:
+        """Replace the live game from an already validated native state.
+
+        Callers create a pre-import/pre-sync backup before reaching this method.
+        The final write is atomic and the running UI sees the new objects
+        immediately; no process restart is required.
+        """
+        with self._lock:
+            self.companion = Companion.from_dict(data.get("companion", {}))
+            self.pokedex = {int(k): v for k, v in (data.get("pokedex") or {}).items()}
+            self.catch_log = list(data.get("catch_log") or [])
+            self.collection = {
+                str(row.get("id")): dict(row) for row in (data.get("collection") or [])
+                if isinstance(row, dict) and row.get("id")
+            }
+            self.collection_migrated = True
+            self.candies = max(0, int(data.get("candies") or 0))
+            self.mints = max(0, int(data.get("mints") or 0))
+            self.shiny_charms = max(0, int(data.get("shiny_charms") or 0))
+            self.spent = max(0, int(data.get("spent") or 0))
+            self.trade_credits = int(data.get("trade_credits") or 0)
+            self.currency_anchor = int(data.get("currency_anchor") or 0)
+            self.started_at = str(data.get("started_at") or self.started_at)
+            self.credited_blocks = list(data.get("credited_blocks") or [])[-500:]
+            self.initialized = True
+            self._write_atomic(self.native_state())
+
+    def _write_atomic(self, payload: dict) -> None:
+        """Flush a complete save, then publish it with one atomic replace."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Per-process temp name: two instances sharing one scratch file could
-        # interleave writes and publish a half-written save.
-        tmp = self.path.with_name(f"save.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=str(self.path.parent),
+                prefix="save.", suffix=".tmp", delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                json.dump(payload, handle, ensure_ascii=False, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     # ---- derived numbers -------------------------------------------
 
@@ -211,7 +293,8 @@ class Game:
         return total
 
     def currency(self, lifetime_tokens: int) -> int:
-        return max(0, lifetime_tokens - self.currency_anchor - self.spent)
+        return max(0, lifetime_tokens - self.currency_anchor - self.spent
+                   + self.trade_credits - self.reserved_tokens)
 
     # ---- the loop --------------------------------------------------
 
@@ -282,6 +365,9 @@ class Game:
         c.bonus = 0
         c.egg_floor = None
         c.born_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        c.uuid = c.uuid or str(uuid.uuid4())
+
+        self.collection[c.uuid] = self._companion_collection_row(graduated=False)
 
         self._record(base)
         return t("ev.hatched", name=species.name(lang()), rarity=tr_rarity(c.rarity),
@@ -294,12 +380,15 @@ class Game:
         c.stage += 1
         after_species = self.dex.species[c.path[c.stage]]
         self._record(after_species.id)
+        if c.uuid:
+            self.collection[c.uuid] = self._companion_collection_row(graduated=False)
         return t("ev.evolved", before=before, after=after_species.name(lang()))
 
     def _graduate(self, lifetime_tokens: int) -> str:
         c = self.companion
         final = self.dex.species[c.path[-1]]
         self.catch_log.insert(0, {
+            "uuid": c.uuid,
             "line": c.path,
             "final": final.id,
             "shiny": c.shiny,
@@ -308,6 +397,8 @@ class Game:
             "caught_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         self.catch_log = self.catch_log[:300]
+        if c.uuid:
+            self.collection[c.uuid] = self._companion_collection_row(graduated=True)
         name = final.name(lang())
         self.companion = Companion(anchor=lifetime_tokens)
         return t("ev.graduated", name=name)
@@ -339,6 +430,9 @@ class Game:
         old = self.companion.nature
         choices = [n for n in NATURES if n != old]
         self.companion.nature = self.rng.choice(choices)
+        if self.companion.uuid:
+            self.collection[self.companion.uuid] = self._companion_collection_row(
+                graduated=False)
         self.save()
         return t("ev.mint_used", old=tr_nature(old), new=tr_nature(self.companion.nature))
 
@@ -361,6 +455,9 @@ class Game:
             msg = t("ev.charm_bought", odds=f"{self.shiny_odds():.0f}")
         else:
             floor = EGG_FLOORS.get(item)
+            if self.companion.uuid:
+                # Buying a fresh egg is an explicit discard, not a graduation.
+                self.collection.pop(self.companion.uuid, None)
             self.companion = Companion(
                 anchor=lifetime_tokens,
                 egg_floor=list(floor) if floor else None,
@@ -371,3 +468,72 @@ class Game:
 
     def shiny_odds(self) -> float:
         return BASE_SHINY_ODDS * (SHINY_CHARM_FACTOR ** self.shiny_charms)
+
+    # ---- multiplayer ownership ------------------------------------
+
+    def _companion_collection_row(self, graduated: bool) -> dict:
+        c = self.companion
+        path = list(c.path)
+        current = c.species_id or (path[0] if path else 0)
+        return {
+            "id": c.uuid,
+            "baseSpeciesId": path[0] if path else current,
+            "currentSpeciesId": path[-1] if graduated and path else current,
+            "finalSpeciesId": path[-1] if path else current,
+            "evolutionPath": path if graduated else path[:c.stage + 1],
+            "plannedPath": path,
+            "stageIndex": len(path) - 1 if graduated and path else c.stage,
+            "shiny": bool(c.shiny),
+            "nature": c.nature.lower() if c.nature else None,
+            "rarity": "veryRare" if c.rarity == "Very Rare" else c.rarity.lower(),
+            "caughtAtMs": _iso_to_ms(c.born_at),
+            "originalTrainerId": c.original_trainer or None,
+            "originalPlatform": c.original_platform or "windows",
+            "graduated": bool(graduated),
+        }
+
+    def set_reservations(self, pokemon_ids, tokens: int) -> None:
+        with self._lock:
+            self.reserved_pokemon = set(pokemon_ids)
+            self.reserved_tokens = max(0, int(tokens))
+
+    def apply_trade(self, applied, lifetime_tokens: int) -> None:
+        """Apply one journal-certified trade to the native game exactly once.
+
+        Idempotency is owned by TradeLedger.completed_trade_ids. This method is
+        deliberately a pure projection of that result into the native save.
+        """
+        with self._lock:
+            removed = set(applied.removed_pokemon)
+            for pokemon_id in removed:
+                self.collection.pop(pokemon_id, None)
+            if self.companion.uuid and self.companion.uuid in removed:
+                self.companion = Companion(anchor=lifetime_tokens)
+
+            for mon in applied.received_pokemon:
+                self.collection[mon.id] = mon.stored()
+                # Receiving a Pokemon discovers every realised form, but does
+                # not claim this installation raised it in the catch log.
+                realised = mon.evolution_path[:mon.stage_index + 1] or [mon.current_species_id]
+                for species_id in realised:
+                    entry = self.pokedex.setdefault(species_id,
+                                                    {"shiny": False, "count": 0})
+                    entry["count"] = max(1, int(entry.get("count") or 0))
+                    entry["shiny"] = bool(entry.get("shiny") or mon.shiny)
+
+            self.trade_credits += int(applied.tokens_received) - int(applied.tokens_sent)
+            self.reserved_pokemon.difference_update(removed)
+            self.reserved_tokens = 0
+            self.save()
+
+
+def _iso_to_ms(text: str) -> int | None:
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return None

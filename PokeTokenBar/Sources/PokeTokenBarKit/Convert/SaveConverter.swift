@@ -112,8 +112,9 @@ public enum SaveConverter {
                 rarity: rarity, totalForms: totalForms, stageIndex: stageIndex)
             let ppm = PortableBalance.progressPpm(current: usedAtStage, stageStart: 0, stageEnd: threshold)
 
-            let id = derivedActiveID(profileID: identity.profileID, baseID: baseID,
-                                     path: planned, nature: nature ?? "", shiny: shiny)
+            let id = NativeJSON.stringOrNil(mon, "id").flatMap(UUID.init(uuidString:))
+                ?? derivedActiveID(profileID: identity.profileID, baseID: baseID,
+                                   path: planned, nature: nature ?? "", shiny: shiny)
             collection.append(TradePokemon(
                 id: id, baseSpeciesID: baseID,
                 currentSpeciesID: path.indices.contains(stageIndex) ? path[stageIndex] : baseID,
@@ -389,6 +390,7 @@ public enum SaveConverter {
                 }
             }
             var mons: [String: Any] = [
+                "id": mon.id.ptbString,
                 "baseID": mon.baseSpeciesID,
                 "pathIDs": mon.evolutionPath.isEmpty ? [mon.baseSpeciesID] : mon.evolutionPath,
                 "plannedPathIDs": mon.plannedPath.isEmpty ? [mon.baseSpeciesID] : mon.plannedPath,

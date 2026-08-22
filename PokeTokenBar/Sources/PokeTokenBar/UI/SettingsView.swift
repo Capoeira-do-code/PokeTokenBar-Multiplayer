@@ -501,12 +501,14 @@ struct SettingsView: View {
         let panel = NSSavePanel()
         panel.title = l.exportSaveLabel
         panel.nameFieldStringValue = companion.suggestedExportFileName
-        panel.allowedContentTypes = [.json]
+            .replacingOccurrences(of: ".json", with: ".ptbsave")
+        panel.allowedContentTypes = [UTType(filenameExtension: "ptbsave") ?? .json, .json]
         panel.canCreateDirectories = true
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let data = try companion.exportedSaveData(appVersion: Self.appVersion, deviceName: Self.deviceName)
+            let data = try companion.exportedPortableSaveData(
+                appVersion: Self.appVersion, deviceName: Self.deviceName)
             try data.write(to: url, options: .atomic)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } catch {
@@ -517,19 +519,22 @@ struct SettingsView: View {
     private func importSave(_ store: UsageStore) {
         let panel = NSOpenPanel()
         panel.title = l.importSaveLabel
-        panel.allowedContentTypes = [.json]
+        panel.allowedContentTypes = [UTType(filenameExtension: "ptbsave") ?? .json, .json]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let envelope: SaveEnvelope
+        let decoded: PortableTransfer.Decoded
         do {
-            envelope = try SaveTransfer.decode(try Data(contentsOf: url))
+            decoded = try companion.decodedTransfer(
+                Data(contentsOf: url), appVersion: Self.appVersion,
+                deviceName: Self.deviceName)
         } catch {
             presentAlert(title: l.importSaveLabel, message: l.importErrorMessage(error), style: .warning)
             return
         }
+        let envelope = decoded.envelope
         let incoming = SaveSummary(state: envelope.state)
 
         // 고른 즉시 덮어쓰지 않는다 — 무엇이 대체되는지 수치로 보여주고 한 번 더 확인받는다.
@@ -544,6 +549,7 @@ struct SettingsView: View {
             sourceDevice: envelope.sourceDevice,
             currentDex: current.dexCount,
             currentTokens: TokenFormatter.compact(current.lifetimeTokens))
+            + (decoded.notes.isEmpty ? "" : "\n\n" + decoded.notes.map { "• \($0)" }.joined(separator: "\n"))
         confirm.addButton(withTitle: l.importConfirmReplace)
         confirm.addButton(withTitle: l.cancel)
         // 파괴적 동작을 기본 버튼으로 두지 않는다(Return 한 번에 진행이 대체되지 않게).
@@ -559,6 +565,7 @@ struct SettingsView: View {
                                     todayTokensByProvider: store.todayTokensByProvider,
                                     todayDate: LocalUsageReader.todayKey(),
                                     hasUsageData: store.hasUsageData)
+            PortableTransfer.commitMetadata(decoded.portable)
         } catch {
             presentAlert(title: l.importSaveLabel, message: l.importErrorMessage(error), style: .warning)
             return

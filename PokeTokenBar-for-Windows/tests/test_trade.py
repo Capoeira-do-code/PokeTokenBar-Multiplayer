@@ -406,6 +406,29 @@ def test_restarting_after_the_certificate_finishes_the_trade_exactly_once():
     assert reloaded.recover(NOW) == []
 
 
+def test_native_projection_failure_keeps_committed_journal_recoverable():
+    """Never mark APPLIED before the valuable save has reached disk."""
+    ledger = TradeLedger()
+    proposal = tp.Proposal.between(SESSION, MAC_TRAINER,
+                                   tp.Offer([DRAGONITE.id], 0),
+                                   WIN_TRAINER, tp.Offer([GENGAR.id], 0))
+    ledger.reserve(trade_id=SESSION, proposal=proposal, self_trainer=MAC_TRAINER,
+                   peer_trainer=WIN_TRAINER, peer_display_name="PC",
+                   owned_pokemon={DRAGONITE.id}, wallet_spendable=0,
+                   incoming_pokemon=[GENGAR], now_ms=NOW)
+    ledger.record_certificate(
+        tp.CommitCertificate(SESSION, proposal.proposal_hash(), proposal.party_a,
+                             proposal.party_b, "aa" * 32, "bb" * 32), NOW)
+
+    def disk_full(_applied):
+        raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        ledger.apply(SESSION, NOW, disk_full)
+    assert ledger.pending_recovery() == [(TradeLedger.FINISH_APPLYING, SESSION)]
+    assert SESSION not in ledger.completed_trade_ids
+
+
 def test_a_committed_trade_cannot_be_aborted():
     """Past the commit point the peer may already hold the Pokemon."""
     ledger = TradeLedger()

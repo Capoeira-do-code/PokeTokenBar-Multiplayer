@@ -4,6 +4,20 @@
 
 # PokeTokenBar
 
+## Cross-platform saves
+
+Settings can export the canonical `.ptbsave` format shared with PokeTokenBar
+for Windows. Import accepts that format, the previous Mac export envelope, a raw
+Mac state, or a Windows `save.json`. The app shows a concrete replacement
+preview, creates a timestamped pre-import backup, preserves Mac-local language
+and usage baselines, then writes atomically. Active and graduated Pokemon carry
+immutable ownership UUIDs across platforms.
+
+Portable saves contain game state and anonymous game-ledger counters only. They
+never contain OAuth/API credentials, prompts, responses, project paths, or raw
+coding logs. PokeTokenBar game tokens are not Claude/OpenAI/Anthropic account
+credits.
+
 **Your AI coding tokens, hatched into Pokémon — right in your menu bar.**
 
 [![Release](https://img.shields.io/github/v/release/chattymin/PokeTokenBar?color=444d56&label=release)](https://github.com/chattymin/PokeTokenBar/releases)

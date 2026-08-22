@@ -22,14 +22,22 @@ behaviour aligned.
 ## Current status
 
 The interoperability core is implemented and verified across Swift and Python.
-The TCP checks exercise a complete trade and a complete ledger sync between the
-two implementations.
+The Windows application now uses it for portable save import/export, real
+encrypted LAN trades against the player's live collection and wallet, and
+confirmed event-ledger sync with a preview on both devices. The macOS
+Settings screen reads and writes the same portable format (including Windows
+raw saves) while preserving Mac-local preferences. The TCP verification tools
+continue to exercise cross-language trade and ledger-sync frames.
 
-This is not yet a user-facing multiplayer release. The macOS and Windows app
-screens do not currently expose hosting, joining, trade selection or sync
-confirmation. The scripts under `PokeTokenBar-for-Windows/tools/` are test
-harnesses with deterministic sample data, not production commands for editing a
-player's real save.
+On Windows open **Save Transfer** to move or back up progress, or **Trade** to
+host/join a one-use `PTB1` LAN session. Both trainers review offers, lock them,
+then confirm. A certificate-backed transaction journal makes restart recovery
+idempotent. See [trade protocol](docs/trade.md) and
+[sync/reconciliation](docs/sync-reconciliation.md) for the precise rules.
+
+PokeTokenBar game tokens are not Claude, OpenAI, or Anthropic account credits.
+They are a local game balance only; trading never changes provider usage,
+billing, rate limits, or coding history.
 
 ## Set up and verify
 

@@ -60,7 +60,9 @@ class SyncDriver:
     def __init__(self, *, session_id: str, is_host: bool, profile_id: str,
                  device_id: str, display_name: str, platform: str,
                  ledger: EventLedger, identity_key=None,
-                 trusted_peers: dict | None = None, clock=None) -> None:
+                 trusted_peers: dict | None = None, clock=None,
+                 require_confirmation: bool = False,
+                 persist_journal_callback=None, apply_callback=None) -> None:
         self.session_id = session_id
         self.is_host = is_host
         self.profile_id = profile_id
@@ -72,6 +74,10 @@ class SyncDriver:
         # deviceId -> Ed25519 public key hex, for LAN peers already paired.
         self.trusted_peers = dict(trusted_peers or {})
         self.clock = clock or (lambda: int(time.time() * 1000))
+        self.require_confirmation = require_confirmation
+        self.persist_journal_callback = persist_journal_callback or (lambda _journal: None)
+        self.apply_callback = apply_callback
+        self.awaiting_approval = False
 
         self.session = sp.Session(profile_id, device_id, is_host)
         self.channel: wire.SecureChannel | None = None
@@ -287,7 +293,28 @@ class SyncDriver:
             state_hash=self.session.self_state_hash or "",
             merged_events=self.ledger.ordered(),
             peer_watermarks=self.session.peer_watermarks,
-            stage="ready", updated_at_ms=self.clock())
+            stage="preview" if self.require_confirmation else "ready",
+            updated_at_ms=self.clock())
+        self.persist_journal_callback(self.journal)
+        if self.require_confirmation:
+            self.awaiting_approval = True
+            return []
+        return self._announce_ready()
+
+    def approve(self) -> list[bytes]:
+        """User accepted the concrete preview; announce durable readiness."""
+        if self.journal is None:
+            raise sp.SyncError("There is no reconciled sync to approve yet.")
+        if self.session.self_ready:
+            return []
+        self.awaiting_approval = False
+        return self._announce_ready()
+
+    def _announce_ready(self) -> list[bytes]:
+        if self.journal is not None:
+            self.journal.stage = "ready"
+            self.journal.updated_at_ms = self.clock()
+            self.persist_journal_callback(self.journal)
         self.session.ready_self()
         out = [self._send(sp.SYNC_READY, {"stateHash": self.journal.state_hash})]
         if self.session.state == sp.READY:
@@ -303,14 +330,20 @@ class SyncDriver:
     def _commit(self) -> list[bytes]:
         if self.committed:
             return []
+        # The application backup and native projection must succeed before the
+        # peer can receive COMMIT. A failure leaves the ready journal intact.
+        if self.apply_callback is not None:
+            self.apply_callback(self.merged_state, self.ledger)
         self.committed = True
         if self.journal is not None:
             self.journal.stage = "committed"
             self.journal.updated_at_ms = self.clock()
+            self.persist_journal_callback(self.journal)
         # Watermarks only advance once the merge is durable; acknowledging
         # events that were not persisted is how a device silently loses them.
         self.ledger.watermarks = self.ledger.watermarks.merged(self.session.peer_watermarks)
         self.session.mark_committed()
+        self.persist_journal_callback(None)
         return [self._send(sp.SYNC_COMMIT, {"stateHash": self.session.self_state_hash or ""}),
                 self._send(sp.SYNC_COMMITTED, {})]
 

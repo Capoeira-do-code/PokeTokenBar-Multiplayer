@@ -245,20 +245,17 @@ public struct TradeLedger: Equatable, Sendable {
     /// Returns `nil` if the trade has already been applied, which is what makes
     /// a duplicate APPLY — from a retransmission, a reconnect, or a restart
     /// resuming the same journal — harmless.
-    public mutating func apply(tradeID: UUID, nowMs: Int64) throws -> AppliedTrade? {
+    public mutating func apply(
+        tradeID: UUID, nowMs: Int64,
+        project: ((AppliedTrade) throws -> Void)? = nil
+    ) throws -> AppliedTrade? {
         guard let journal = journals[tradeID] else { throw LedgerError.noSuchTrade(tradeID) }
         if completedTradeIDs.contains(tradeID) || journal.stage == .applied { return nil }
         guard let certificate = journal.certificate, journal.stage == .committed else {
             throw LedgerError.notAtCommitPoint(tradeID)
         }
 
-        var applied = journal
-        applied.stage = .applied
-        applied.updatedAtMs = nowMs
-        journals[tradeID] = applied
-        completedTradeIDs.insert(tradeID)
-
-        return AppliedTrade(
+        let result = AppliedTrade(
             tradeID: tradeID, proposalHash: certificate.proposalHash,
             removedPokemon: journal.reservedPokemon,
             receivedPokemon: journal.incomingPokemon,
@@ -267,6 +264,15 @@ public struct TradeLedger: Equatable, Sendable {
             peerTrainer: journal.peerTrainer,
             peerDisplayName: journal.peerDisplayName,
             certificateHex: certificate.value)
+        // Project the native save while the journal still says committed. If
+        // persistence fails, restart recovery can safely retry the projection.
+        try project?(result)
+        var applied = journal
+        applied.stage = .applied
+        applied.updatedAtMs = nowMs
+        journals[tradeID] = applied
+        completedTradeIDs.insert(tradeID)
+        return result
     }
 
     /// Release everything a trade was holding.

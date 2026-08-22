@@ -281,9 +281,19 @@ def from_windows(state: dict, identity: Identity, app_version: str, source_devic
         dex[species] = DexRecord(species, bool(record.get("shiny")),
                                  max(0, _int(record, "count")))
 
-    # `catch_log` rows *are* individuals, so they become owned Pokemon.
+    # Current Windows saves carry authoritative individual ownership.  The
+    # catch log remains history and may include Pokemon traded away, so it must
+    # not be treated as ownership once this field exists.
+    raw_collection = state.get("collection")
+    if isinstance(raw_collection, list):
+        collection = [mon for mon in (TradePokemon.from_stored(row)
+                                      for row in raw_collection) if mon]
+
+    # Legacy `catch_log` rows are the only individual records available, so
+    # they become owned Pokemon during the one-time migration.
     used_ids: dict[str, int] = {}
-    for row in state.get("catch_log") or []:
+    for row in ([] if isinstance(raw_collection, list)
+                else (state.get("catch_log") or [])):
         if not isinstance(row, dict):
             continue
         line = _ints(row, "line")
@@ -330,17 +340,23 @@ def from_windows(state: dict, identity: Identity, app_version: str, source_devic
         end = bounds[stage + 1] if stage + 1 < len(bounds) else max(start + 1, bounds[-1])
         ppm = balance.progress_ppm(progress, start, end)
 
-        pokemon_id = derived_active_id(identity.profile_id, path[0] if path else 0,
-                                       path, nature, shiny)
-        collection.append(TradePokemon(
-            id=pokemon_id, base_species_id=path[0] if path else 0,
-            current_species_id=path[stage] if stage < len(path) else (path[0] if path else 0),
-            final_species_id=path[-1] if path else 0,
-            evolution_path=path[:stage + 1], planned_path=path, stage_index=stage,
-            shiny=shiny, nature=nature or None, rarity=rarity,
-            caught_at_ms=iso_ms(companion, "born_at"),
-            original_trainer_id=identity.trainer_id, original_platform=WINDOWS,
-            graduated=False))
+        stored_id = companion.get("uuid")
+        pokemon_id = (stored_id if isinstance(stored_id, str) and stored_id else
+                      derived_active_id(identity.profile_id, path[0] if path else 0,
+                                        path, nature, shiny))
+        known = next((mon for mon in collection if mon.id == pokemon_id), None)
+        if known is None:
+            collection.append(TradePokemon(
+                id=pokemon_id, base_species_id=path[0] if path else 0,
+                current_species_id=path[stage] if stage < len(path) else (path[0] if path else 0),
+                final_species_id=path[-1] if path else 0,
+                evolution_path=path[:stage + 1], planned_path=path, stage_index=stage,
+                shiny=shiny, nature=nature or None, rarity=rarity,
+                caught_at_ms=iso_ms(companion, "born_at"),
+                original_trainer_id=_str(companion, "original_trainer",
+                                         identity.trainer_id),
+                original_platform=_str(companion, "original_platform", WINDOWS),
+                graduated=False))
         active = ActiveCompanion(pokemon_id, ppm, progress, WINDOWS)
         if rarity == balance.VERY_RARE:
             notes.append('"Very Rare" has no macOS equivalent; on macOS this Pokemon '
@@ -530,6 +546,7 @@ def to_windows(save: PortableSave, lifetime_tokens: int,
                      "but not in the catch log.")
     state["pokedex"] = pokedex
     state["catch_log"] = catch_log[:300]
+    state["collection"] = [mon.stored() for mon in payload.collection]
 
     state["candies"] = payload.inventory.rare_candy
     state["mints"] = payload.inventory.mint

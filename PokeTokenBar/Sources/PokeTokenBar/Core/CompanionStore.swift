@@ -1140,6 +1140,23 @@ final class CompanionStore {
         try SaveTransfer.encode(state: state, appVersion: appVersion, deviceName: deviceName, now: clock())
     }
 
+    /// Canonical Mac/Windows portable save used by the user-facing export.
+    func exportedPortableSaveData(appVersion: String, deviceName: String) throws -> Data {
+        let native = try exportedSaveData(appVersion: appVersion, deviceName: deviceName)
+        return try PortableTransfer.export(nativeEnvelope: native,
+                                           appVersion: appVersion,
+                                           deviceName: deviceName)
+    }
+
+    /// Accept portable, Mac envelope/raw and Windows raw saves through the same
+    /// preview + backup + apply path.
+    func decodedTransfer(_ data: Data, appVersion: String,
+                         deviceName: String) throws -> PortableTransfer.Decoded {
+        try PortableTransfer.decode(data, current: state,
+                                    appVersion: appVersion,
+                                    deviceName: deviceName)
+    }
+
     /// 검증된 세이브를 이 기기에 적용 — 기존 상태 백업 → 기기 기준 재정렬 → 저장 → 라인 재로딩.
     /// 백업을 못 남기면 **적용하지 않고** throw 한다 — 확인창이 "직전 상태가 남는다"고 약속하므로,
     /// 그 약속을 못 지키는 채로 덮어쓰면 사용자는 되돌릴 수단 없이 진행을 잃는다.

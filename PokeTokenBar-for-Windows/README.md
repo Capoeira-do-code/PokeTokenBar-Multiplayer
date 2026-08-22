@@ -83,6 +83,39 @@ the current 5-hour block, 7- and 30-day rolling totals, and a burn-rate forecast
 | **Pokédex** | Every species you've owned, plus a catch log of everything you've raised |
 | **Pin a favourite** | Click any owned species to pin it to the tray icon and desktop pet |
 | **Bag / Shop** | Rare Candy, Mints, Shiny Charms, and graded eggs, bought with tokens |
+| **Save Transfer** | Atomic portable backup/import between Windows and macOS, with preview and pre-import backup |
+| **Trade** | End-to-end encrypted, one-use-code LAN trades of individual Pokemon and game tokens |
+| **Devices & Sync** | Event-based LAN merge with a concrete preview and approval on both devices |
+
+### Save transfer and LAN trading
+
+Open **Save Transfer** to export a `.ptbsave`, or import a portable save, an
+existing macOS export, a raw macOS state, or a Windows `save.json`. Import shows
+the source, collection, current Pokemon, wallet and conversion notes before it
+changes anything. The existing save is copied to a timestamped
+`pre-import-*.json` backup, and the replacement is atomic.
+
+Open **Trade** on two machines on the same network. One trainer selects **Host
+LAN trade** and sends the displayed `PTB1` code to the other; the other pastes
+it and selects **Join**. Choose Pokemon and an optional amount of PokeTokenBar
+game tokens, update the offer, then both trainers lock and confirm. Editing an
+offer clears both locks and confirmations. Codes expire after ten minutes and
+are burned when a connection is accepted. All post-handshake messages are
+encrypted and authenticated end to end.
+
+Pokemon ownership uses immutable UUIDs. A committed trade is journaled before
+the live save changes; after a crash it either releases an uncommitted
+reservation or finishes a certificate-backed commit exactly once.
+
+**PokeTokenBar game tokens are not Claude/OpenAI/Anthropic account credits.**
+They never alter usage logs, billing, rate limits, or Pokemon progression.
+
+In **Devices & Sync**, one device hosts and sends its one-use `PTBSYNC1` code
+to another installation of the same imported profile. Both sides exchange only
+missing immutable events, independently derive and compare the canonical state
+hash, and show incoming/outgoing counts, Pokemon changes, wallet delta,
+conflict notes and recovery XP. Neither side writes until both select **Approve
+preview**. A different profile is refused with an explicit Import Save hint.
 
 Shiny hatches (~1 in 256, better with Shiny Charms) keep their colours through
 every evolution.

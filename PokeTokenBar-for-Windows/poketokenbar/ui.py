@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from datetime import datetime, timezone
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
 
@@ -167,7 +167,7 @@ class MainWindow(tk.Toplevel):
         self._scope = ALL
         self.title(t("app.title"))
         self.configure(bg=BG)
-        self.geometry("520x700")
+        self.geometry("760x720")
         self.minsize(470, 600)
         self.protocol("WM_DELETE_WINDOW", self.hide)
 
@@ -179,19 +179,323 @@ class MainWindow(tk.Toplevel):
         self.dex_tab = tk.Frame(self.nb, bg=PANEL)
         self.bag_tab = tk.Frame(self.nb, bg=PANEL)
         self.shop_tab = tk.Frame(self.nb, bg=PANEL)
+        self.transfer_tab = tk.Frame(self.nb, bg=PANEL)
+        self.trade_tab = tk.Frame(self.nb, bg=PANEL)
+        self.sync_tab = tk.Frame(self.nb, bg=PANEL)
         self.settings_tab = tk.Frame(self.nb, bg=PANEL)
         self._tabs = (
             (self.home, "tab.home"), (self.dex_tab, "tab.pokedex"),
             (self.bag_tab, "tab.bag"), (self.shop_tab, "tab.shop"),
+            (self.transfer_tab, "tab.transfer"),
+            (self.trade_tab, "tab.trade"),
+            (self.sync_tab, "tab.sync"),
             (self.settings_tab, "tab.settings"),
         )
         for frame, key in self._tabs:
             self.nb.add(frame, text=t(key))
 
         self._build_home()
+        self._build_transfer()
+        self._build_trade()
+        self._build_sync()
         self._build_settings()
         self.withdraw()
         self._tick_countdown()
+
+    # ---- save transfer / multiplayer --------------------------------
+
+    def _build_transfer(self) -> None:
+        wrap = tk.Frame(self.transfer_tab, bg=PANEL)
+        wrap.pack(fill="both", expand=True, padx=18, pady=18)
+        tk.Label(wrap, text=t("transfer.title"), bg=PANEL, fg=FG,
+                 font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x")
+        tk.Label(wrap, text=t("transfer.help"), bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 9), justify="left", wraplength=680,
+                 anchor="w").pack(fill="x", pady=(5, 16))
+        buttons = tk.Frame(wrap, bg=PANEL)
+        buttons.pack(fill="x")
+        _action(buttons, t("transfer.export"), self._export_save, True).pack(
+            side="left", padx=(0, 8))
+        _action(buttons, t("transfer.import"), self._import_save, True).pack(
+            side="left")
+        self.transfer_msg = tk.Label(wrap, text="", bg=PANEL, fg=GOOD,
+                                     font=("Segoe UI", 9), justify="left",
+                                     anchor="w", wraplength=680)
+        self.transfer_msg.pack(fill="x", pady=(14, 0))
+        tk.Label(wrap, text=t("transfer.privacy"), bg="#252832", fg=MUTED,
+                 font=("Segoe UI", 9), justify="left", wraplength=650,
+                 anchor="w", padx=12, pady=10).pack(fill="x", pady=(22, 0))
+
+    def _export_save(self) -> None:
+        store = self.app.multiplayer
+        if store is None:
+            self.transfer_msg.configure(
+                text=self.app.multiplayer_error or t("mp.unavailable"), fg="#e0665f")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title=t("transfer.export"),
+            defaultextension=".ptbsave",
+            initialfile="PokeTokenBar-Save.ptbsave",
+            filetypes=(("PokeTokenBar portable save", "*.ptbsave"),
+                       ("JSON", "*.json"), ("All files", "*.*")))
+        if not path:
+            return
+        try:
+            store.export_to(path, self.app.snapshot.lifetime_tokens,
+                            self.app.config.pinned_species or None)
+            self.transfer_msg.configure(text=t("transfer.exported", path=path), fg=GOOD)
+        except Exception as exc:
+            self.transfer_msg.configure(text=str(exc), fg="#e0665f")
+
+    def _import_save(self) -> None:
+        store = self.app.multiplayer
+        if store is None:
+            self.transfer_msg.configure(
+                text=self.app.multiplayer_error or t("mp.unavailable"), fg="#e0665f")
+            return
+        path = filedialog.askopenfilename(
+            parent=self, title=t("transfer.import"),
+            filetypes=(("PokeTokenBar saves", "*.ptbsave *.json"),
+                       ("All files", "*.*")))
+        if not path:
+            return
+        try:
+            with open(path, "rb") as handle:
+                plan = store.prepare_import(
+                    handle.read(), self.app.snapshot.lifetime_tokens)
+            p = plan.preview
+            summary = t(
+                "transfer.preview", platform=p["sourcePlatform"],
+                device=p["sourceDevice"], pokemon=p["pokemonCount"],
+                shiny=p["shinyCount"], current=p["currentPokemon"],
+                tokens=compact(p["spendableTokens"]), trades=p["tradeCount"])
+            if plan.notes:
+                summary += "\n\n" + "\n".join("• " + note for note in plan.notes)
+            if not messagebox.askyesno(t("transfer.confirm"), summary, parent=self):
+                return
+            store.apply_import(plan, self.app.snapshot.lifetime_tokens)
+            self.app.request_refresh()
+            self.render([])
+            self.transfer_msg.configure(text=t("transfer.imported"), fg=GOOD)
+        except Exception as exc:
+            messagebox.showerror(t("transfer.failed"), str(exc), parent=self)
+            self.transfer_msg.configure(text=str(exc), fg="#e0665f")
+
+    def _build_trade(self) -> None:
+        wrap = tk.Frame(self.trade_tab, bg=PANEL)
+        wrap.pack(fill="both", expand=True, padx=14, pady=14)
+        tk.Label(wrap, text=t("trade.title"), bg=PANEL, fg=FG,
+                 font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x")
+        tk.Label(wrap, text=t("trade.help"), bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="w", justify="left",
+                 wraplength=700).pack(fill="x", pady=(3, 8))
+        connect = tk.Frame(wrap, bg=PANEL)
+        connect.pack(fill="x")
+        _action(connect, t("trade.host"), self._host_trade, True).pack(side="left")
+        self.trade_code = tk.StringVar()
+        entry = tk.Entry(connect, textvariable=self.trade_code, bg="#2a2d38",
+                         fg=FG, insertbackground=FG, relief="flat")
+        entry.pack(side="left", fill="x", expand=True, padx=8, ipady=4)
+        _action(connect, t("trade.join"), self._join_trade, True).pack(side="left")
+        _action(connect, t("trade.copy"), self._copy_trade_code, True).pack(
+            side="left", padx=(8, 0))
+        self.trade_status = tk.Label(wrap, text="", bg=PANEL, fg=GOOD,
+                                     font=("Segoe UI", 9), anchor="w")
+        self.trade_status.pack(fill="x", pady=(8, 6))
+
+        columns = tk.Frame(wrap, bg=PANEL)
+        columns.pack(fill="both", expand=True)
+        left = tk.Frame(columns, bg="#252832")
+        right = tk.Frame(columns, bg="#252832")
+        left.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        right.pack(side="left", fill="both", expand=True, padx=(5, 0))
+        tk.Label(left, text=t("trade.yours"), bg="#252832", fg=FG,
+                 font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(7, 2))
+        self.trade_owned = tk.Listbox(left, selectmode="extended", exportselection=False,
+                                      bg="#20222b", fg=FG, selectbackground=ACCENT,
+                                      relief="flat", height=10)
+        self.trade_owned.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        tk.Label(right, text=t("trade.theirs"), bg="#252832", fg=FG,
+                 font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(7, 2))
+        self.trade_peer = tk.Listbox(right, bg="#20222b", fg=FG,
+                                     relief="flat", height=10)
+        self.trade_peer.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        offer = tk.Frame(wrap, bg=PANEL)
+        offer.pack(fill="x", pady=(8, 0))
+        tk.Label(offer, text=t("trade.tokens"), bg=PANEL, fg=FG).pack(side="left")
+        self.trade_tokens = tk.StringVar(value="0")
+        tk.Entry(offer, textvariable=self.trade_tokens, width=14, bg="#2a2d38",
+                 fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=7, ipady=3)
+        _action(offer, t("trade.offer"), self._send_offer, True).pack(side="left")
+        _action(offer, t("trade.lock"), self._lock_trade, True).pack(side="left", padx=7)
+        _action(offer, t("trade.confirm"), self._confirm_trade, True).pack(side="left")
+        self.trade_peer_offer = tk.Label(wrap, text="", bg=PANEL, fg=MUTED,
+                                         anchor="w", justify="left")
+        self.trade_peer_offer.pack(fill="x", pady=(7, 0))
+        self._trade_owned_ids: list[str] = []
+        self.after(500, self._poll_trade)
+
+    def _host_trade(self) -> None:
+        try:
+            self.trade_code.set(self.app.trade.host_lan())
+        except Exception as exc:
+            self.trade_status.configure(text=str(exc), fg="#e0665f")
+
+    def _join_trade(self) -> None:
+        try:
+            self.app.trade.join(self.trade_code.get())
+        except Exception as exc:
+            self.trade_status.configure(text=str(exc), fg="#e0665f")
+
+    def _copy_trade_code(self) -> None:
+        code = self.trade_code.get().strip()
+        if code:
+            self.clipboard_clear()
+            self.clipboard_append(code)
+
+    def _send_offer(self) -> None:
+        try:
+            ids = [self._trade_owned_ids[i] for i in self.trade_owned.curselection()]
+            self.app.trade.set_offer(ids, int(self.trade_tokens.get().strip() or "0"))
+        except Exception as exc:
+            self.trade_status.configure(text=str(exc), fg="#e0665f")
+
+    def _lock_trade(self) -> None:
+        try:
+            self.app.trade.lock_offer()
+        except Exception as exc:
+            self.trade_status.configure(text=str(exc), fg="#e0665f")
+
+    def _confirm_trade(self) -> None:
+        try:
+            self.app.trade.confirm()
+        except Exception as exc:
+            self.trade_status.configure(text=str(exc), fg="#e0665f")
+
+    def _poll_trade(self) -> None:
+        try:
+            self._render_trade()
+        finally:
+            self.after(500, self._poll_trade)
+
+    def _render_trade(self) -> None:
+        if self.app.trade is None:
+            self.trade_status.configure(
+                text=self.app.multiplayer_error or t("mp.unavailable"), fg="#e0665f")
+            return
+        snap = self.app.trade.snapshot()
+        if snap.code and not self.trade_code.get():
+            self.trade_code.set(snap.code)
+        status = snap.status
+        if snap.peer_name:
+            status += f" — {snap.peer_name} ({snap.peer_platform})"
+        if snap.error:
+            status += f": {snap.error}"
+        self.trade_status.configure(text=status,
+                                    fg="#e0665f" if snap.error else GOOD)
+        owned = list(self.app.multiplayer.owned_pokemon().values())
+        ids = [mon.id for mon in owned]
+        if ids != self._trade_owned_ids:
+            self._trade_owned_ids = ids
+            self.trade_owned.delete(0, "end")
+            for mon in owned:
+                self.trade_owned.insert("end", self._trade_mon_name(mon))
+        peer_ids = [mon.id for mon in snap.peer_collection]
+        current_peer_ids = [self.trade_peer.get(i).split(" · ")[-1]
+                            for i in range(self.trade_peer.size())]
+        if peer_ids != current_peer_ids:
+            self.trade_peer.delete(0, "end")
+            for mon in snap.peer_collection:
+                self.trade_peer.insert("end", self._trade_mon_name(mon))
+        offered = ", ".join(x[:8] for x in snap.peer_offer_pokemon) or "—"
+        self.trade_peer_offer.configure(text=t(
+            "trade.peer_offer", pokemon=offered,
+            tokens=compact(snap.peer_offer_tokens),
+            locked="✓" if snap.peer_locked else "—",
+            confirmed="✓" if snap.peer_confirmed else "—"))
+        if snap.committed:
+            self.app.request_refresh()
+
+    def _trade_mon_name(self, mon) -> str:
+        species = self.app.dex.species.get(mon.current_species_id)
+        name = species.name(self.app.config.language) if species else f"#{mon.current_species_id}"
+        return f"{name}{' ✨' if mon.shiny else ''} · {mon.id}"
+
+    def _build_sync(self) -> None:
+        wrap = tk.Frame(self.sync_tab, bg=PANEL)
+        wrap.pack(fill="both", expand=True, padx=18, pady=18)
+        tk.Label(wrap, text=t("sync.title"), bg=PANEL, fg=FG,
+                 font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x")
+        tk.Label(wrap, text=t("sync.help"), bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 9), wraplength=680, justify="left",
+                 anchor="w").pack(fill="x", pady=(4, 12))
+        row = tk.Frame(wrap, bg=PANEL)
+        row.pack(fill="x")
+        _action(row, t("sync.host"), self._host_sync, True).pack(side="left")
+        self.sync_code = tk.StringVar()
+        tk.Entry(row, textvariable=self.sync_code, bg="#2a2d38", fg=FG,
+                 insertbackground=FG, relief="flat").pack(
+                     side="left", fill="x", expand=True, padx=8, ipady=4)
+        _action(row, t("sync.join"), self._join_sync, True).pack(side="left")
+        self.sync_status = tk.Label(wrap, text="", bg=PANEL, fg=GOOD,
+                                    font=("Segoe UI", 9), anchor="w")
+        self.sync_status.pack(fill="x", pady=(10, 6))
+        self.sync_preview = tk.Label(wrap, text=t("sync.waiting"), bg="#252832",
+                                     fg=MUTED, font=("Segoe UI", 9), anchor="nw",
+                                     justify="left", wraplength=650, padx=12, pady=12)
+        self.sync_preview.pack(fill="both", expand=True)
+        _action(wrap, t("sync.approve"), self._approve_sync, True).pack(
+            anchor="e", pady=(10, 0))
+        self.after(500, self._poll_sync)
+
+    def _host_sync(self) -> None:
+        try:
+            self.sync_code.set(self.app.sync.host_lan())
+        except Exception as exc:
+            self.sync_status.configure(text=str(exc), fg="#e0665f")
+
+    def _join_sync(self) -> None:
+        try:
+            self.app.sync.join(self.sync_code.get())
+        except Exception as exc:
+            self.sync_status.configure(text=str(exc), fg="#e0665f")
+
+    def _approve_sync(self) -> None:
+        try:
+            self.app.sync.approve()
+        except Exception as exc:
+            self.sync_status.configure(text=str(exc), fg="#e0665f")
+
+    def _poll_sync(self) -> None:
+        try:
+            if self.app.sync is None:
+                self.sync_status.configure(
+                    text=self.app.multiplayer_error or t("mp.unavailable"), fg="#e0665f")
+                return
+            snap = self.app.sync.snapshot()
+            if snap.code and not self.sync_code.get():
+                self.sync_code.set(snap.code)
+            status = snap.status + (f" — {snap.peer_name}" if snap.peer_name else "")
+            if snap.error:
+                status += f": {snap.error}"
+            self.sync_status.configure(text=status,
+                                       fg="#e0665f" if snap.error else GOOD)
+            p = snap.preview
+            if p is not None:
+                notes = "\n".join("• " + str(n.message if hasattr(n, "message") else n)
+                                  for n in p.notes)
+                self.sync_preview.configure(text=t(
+                    "sync.preview", incoming=p.incoming_event_count,
+                    outgoing=p.outgoing_event_count,
+                    progress=compact(p.progression_gained),
+                    gained=p.pokemon_gained, removed=p.pokemon_removed,
+                    trades=p.trades_gained, currency=compact(p.currency_delta),
+                    recovery=compact(p.recovery_xp), notes=notes or "—"))
+            if snap.committed:
+                self.app.request_refresh()
+        finally:
+            self.after(500, self._poll_sync)
 
     def _style(self) -> None:
         st = ttk.Style(self)
@@ -293,6 +597,7 @@ class MainWindow(tk.Toplevel):
             "show_percent": tk.BooleanVar(value=cfg.show_percent),
             "floating_pet": tk.BooleanVar(value=cfg.floating_pet),
             "pet_size": tk.StringVar(value=str(cfg.pet_size)),
+            "trainer_name": tk.StringVar(value=cfg.trainer_name),
         }
 
         self._field_widgets: dict[str, tk.Entry] = {}
@@ -309,6 +614,7 @@ class MainWindow(tk.Toplevel):
                          font=("Segoe UI", 8), wraplength=400,
                          justify="left").pack(fill="x", pady=(2, 0))
 
+        field(t("set.trainer"), "trainer_name")
         field(t("set.refresh"), "refresh_minutes")
         field(t("set.block"), "block_limit_tokens", t("set.block.hint"))
         field(t("set.anchor"), "block_anchor", t("set.anchor.hint"))
@@ -391,6 +697,8 @@ class MainWindow(tk.Toplevel):
 
         # Only touch the running app once the bytes are known to be on disk.
         self.app.config = updated
+        if self.app.multiplayer is not None:
+            self.app.multiplayer.rename_this_device(updated.trainer_name)
         set_lang(updated.language)
         self._retitle()
         self.app.request_refresh()
@@ -496,6 +804,7 @@ class MainWindow(tk.Toplevel):
         self._render_pokedex()
         self._render_bag()
         self._render_shop()
+        self._render_trade()
 
     def _paint_meters(self, st) -> None:
         """Meter captions, including a live countdown to the next reset."""
@@ -848,8 +1157,14 @@ class MainWindow(tk.Toplevel):
             return handler
 
         for key, count, desc, fn in (
-            ("rare_candy", game.candies, t("item.rare_candy.desc"), game.use_candy),
-            ("mint", game.mints, t("item.mint.desc"), game.use_mint),
+            ("rare_candy", game.candies, t("item.rare_candy.desc"),
+             lambda: (self.app.multiplayer.use_item(
+                 "rare_candy", self.app.snapshot.lifetime_tokens)
+                 if self.app.multiplayer else game.use_candy())),
+            ("mint", game.mints, t("item.mint.desc"),
+             lambda: (self.app.multiplayer.use_item(
+                 "mint", self.app.snapshot.lifetime_tokens)
+                 if self.app.multiplayer else game.use_mint())),
         ):
             row = tk.Frame(wrap, bg="#2a2d38")
             row.pack(fill="x", pady=4)
@@ -893,7 +1208,9 @@ class MainWindow(tk.Toplevel):
 
         def buy(item):
             def handler():
-                msg = game.buy(item, self.app.snapshot.lifetime_tokens)
+                msg = (self.app.multiplayer.buy(item, self.app.snapshot.lifetime_tokens)
+                       if self.app.multiplayer else
+                       game.buy(item, self.app.snapshot.lifetime_tokens))
                 self.render([])
                 self.shop_msg.configure(text=msg)
             return handler

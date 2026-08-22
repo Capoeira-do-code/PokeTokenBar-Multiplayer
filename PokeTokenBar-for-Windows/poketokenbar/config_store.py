@@ -320,6 +320,13 @@ def validate_settings(raw: dict, parse_anchor, parse_week_anchor) -> tuple[dict,
         if field in raw:
             clean[field] = bool(raw[field])
 
+    if "trainer_name" in raw:
+        name = " ".join(str(raw["trainer_name"]).split())[:48]
+        if not name:
+            errors["trainer_name"] = "Trainer name cannot be empty."
+        else:
+            clean["trainer_name"] = name
+
     if "pinned_species" in raw:
         try:
             clean["pinned_species"] = _bounded_int("pinned_species", raw["pinned_species"],

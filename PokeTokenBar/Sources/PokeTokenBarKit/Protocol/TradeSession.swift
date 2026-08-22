@@ -37,12 +37,14 @@ public final class TradeDriver {
     private var ownedPokemon: [UUID: TradePokemon]
     private var walletSpendable: Int
     private let clock: () -> Int64
+    private let applyProjection: ((TradeLedger.AppliedTrade) throws -> Void)?
     private var collectionSent = false
 
     public init(sessionID: UUID, isHost: Bool, trainerID: UUID, displayName: String,
                 platform: PortablePlatform, ledger: TradeLedger,
                 ownedPokemon: [UUID: TradePokemon], walletSpendable: Int,
-                clock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
+                clock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+                applyProjection: ((TradeLedger.AppliedTrade) throws -> Void)? = nil) {
         self.sessionID = sessionID
         self.isHost = isHost
         self.trainerID = trainerID
@@ -52,6 +54,7 @@ public final class TradeDriver {
         self.ownedPokemon = ownedPokemon
         self.walletSpendable = walletSpendable
         self.clock = clock
+        self.applyProjection = applyProjection
         self.session = TradeProtocol.Session(selfTrainer: trainerID, isHost: isHost)
     }
 
@@ -308,7 +311,8 @@ public final class TradeDriver {
 
     private func applyNow() throws -> [Data] {
         let proposal = currentProposal()
-        guard let result = try ledger.apply(tradeID: proposal.tradeID, nowMs: clock()) else {
+        guard let result = try ledger.apply(tradeID: proposal.tradeID, nowMs: clock(),
+                                            project: applyProjection) else {
             return []               // already done; a replay changes nothing
         }
         applied = result

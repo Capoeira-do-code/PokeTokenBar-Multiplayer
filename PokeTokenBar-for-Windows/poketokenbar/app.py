@@ -159,6 +159,7 @@ class Config:
     # the companion being raised. 0 follows the companion.
     pinned_species: int = 0
     animate_tray: bool = True
+    trainer_name: str = "Trainer"
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -287,6 +288,28 @@ class App:
         self.reader = UsageReader()
         self.dex = Pokedex(self.dir / "cache")
         self.game = Game(self.dex, self.dir / "save.json")
+        self.multiplayer = None
+        self.multiplayer_error: str | None = None
+        self.trade = None
+        self.sync = None
+        self._multiplayer_initialized = False
+        try:
+            from .multiplayer_store import MultiplayerStore
+            from .trade_controller import TradeController
+            from .sync_controller import SyncController
+
+            self.multiplayer = MultiplayerStore(
+                self.dir, self.game, self.config.trainer_name)
+            self.trade = TradeController(
+                self.multiplayer, lambda: self.snapshot.lifetime_tokens,
+                self._notify)
+            self.sync = SyncController(
+                self.multiplayer, lambda: self.snapshot.lifetime_tokens,
+                self._notify)
+        except Exception as exc:
+            # A damaged multiplayer journal must not prevent the offline game
+            # from opening, and must never be silently overwritten.
+            self.multiplayer_error = _brief(exc)
 
         self.snapshot = Snapshot()
         self.events: list[str] = []
@@ -308,6 +331,10 @@ class App:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        if self.trade is not None:
+            self.trade.close()
+        if self.sync is not None:
+            self.sync.close()
 
     def request_refresh(self) -> None:
         self._wake.set()
@@ -354,6 +381,13 @@ class App:
                 self._notify()
                 return
 
+        if self.multiplayer is not None and not self._multiplayer_initialized:
+            try:
+                self.multiplayer.initialize_game(snap.lifetime_tokens)
+                self._multiplayer_initialized = True
+            except Exception as exc:
+                self.multiplayer_error = _brief(exc)
+
         # Rare Candy is earned on the combined 5-hour window, so any agent's
         # work can fill it.
         limit = max(1, self.config.block_limit_tokens)
@@ -362,6 +396,11 @@ class App:
             if not b.is_active(now) and b.tokens >= limit
         ]
         new_events = self.game.update(snap.lifetime_tokens, filled)
+        if self.multiplayer is not None and self._multiplayer_initialized:
+            try:
+                self.multiplayer.capture_refresh(snap.lifetime_tokens)
+            except Exception as exc:
+                self.multiplayer_error = _brief(exc)
 
         wanted = set(self.game.pokedex)
         for rec in self.game.catch_log:

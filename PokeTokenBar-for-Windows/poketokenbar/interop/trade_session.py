@@ -59,7 +59,7 @@ class TradeDriver:
     def __init__(self, *, session_id: str, is_host: bool, trainer_id: str,
                  display_name: str, platform: str, ledger: TradeLedger,
                  owned_pokemon: dict[str, TradePokemon], wallet_spendable: int,
-                 clock=None) -> None:
+                 clock=None, persist_callback=None, apply_callback=None) -> None:
         self.session_id = session_id
         self.is_host = is_host
         self.trainer_id = trainer_id
@@ -69,6 +69,11 @@ class TradeDriver:
         self.owned = dict(owned_pokemon)
         self.wallet_spendable = wallet_spendable
         self.clock = clock or (lambda: int(time.time() * 1000))
+        # Product callers use this hook to durably publish every transaction
+        # journal transition before the protocol sends the corresponding frame.
+        # Tests and pure protocol users can continue omitting it.
+        self.persist_callback = persist_callback or (lambda: None)
+        self.apply_callback = apply_callback
 
         self.session = tp.Session(trainer_id, is_host)
         self.channel: wire.SecureChannel | None = None
@@ -250,6 +255,7 @@ class TradeDriver:
             certificate = self.session.make_certificate()
             if certificate is not None:
                 self.ledger.record_certificate(certificate, self.clock())
+                self.persist_callback()
                 out = [self._send(tp.COMMIT_CERTIFICATE, certificate.canonical())]
                 out.extend(self._apply_now())
                 return out
@@ -262,6 +268,7 @@ class TradeDriver:
         self.session.adopt_certificate(certificate)
         # Persist *before* applying. This is the commit point.
         self.ledger.record_certificate(certificate, self.clock())
+        self.persist_callback()
         return self._apply_now()
 
     def _on_apply(self, payload: dict) -> list[bytes]:
@@ -303,14 +310,16 @@ class TradeDriver:
         nonce = tp.new_nonce()
         self.session.begin_prepare(nonce)
         self.ledger.mark_prepared(proposal.trade_id, nonce, self.clock())
+        self.persist_callback()
         return [self._send(tp.PREPARE, {"proposalHash": proposal.proposal_hash()}),
                 self._send(tp.PREPARED, {"nonce": nonce})]
 
     def _apply_now(self) -> list[bytes]:
         proposal = self._proposal()
-        applied = self.ledger.apply(proposal.trade_id, self.clock())
+        applied = self.ledger.apply(proposal.trade_id, self.clock(), self.apply_callback)
         if applied is None:
             return []                      # already done; a replay changes nothing
+        self.persist_callback()
         self.applied = applied
         self.session.mark_committed()
         return [self._send(tp.COMMITTED, {"tradeId": proposal.trade_id})]
@@ -321,6 +330,7 @@ class TradeDriver:
             return
         try:
             self.ledger.abort(proposal.trade_id, self.clock())
+            self.persist_callback()
         except Exception:
             pass                            # already past the commit point
 
