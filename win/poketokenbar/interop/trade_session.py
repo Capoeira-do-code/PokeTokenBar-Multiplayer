@@ -29,7 +29,7 @@ import time
 
 from . import crypto, trade_protocol as tp, wire
 from .canonical import tagged_hash_hex
-from .model import TradePokemon
+from .model import Inventory, TradePokemon
 from .trade_ledger import TradeLedger
 from .trade_protocol import CommitCertificate, Offer, Proposal
 
@@ -59,6 +59,7 @@ class TradeDriver:
     def __init__(self, *, session_id: str, is_host: bool, trainer_id: str,
                  display_name: str, platform: str, ledger: TradeLedger,
                  owned_pokemon: dict[str, TradePokemon], wallet_spendable: int,
+                 owned_items: Inventory | None = None,
                  clock=None, persist_callback=None, apply_callback=None) -> None:
         self.session_id = session_id
         self.is_host = is_host
@@ -68,6 +69,7 @@ class TradeDriver:
         self.ledger = ledger
         self.owned = dict(owned_pokemon)
         self.wallet_spendable = wallet_spendable
+        self.owned_items = owned_items or Inventory()
         self.clock = clock or (lambda: int(time.time() * 1000))
         # Product callers use this hook to durably publish every transaction
         # journal transition before the protocol sends the corresponding frame.
@@ -81,6 +83,8 @@ class TradeDriver:
         self.peer_platform = ""
         self.peer_collection: list[TradePokemon] = []
         self.peer_spendable = 0
+        self.peer_inventory = Inventory()
+        self.peer_supports_items = False
         self.self_offer = Offer()
         self.peer_offer = Offer()
         # Whether the peer has stated an offer at all. Distinct from "the offer
@@ -145,13 +149,14 @@ class TradeDriver:
 
     # ---- offers --------------------------------------------------------
 
-    def set_offer(self, pokemon: list[str], tokens: int) -> list[bytes]:
+    def set_offer(self, pokemon: list[str], tokens: int,
+                  items: Inventory | None = None) -> list[bytes]:
         """Change what this side is putting up, and tell the peer.
 
         Every change re-derives the proposal, which clears both locks and both
         confirmations - see `Session.update_proposal`.
         """
-        self.self_offer = Offer(list(pokemon), max(0, tokens))
+        self.self_offer = Offer(list(pokemon), max(0, tokens), items or Inventory())
         # Update *this* side's session too, not just the peer's. Without it the
         # stored proposal keeps the previous offer, so a later LOCK or
         # certificate is checked against a version of the trade that no longer
@@ -206,6 +211,8 @@ class TradeDriver:
                                             for x in payload.get("pokemon") or []) if p]
         spendable = payload.get("spendableTokens")
         self.peer_spendable = spendable if isinstance(spendable, int) else 0
+        self.peer_supports_items = payload.get("supportsItemTrade") is True
+        self.peer_inventory = Inventory.from_stored(payload.get("inventory") or {})
         self.session.collections_exchanged()
         self.session.update_proposal(self._proposal())
         return []
@@ -305,7 +312,8 @@ class TradeDriver:
             peer_trainer=self.session.peer_trainer or "",
             peer_display_name=self.peer_display_name,
             owned_pokemon=set(self.owned), wallet_spendable=self.wallet_spendable,
-            incoming_pokemon=incoming, now_ms=self.clock())
+            incoming_pokemon=incoming, now_ms=self.clock(),
+            owned_items=self.owned_items)
 
         nonce = tp.new_nonce()
         self.session.begin_prepare(nonce)
@@ -350,7 +358,8 @@ class TradeDriver:
         tradeable = [p for p in self.owned.values()
                      if p.id not in self.ledger.reserved_pokemon]
         return [self._send(tp.COLLECTION, tp.collection_payload(
-            tradeable, self.ledger.available_tokens(self.wallet_spendable)))]
+            tradeable, self.ledger.available_tokens(self.wallet_spendable),
+            self.ledger.available_items(self.owned_items)))]
 
     def _proposal(self) -> Proposal:
         return Proposal.between(self.session_id, self.trainer_id, self.self_offer,

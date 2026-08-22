@@ -18,7 +18,7 @@ from poketokenbar.interop import sync_session, wire
 from poketokenbar.interop.event import SyncEvent, Watermarks
 from poketokenbar.interop.event_ledger import EventLedger
 from poketokenbar.interop.identity import MACOS, WINDOWS, DeviceRecord
-from poketokenbar.interop.model import TradePokemon
+from poketokenbar.interop.model import Inventory, TradePokemon
 
 SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e"
 PROFILE = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -267,6 +267,33 @@ def test_f_two_affordable_purchases_both_survive():
     state = pair.host.merged_state
     assert state.wallet.shop_spent == 500_000_000
     assert state.inventory.rare_candy == 1 and state.inventory.mint == 1
+
+
+def test_traded_items_reconcile_once_and_survive_device_sync():
+    ledger = EventLedger()
+    local = Builder(ledger, WIN_DEV)
+    for item, count in (("rare_candy", 3), ("mint", 2), ("shiny_charm", 1)):
+        local.add(ev.ITEM_GRANTED, payloads.item_granted(f"grant-{item}", item, count))
+
+    trade_id = "cccccccc-0000-4000-8000-00000000c004"
+    committed = payloads.trade_committed(
+        trade_id=trade_id, proposal_hash="66" * 32,
+        removed=[], received=[], tokens_sent=0, tokens_received=0,
+        remote_trainer_id=OTHER_PROFILE, remote_display_name="Misty",
+        commit_certificate_hex="77" * 32, known_watermarks=Watermarks(),
+        protocol_version=1, committed_at_ms=T0 + 900_000,
+        items_sent=Inventory(rare_candy=2, shiny_charm=1),
+        items_received=Inventory(mint=1))
+    local.add(ev.TRADE_COMMITTED, committed)
+    # A second device can carry the same certified trade event. Union is by
+    # trade ID, so neither the history nor the inventory delta is duplicated.
+    Builder(ledger, MAC_DEV).add(ev.TRADE_COMMITTED, committed)
+
+    state = reconciler.reconcile(ledger, PROFILE)
+    assert state.inventory == Inventory(rare_candy=1, mint=3, shiny_charm=0)
+    assert list(state.trades) == [trade_id]
+    assert state.trades[trade_id].items_sent == Inventory(2, 0, 1)
+    assert state.trades[trade_id].items_received == Inventory(0, 1, 0)
 
 
 # ---- G/H -----------------------------------------------------------------

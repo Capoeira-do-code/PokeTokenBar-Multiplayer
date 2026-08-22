@@ -244,6 +244,25 @@ class Inventory:
     mint: int = 0
     shiny_charm: int = 0
 
+    @property
+    def is_empty(self) -> bool:
+        return self.rare_candy == 0 and self.mint == 0 and self.shiny_charm == 0
+
+    def added(self, other: "Inventory") -> "Inventory":
+        return Inventory(self.rare_candy + other.rare_candy,
+                         self.mint + other.mint,
+                         self.shiny_charm + other.shiny_charm)
+
+    def subtracting(self, other: "Inventory") -> "Inventory":
+        return Inventory(max(0, self.rare_candy - other.rare_candy),
+                         max(0, self.mint - other.mint),
+                         max(0, self.shiny_charm - other.shiny_charm))
+
+    def covers(self, other: "Inventory") -> bool:
+        return (self.rare_candy >= other.rare_candy
+                and self.mint >= other.mint
+                and self.shiny_charm >= other.shiny_charm)
+
     def canonical(self) -> dict:
         return {"rareCandy": max(0, self.rare_candy), "mint": max(0, self.mint),
                 "shinyCharm": max(0, self.shiny_charm)}
@@ -321,9 +340,11 @@ class TradeRecord:
     tokens_sent: int = 0
     tokens_received: int = 0
     protocol_version: int = 1
+    items_sent: Inventory = field(default_factory=Inventory)
+    items_received: Inventory = field(default_factory=Inventory)
 
     def canonical(self) -> dict:
-        return {
+        value = {
             "tradeId": self.trade_id,
             "committedAtMs": self.committed_at_ms,
             "remoteTrainerId": self.remote_trainer_id,
@@ -334,6 +355,13 @@ class TradeRecord:
             "tokensReceived": self.tokens_received,
             "protocolVersion": self.protocol_version,
         }
+        # Preserve schema-v1 payload hashes for historical records. Item fields
+        # are an additive v1 extension and only enter the canonical bytes when
+        # an item actually moved.
+        if not self.items_sent.is_empty or not self.items_received.is_empty:
+            value["itemsSent"] = self.items_sent.canonical()
+            value["itemsReceived"] = self.items_received.canonical()
+        return value
 
     @classmethod
     def from_stored(cls, d: dict) -> "TradeRecord | None":
@@ -344,4 +372,6 @@ class TradeRecord:
                    [x for x in (d.get("pokemonSent") or []) if isinstance(x, str)],
                    [x for x in (d.get("pokemonReceived") or []) if isinstance(x, str)],
                    _clean_int(d.get("tokensSent")), _clean_int(d.get("tokensReceived")),
-                   _clean_int(d.get("protocolVersion"), 1))
+                   _clean_int(d.get("protocolVersion"), 1),
+                   Inventory.from_stored(d.get("itemsSent") or {}),
+                   Inventory.from_stored(d.get("itemsReceived") or {}))

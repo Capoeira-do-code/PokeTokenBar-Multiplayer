@@ -146,6 +146,7 @@ class Game:
         # journal on launch. They are deliberately not written into save.json.
         self.reserved_tokens = 0
         self.reserved_pokemon: set[str] = set()
+        self.reserved_items = {"rare_candy": 0, "mint": 0, "shiny_charm": 0}
         # Shop currency accrues from install onward, like the companion's
         # progress. Counting a pre-existing multi-billion-token history would
         # make every item affordable on day one.
@@ -412,7 +413,7 @@ class Game:
     # ---- bag & shop ------------------------------------------------
 
     def use_candy(self) -> str | None:
-        if self.candies <= 0:
+        if self.candies - self.reserved_items["rare_candy"] <= 0:
             return None
         if not self.companion.hatched:
             return t("ev.candy_need")
@@ -422,7 +423,7 @@ class Game:
         return t("ev.candy_used")
 
     def use_mint(self) -> str | None:
-        if self.mints <= 0:
+        if self.mints - self.reserved_items["mint"] <= 0:
             return None
         if not self.companion.hatched:
             return t("ev.mint_need")
@@ -492,10 +493,15 @@ class Game:
             "graduated": bool(graduated),
         }
 
-    def set_reservations(self, pokemon_ids, tokens: int) -> None:
+    def set_reservations(self, pokemon_ids, tokens: int, items=None) -> None:
         with self._lock:
             self.reserved_pokemon = set(pokemon_ids)
             self.reserved_tokens = max(0, int(tokens))
+            self.reserved_items = {
+                "rare_candy": max(0, int(getattr(items, "rare_candy", 0))),
+                "mint": max(0, int(getattr(items, "mint", 0))),
+                "shiny_charm": max(0, int(getattr(items, "shiny_charm", 0))),
+            }
 
     def apply_trade(self, applied, lifetime_tokens: int) -> None:
         """Apply one journal-certified trade to the native game exactly once.
@@ -504,6 +510,12 @@ class Game:
         deliberately a pure projection of that result into the native save.
         """
         with self._lock:
+            sent_items = applied.items_sent
+            received_items = applied.items_received
+            if (self.candies < sent_items.rare_candy
+                    or self.mints < sent_items.mint
+                    or self.shiny_charms < sent_items.shiny_charm):
+                raise ValueError("The item inventory changed before trade commit.")
             removed = set(applied.removed_pokemon)
             for pokemon_id in removed:
                 self.collection.pop(pokemon_id, None)
@@ -521,9 +533,14 @@ class Game:
                     entry["count"] = max(1, int(entry.get("count") or 0))
                     entry["shiny"] = bool(entry.get("shiny") or mon.shiny)
 
+            self.candies += received_items.rare_candy - sent_items.rare_candy
+            self.mints += received_items.mint - sent_items.mint
+            self.shiny_charms += received_items.shiny_charm - sent_items.shiny_charm
+
             self.trade_credits += int(applied.tokens_received) - int(applied.tokens_sent)
             self.reserved_pokemon.difference_update(removed)
             self.reserved_tokens = 0
+            self.reserved_items = {"rare_candy": 0, "mint": 0, "shiny_charm": 0}
             self.save()
 
 

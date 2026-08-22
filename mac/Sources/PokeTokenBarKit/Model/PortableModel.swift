@@ -299,6 +299,25 @@ public struct PortableInventory: Equatable, Sendable {
         self.shinyCharm = max(0, shinyCharm)
     }
 
+    public var isEmpty: Bool { rareCandy == 0 && mint == 0 && shinyCharm == 0 }
+
+    public func adding(_ other: PortableInventory) -> PortableInventory {
+        PortableInventory(rareCandy: rareCandy + other.rareCandy,
+                          mint: mint + other.mint,
+                          shinyCharm: shinyCharm + other.shinyCharm)
+    }
+
+    public func subtracting(_ other: PortableInventory) -> PortableInventory {
+        PortableInventory(rareCandy: max(0, rareCandy - other.rareCandy),
+                          mint: max(0, mint - other.mint),
+                          shinyCharm: max(0, shinyCharm - other.shinyCharm))
+    }
+
+    public func covers(_ other: PortableInventory) -> Bool {
+        rareCandy >= other.rareCandy && mint >= other.mint
+            && shinyCharm >= other.shinyCharm
+    }
+
     public var canonical: CanonicalValue {
         .object(["rareCandy": .int(rareCandy), "mint": .int(mint), "shinyCharm": .int(shinyCharm)])
     }
@@ -376,11 +395,16 @@ public struct PortableTradeRecord: Equatable, Sendable {
     public var pokemonReceived: [UUID]
     public var tokensSent: Int
     public var tokensReceived: Int
+    public var itemsSent: PortableInventory
+    public var itemsReceived: PortableInventory
     public var protocolVersion: Int
 
     public init(tradeID: UUID, committedAtMs: Int64, remoteTrainerID: UUID?,
                 remoteDisplayName: String, pokemonSent: [UUID], pokemonReceived: [UUID],
-                tokensSent: Int, tokensReceived: Int, protocolVersion: Int) {
+                tokensSent: Int, tokensReceived: Int,
+                itemsSent: PortableInventory = PortableInventory(),
+                itemsReceived: PortableInventory = PortableInventory(),
+                protocolVersion: Int) {
         self.tradeID = tradeID
         self.committedAtMs = committedAtMs
         self.remoteTrainerID = remoteTrainerID
@@ -389,11 +413,13 @@ public struct PortableTradeRecord: Equatable, Sendable {
         self.pokemonReceived = pokemonReceived
         self.tokensSent = tokensSent
         self.tokensReceived = tokensReceived
+        self.itemsSent = itemsSent
+        self.itemsReceived = itemsReceived
         self.protocolVersion = protocolVersion
     }
 
     public var canonical: CanonicalValue {
-        .object([
+        var value: [String: CanonicalValue] = [
             "tradeId": .string(tradeID.ptbString),
             "committedAtMs": .int(committedAtMs),
             "remoteTrainerId": remoteTrainerID.map { CanonicalValue.string($0.ptbString) } ?? .null,
@@ -403,7 +429,15 @@ public struct PortableTradeRecord: Equatable, Sendable {
             "tokensSent": .int(tokensSent),
             "tokensReceived": .int(tokensReceived),
             "protocolVersion": .int(protocolVersion),
-        ])
+        ]
+        // Preserve schema-v1 payload hashes for historical records. Item
+        // fields are additive and only enter canonical bytes when something
+        // actually moved.
+        if !itemsSent.isEmpty || !itemsReceived.isEmpty {
+            value["itemsSent"] = itemsSent.canonical
+            value["itemsReceived"] = itemsReceived.canonical
+        }
+        return .object(value)
     }
 
     public init?(stored value: CanonicalValue) {
@@ -416,6 +450,8 @@ public struct PortableTradeRecord: Equatable, Sendable {
         pokemonReceived = value.list("pokemonReceived").compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) }
         tokensSent = value.int("tokensSent")
         tokensReceived = value.int("tokensReceived")
+        itemsSent = PortableInventory(stored: value["itemsSent"] ?? .object([:]))
+        itemsReceived = PortableInventory(stored: value["itemsReceived"] ?? .object([:]))
         protocolVersion = value.int("protocolVersion", 1)
     }
 }

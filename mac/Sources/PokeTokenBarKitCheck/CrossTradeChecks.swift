@@ -87,7 +87,8 @@ enum CrossTradeChecks {
         let driver = TradeDriver(
             sessionID: sessionID, isHost: false, trainerID: joinerTrainer,
             displayName: "MacBook", platform: .macOS, ledger: ledger,
-            ownedPokemon: [dragonite.id: dragonite], walletSpendable: 900_000_000)
+            ownedPokemon: [dragonite.id: dragonite], walletSpendable: 900_000_000,
+            ownedItems: PortableInventory(mint: 2))
 
         for frame in try driver.startAsJoiner(hostPublicKey: invitePayload.hostPublicKey,
                                               inviteSecret: invitePayload.inviteSecret) {
@@ -110,7 +111,9 @@ enum CrossTradeChecks {
         /// sides racing to lock against different versions of the proposal.
         func advance() throws {
             if !offered, !driver.peerCollection.isEmpty {
-                for frame in try driver.setOffer(pokemon: [dragonite.id], tokens: 0) {
+                for frame in try driver.setOffer(
+                    pokemon: [dragonite.id], tokens: 0,
+                    items: PortableInventory(mint: 1)) {
                     socket.write(frame)
                 }
                 offered = true
@@ -160,6 +163,10 @@ enum CrossTradeChecks {
                     ["bbbbbbbb-0000-4000-8000-00000000e001"])
         check.equal("Swift received the offered tokens", applied.tokensReceived, 50_000_000)
         check.equal("Swift sent no tokens", applied.tokensSent, 0)
+        check.equal("Swift sent its offered Mint", applied.itemsSent,
+                    PortableInventory(mint: 1))
+        check.equal("Swift received the offered items", applied.itemsReceived,
+                    PortableInventory(rareCandy: 2, shinyCharm: 1))
 
         // The Very Rare grade Windows has and macOS does not must survive the
         // wire intact rather than arriving as Rare.
@@ -183,6 +190,15 @@ enum CrossTradeChecks {
                     committed.list("receivedPokemon").compactMap(\.stringValue),
                     applied.removedPokemon.map(\.ptbString))
         check.equal("token flows agree", committed.int("tokensSent"), applied.tokensReceived)
+        check.equal("Python sent the Rare Candy Swift received",
+                    committed["itemsSent"]?.int("rareCandy") ?? -1,
+                    applied.itemsReceived.rareCandy)
+        check.equal("Python sent the Shiny Charm Swift received",
+                    committed["itemsSent"]?.int("shinyCharm") ?? -1,
+                    applied.itemsReceived.shinyCharm)
+        check.equal("Python received the Mint Swift sent",
+                    committed["itemsReceived"]?.int("mint") ?? -1,
+                    applied.itemsSent.mint)
 
         // No Pokemon gained or lost an owner across the two machines.
         let swiftAfter = Set(["aaaaaaaa-0000-4000-8000-0000000000d1"])

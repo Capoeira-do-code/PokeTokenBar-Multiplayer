@@ -10,18 +10,22 @@ admission control. The client proves possession before key agreement. HKDF-SHA25
 derives directional ChaCha20-Poly1305 keys; monotonically increasing sequence
 numbers and authenticated headers reject replay, reorder and cross-session use.
 
-Peers exchange only display name, platform, tradeable collection and spendable
-game-token balance. Each offer update clears both locks and confirmations.
+Peers exchange only display name, platform, tradeable collection, available
+Rare Candy/Mints/Shiny Charms, and spendable game-token balance. A capability
+flag keeps Pokémon/token-only trades compatible with older v1 builds. Each
+offer update clears both locks and confirmations.
 Commit uses two phases:
 
-1. Reserve offered UUIDs and game tokens and persist the journal.
+1. Reserve offered UUIDs, game tokens and item quantities and persist the journal.
 2. Both peers lock, confirm and persist `PREPARED` nonces.
 3. The host derives the deterministic commit certificate; both persist it.
 4. Project the transfer into the atomic native save, then mark `APPLIED`.
 
 Before a certificate, restart releases reservations. After a certificate,
 restart finishes projection. A trade ID in the completed set is a no-op on all
-replays. Historical Dex records remain even when current ownership moves.
+replays. Historical Dex records remain even when current ownership moves;
+committed item deltas are also recorded in the event ledger so later device
+sync cannot undo the transfer.
 
 PokeTokenBar game tokens are local game currency. They do not create usage,
 level Pokemon, change API history, or represent account credit.

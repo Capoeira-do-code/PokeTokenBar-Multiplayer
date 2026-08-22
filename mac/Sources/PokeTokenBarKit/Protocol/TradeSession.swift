@@ -25,6 +25,8 @@ public final class TradeDriver {
     public private(set) var peerPlatform = ""
     public private(set) var peerCollection: [TradePokemon] = []
     public private(set) var peerSpendableTokens = 0
+    public private(set) var peerInventory = PortableInventory()
+    public private(set) var peerSupportsItems = false
     public private(set) var selfOffer = TradeProtocol.Offer()
     public private(set) var peerOffer = TradeProtocol.Offer()
     /// Whether the peer has stated an offer at all. Distinct from "the offer is
@@ -36,6 +38,7 @@ public final class TradeDriver {
 
     private var ownedPokemon: [UUID: TradePokemon]
     private var walletSpendable: Int
+    private var ownedItems: PortableInventory
     private let clock: () -> Int64
     private let applyProjection: ((TradeLedger.AppliedTrade) throws -> Void)?
     /// Product persistence hook. The core remains I/O-free by default, while
@@ -47,6 +50,7 @@ public final class TradeDriver {
     public init(sessionID: UUID, isHost: Bool, trainerID: UUID, displayName: String,
                 platform: PortablePlatform, ledger: TradeLedger,
                 ownedPokemon: [UUID: TradePokemon], walletSpendable: Int,
+                ownedItems: PortableInventory = PortableInventory(),
                 clock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
                 persistLedger: ((TradeLedger) throws -> Void)? = nil,
                 applyProjection: ((TradeLedger.AppliedTrade) throws -> Void)? = nil) {
@@ -58,6 +62,7 @@ public final class TradeDriver {
         self.ledger = ledger
         self.ownedPokemon = ownedPokemon
         self.walletSpendable = walletSpendable
+        self.ownedItems = ownedItems
         self.clock = clock
         self.persistLedger = persistLedger
         self.applyProjection = applyProjection
@@ -157,8 +162,9 @@ public final class TradeDriver {
     /// is checked against a version of the trade that no longer exists — and
     /// editing your own offer would not clear your own lock.
     @discardableResult
-    public func setOffer(pokemon: [UUID], tokens: Int) throws -> [Data] {
-        selfOffer = TradeProtocol.Offer(pokemon: pokemon, tokens: tokens)
+    public func setOffer(pokemon: [UUID], tokens: Int,
+                         items: PortableInventory = PortableInventory()) throws -> [Data] {
+        selfOffer = TradeProtocol.Offer(pokemon: pokemon, tokens: tokens, items: items)
         session.updateProposal(currentProposal())
         return [try send(.proposalUpdate, .object(["offer": selfOffer.canonical]))]
     }
@@ -215,6 +221,8 @@ public final class TradeDriver {
         case .collection:
             peerCollection = payload.list("pokemon").compactMap(TradePokemon.init(stored:))
             peerSpendableTokens = payload.int("spendableTokens")
+            peerSupportsItems = payload.bool("supportsItemTrade")
+            peerInventory = PortableInventory(stored: payload["inventory"] ?? .object([:]))
             session.collectionsExchanged()
             session.updateProposal(currentProposal())
             return []
@@ -309,6 +317,7 @@ public final class TradeDriver {
                                peerDisplayName: peerDisplayName,
                                ownedPokemon: Set(ownedPokemon.keys),
                                walletSpendable: walletSpendable,
+                               ownedItems: ownedItems,
                                incomingPokemon: incoming, nowMs: clock())
         let nonce = TradeProtocol.newNonceHex()
         session.beginPrepare(nonceHex: nonce)
@@ -350,7 +359,9 @@ public final class TradeDriver {
         let reserved = ledger.reservedPokemon
         let tradeable = ownedPokemon.values.filter { !reserved.contains($0.id) }
         return [try send(.collection, TradeProtocol.collectionPayload(
-            tradeable, spendableTokens: ledger.availableTokens(walletSpendable: walletSpendable)))]
+            tradeable,
+            spendableTokens: ledger.availableTokens(walletSpendable: walletSpendable),
+            inventory: ledger.availableItems(ownedItems: ownedItems)))]
     }
 
     public func currentProposal() -> TradeProtocol.Proposal {

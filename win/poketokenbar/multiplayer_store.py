@@ -549,6 +549,12 @@ class MultiplayerStore:
                                         for raw in self.game.collection.values())
                 if mon and mon.id not in self.trade_ledger.reserved_pokemon}
 
+    def current_inventory(self) -> Inventory:
+        return Inventory(self.game.candies, self.game.mints, self.game.shiny_charms)
+
+    def tradeable_inventory(self) -> Inventory:
+        return self.trade_ledger.available_items(self.current_inventory())
+
     def persist_trade_ledger(self) -> None:
         self._sync_reservations()
         self.persist()
@@ -572,7 +578,8 @@ class MultiplayerStore:
             pokemon_sent=list(applied.removed_pokemon),
             pokemon_received=[p.id for p in applied.received_pokemon],
             tokens_sent=applied.tokens_sent, tokens_received=applied.tokens_received,
-            protocol_version=1)
+            protocol_version=1,
+            items_sent=applied.items_sent, items_received=applied.items_received)
         self.trade_history.append(record)
         self.ledger.append(
             self.identity.profile_id, self.identity.device_id, now,
@@ -582,11 +589,14 @@ class MultiplayerStore:
                 list(applied.removed_pokemon), list(applied.received_pokemon),
                 applied.tokens_sent, applied.tokens_received,
                 applied.peer_trainer, applied.peer_display_name,
-                applied.certificate_hex, self.ledger.watermarks, 1, now))
+                applied.certificate_hex, self.ledger.watermarks, 1, now,
+                items_sent=applied.items_sent,
+                items_received=applied.items_received))
 
     def _sync_reservations(self) -> None:
         self.game.set_reservations(self.trade_ledger.reserved_pokemon,
-                                   self.trade_ledger.reserved_tokens)
+                                   self.trade_ledger.reserved_tokens,
+                                   self.trade_ledger.reserved_items)
 
     # ---- sync projection ---------------------------------------------
 

@@ -44,9 +44,12 @@ public struct TradeJournal: Equatable, Sendable {
     public var reservedPokemon: [UUID]
     /// Game tokens held out of the shop and out of any other trade.
     public var reservedTokens: Int
+    /// Inventory quantities held out of use and any other trade.
+    public var reservedItems: PortableInventory
     /// Full records for what is coming in, so APPLY needs nothing from the wire.
     public var incomingPokemon: [TradePokemon]
     public var incomingTokens: Int
+    public var incomingItems: PortableInventory
     public var selfNonceHex: String?
     public var certificate: TradeProtocol.CommitCertificate?
     public var updatedAtMs: Int64
@@ -54,7 +57,9 @@ public struct TradeJournal: Equatable, Sendable {
     public init(tradeID: UUID, stage: Stage, proposal: TradeProtocol.Proposal,
                 selfTrainer: UUID, peerTrainer: UUID, peerDisplayName: String,
                 reservedPokemon: [UUID], reservedTokens: Int,
+                reservedItems: PortableInventory = PortableInventory(),
                 incomingPokemon: [TradePokemon] = [], incomingTokens: Int = 0,
+                incomingItems: PortableInventory = PortableInventory(),
                 selfNonceHex: String? = nil,
                 certificate: TradeProtocol.CommitCertificate? = nil,
                 updatedAtMs: Int64) {
@@ -66,8 +71,10 @@ public struct TradeJournal: Equatable, Sendable {
         self.peerDisplayName = peerDisplayName
         self.reservedPokemon = reservedPokemon
         self.reservedTokens = reservedTokens
+        self.reservedItems = reservedItems
         self.incomingPokemon = incomingPokemon
         self.incomingTokens = incomingTokens
+        self.incomingItems = incomingItems
         self.selfNonceHex = selfNonceHex
         self.certificate = certificate
         self.updatedAtMs = updatedAtMs
@@ -83,9 +90,11 @@ public struct TradeJournal: Equatable, Sendable {
             "peerDisplayName": .string(peerDisplayName),
             "reservedPokemon": .strings(reservedPokemon.map(\.ptbString).sorted()),
             "reservedTokens": .int(reservedTokens),
+            "reservedItems": reservedItems.canonical,
             "incomingPokemon": .array(incomingPokemon
                 .sorted { $0.id.ptbString < $1.id.ptbString }.map(\.stored)),
             "incomingTokens": .int(incomingTokens),
+            "incomingItems": incomingItems.canonical,
             "selfNonce": selfNonceHex.map { CanonicalValue.string($0) } ?? .null,
             "certificate": certificate?.canonical ?? .null,
             "updatedAtMs": .int(updatedAtMs),
@@ -108,8 +117,10 @@ public struct TradeJournal: Equatable, Sendable {
         reservedPokemon = value.list("reservedPokemon")
             .compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) }
         reservedTokens = value.int("reservedTokens")
+        reservedItems = PortableInventory(stored: value["reservedItems"] ?? .object([:]))
         incomingPokemon = value.list("incomingPokemon").compactMap(TradePokemon.init(stored:))
         incomingTokens = value.int("incomingTokens")
+        incomingItems = PortableInventory(stored: value["incomingItems"] ?? .object([:]))
         selfNonceHex = value.strOrNil("selfNonce")
         certificate = value["certificate"].flatMap(TradeProtocol.CommitCertificate.init(stored:))
         updatedAtMs = value.int64OrNil("updatedAtMs") ?? 0
@@ -132,6 +143,7 @@ public struct TradeLedger: Equatable, Sendable {
         case pokemonNotOwned(UUID)
         case pokemonAlreadyReserved(UUID)
         case insufficientTokens(required: Int, available: Int)
+        case insufficientItems(required: PortableInventory, available: PortableInventory)
         case alreadyCompleted(UUID)
         case noSuchTrade(UUID)
         case notAtCommitPoint(UUID)
@@ -165,13 +177,24 @@ public struct TradeLedger: Equatable, Sendable {
         max(0, walletSpendable - reservedTokens)
     }
 
+    public var reservedItems: PortableInventory {
+        journals.values
+            .filter { $0.stage != .aborted && $0.stage != .applied }
+            .reduce(PortableInventory()) { $0.adding($1.reservedItems) }
+    }
+
+    public func availableItems(ownedItems: PortableInventory) -> PortableInventory {
+        ownedItems.subtracting(reservedItems)
+    }
+
     /// Check an offer against the live state before anything is written.
     ///
     /// Runs *before* the journal so a trade that cannot be honoured is refused
     /// while refusing is still free.
     public func validateOffer(_ offer: TradeProtocol.Offer,
                               ownedPokemon: Set<UUID>,
-                              walletSpendable: Int) throws {
+                              walletSpendable: Int,
+                              ownedItems: PortableInventory = PortableInventory()) throws {
         for id in offer.pokemon {
             guard ownedPokemon.contains(id) else { throw LedgerError.pokemonNotOwned(id) }
             guard !reservedPokemon.contains(id) else { throw LedgerError.pokemonAlreadyReserved(id) }
@@ -179,6 +202,11 @@ public struct TradeLedger: Equatable, Sendable {
         let available = availableTokens(walletSpendable: walletSpendable)
         guard offer.tokens <= available else {
             throw LedgerError.insufficientTokens(required: offer.tokens, available: available)
+        }
+        let itemAvailability = availableItems(ownedItems: ownedItems)
+        guard itemAvailability.covers(offer.items) else {
+            throw LedgerError.insufficientItems(required: offer.items,
+                                                available: itemAvailability)
         }
     }
 
@@ -188,20 +216,24 @@ public struct TradeLedger: Equatable, Sendable {
     public mutating func reserve(tradeID: UUID, proposal: TradeProtocol.Proposal,
                                  selfTrainer: UUID, peerTrainer: UUID, peerDisplayName: String,
                                  ownedPokemon: Set<UUID>, walletSpendable: Int,
+                                 ownedItems: PortableInventory = PortableInventory(),
                                  incomingPokemon: [TradePokemon], nowMs: Int64) throws -> TradeJournal {
         guard !completedTradeIDs.contains(tradeID) else {
             throw LedgerError.alreadyCompleted(tradeID)
         }
         let offer = proposal.offer(for: selfTrainer)
         let incoming = proposal.counterOffer(for: selfTrainer)
-        try validateOffer(offer, ownedPokemon: ownedPokemon, walletSpendable: walletSpendable)
+        try validateOffer(offer, ownedPokemon: ownedPokemon,
+                          walletSpendable: walletSpendable, ownedItems: ownedItems)
 
         let journal = TradeJournal(
             tradeID: tradeID, stage: .reserved, proposal: proposal,
             selfTrainer: selfTrainer, peerTrainer: peerTrainer,
             peerDisplayName: peerDisplayName,
             reservedPokemon: offer.pokemon, reservedTokens: offer.tokens,
+            reservedItems: offer.items,
             incomingPokemon: incomingPokemon, incomingTokens: incoming.tokens,
+            incomingItems: incoming.items,
             updatedAtMs: nowMs)
         journals[tradeID] = journal
         return journal
@@ -235,6 +267,8 @@ public struct TradeLedger: Equatable, Sendable {
         public var receivedPokemon: [TradePokemon]
         public var tokensSent: Int
         public var tokensReceived: Int
+        public var itemsSent: PortableInventory
+        public var itemsReceived: PortableInventory
         public var peerTrainer: UUID
         public var peerDisplayName: String
         public var certificateHex: String
@@ -261,6 +295,8 @@ public struct TradeLedger: Equatable, Sendable {
             receivedPokemon: journal.incomingPokemon,
             tokensSent: journal.reservedTokens,
             tokensReceived: journal.incomingTokens,
+            itemsSent: journal.reservedItems,
+            itemsReceived: journal.incomingItems,
             peerTrainer: journal.peerTrainer,
             peerDisplayName: journal.peerDisplayName,
             certificateHex: certificate.value)
@@ -286,6 +322,7 @@ public struct TradeLedger: Equatable, Sendable {
         journal.stage = .aborted
         journal.reservedPokemon = []
         journal.reservedTokens = 0
+        journal.reservedItems = PortableInventory()
         journal.updatedAtMs = nowMs
         journals[tradeID] = journal
     }

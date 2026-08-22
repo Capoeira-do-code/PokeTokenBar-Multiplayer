@@ -351,6 +351,10 @@ public enum Reconciler {
             guard state.trades[tradeID] == nil else { continue }
             let tokensSent = max(0, event.payload.int("tokensSent"))
             let tokensReceived = max(0, event.payload.int("tokensReceived"))
+            let itemsSent = PortableInventory(
+                stored: event.payload["itemsSent"] ?? .object([:]))
+            let itemsReceived = PortableInventory(
+                stored: event.payload["itemsReceived"] ?? .object([:]))
             sent += tokensSent
             received += tokensReceived
             state.trades[tradeID] = PortableTradeRecord(
@@ -363,6 +367,7 @@ public enum Reconciler {
                 pokemonReceived: event.payload.list("pokemonReceived")
                     .compactMap { TradePokemon(stored: $0)?.id },
                 tokensSent: tokensSent, tokensReceived: tokensReceived,
+                itemsSent: itemsSent, itemsReceived: itemsReceived,
                 protocolVersion: event.payload.int("protocolVersion", 1))
         }
         state.wallet.tradeSent = sent
@@ -409,6 +414,7 @@ public enum Reconciler {
     private static func applyInventory(_ events: [SyncEvent], into state: inout CanonicalGameState) {
         var counts: [String: Int] = [:]
         var seenGrants: Set<String> = []
+        var seenTrades: Set<UUID> = []
 
         for event in events.sorted(by: SyncEvent.canonicalOrder) {
             switch event.type {
@@ -426,6 +432,16 @@ public enum Reconciler {
                 counts[event.payload.str("item"), default: 0] += max(1, event.payload.int("count"))
             case .itemUsed:
                 counts[event.payload.str("item"), default: 0] -= max(1, event.payload.int("count"))
+            case .tradeCommitted:
+                guard let tradeID = event.payload.uuidOrNil("tradeId"),
+                      seenTrades.insert(tradeID).inserted else { continue }
+                let sent = PortableInventory(
+                    stored: event.payload["itemsSent"] ?? .object([:]))
+                let received = PortableInventory(
+                    stored: event.payload["itemsReceived"] ?? .object([:]))
+                counts["rare_candy", default: 0] += received.rareCandy - sent.rareCandy
+                counts["mint", default: 0] += received.mint - sent.mint
+                counts["shiny_charm", default: 0] += received.shinyCharm - sent.shinyCharm
             default:
                 break
             }

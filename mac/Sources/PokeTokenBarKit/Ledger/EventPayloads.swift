@@ -192,6 +192,8 @@ public enum EventPayload {
     public static func tradeCommitted(tradeID: UUID, proposalHash: String,
                                       removed: [UUID], received: [TradePokemon],
                                       tokensSent: Int, tokensReceived: Int,
+                                      itemsSent: PortableInventory = PortableInventory(),
+                                      itemsReceived: PortableInventory = PortableInventory(),
                                       remoteTrainerID: UUID?, remoteDisplayName: String,
                                       commitCertificateHex: String,
                                       knownWatermarks: DeviceWatermarks,
@@ -205,6 +207,8 @@ public enum EventPayload {
                 .map(\.stored)),
             "tokensSent": .int(tokensSent),
             "tokensReceived": .int(tokensReceived),
+            "itemsSent": itemsSent.canonical,
+            "itemsReceived": itemsReceived.canonical,
             "remoteTrainerId": remoteTrainerID.map { CanonicalValue.string($0.ptbString) } ?? .null,
             "remoteDisplayName": .string(remoteDisplayName),
             "commitCertificate": .string(commitCertificateHex),
@@ -215,12 +219,14 @@ public enum EventPayload {
     }
 
     public static func tradePrepared(tradeID: UUID, proposalHash: String,
-                                     reservedPokemon: [UUID], reservedTokens: Int) -> CanonicalValue {
+                                     reservedPokemon: [UUID], reservedTokens: Int,
+                                     reservedItems: PortableInventory = PortableInventory()) -> CanonicalValue {
         .object([
             "tradeId": .string(tradeID.ptbString),
             "proposalHash": .string(proposalHash),
             "reservedPokemon": .strings(reservedPokemon.map(\.ptbString).sorted()),
             "reservedTokens": .int(reservedTokens),
+            "reservedItems": reservedItems.canonical,
         ])
     }
 

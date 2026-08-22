@@ -293,6 +293,16 @@
               ],
               "tokensSent": 0,
               "tokensReceived": 0,
+              "itemsSent": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
+              "itemsReceived": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
               "remoteTrainerId": "bbbbbbbb-0000-4000-8000-00000000000b",
               "remoteDisplayName": "Ash",
               "commitCertificate": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -368,6 +378,16 @@
               "pokemonReceived": [],
               "tokensSent": 0,
               "tokensReceived": 0,
+              "itemsSent": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
+              "itemsReceived": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
               "remoteTrainerId": "bbbbbbbb-0000-4000-8000-00000000000b",
               "remoteDisplayName": "Misty",
               "commitCertificate": "3333333333333333333333333333333333333333333333333333333333333333",
@@ -549,6 +569,16 @@
               "pokemonReceived": [],
               "tokensSent": 300000000,
               "tokensReceived": 0,
+              "itemsSent": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
+              "itemsReceived": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
               "remoteTrainerId": "bbbbbbbb-0000-4000-8000-00000000000b",
               "remoteDisplayName": "Brock",
               "commitCertificate": "5555555555555555555555555555555555555555555555555555555555555555",
@@ -1116,6 +1146,113 @@
       }
     },
     {
+      "name": "O-item-trade",
+      "description": "committed item deltas and history survive device sync",
+      "profileId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "ledger": {
+        "events": [
+          {
+            "eventId": "d0299305-086e-85ec-a25e-37ab5d796d14",
+            "profileId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "deviceId": "22222222-0000-4000-8000-000000000002",
+            "deviceSequence": 1,
+            "timestampMs": 1750000060000,
+            "type": "ITEM_GRANTED",
+            "payload": {
+              "grantId": "99999999-0000-4000-8000-item-rare_candy",
+              "item": "rare_candy",
+              "count": 3
+            }
+          },
+          {
+            "eventId": "6a116d9d-90d7-8700-95dc-a6958a008b1d",
+            "profileId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "deviceId": "22222222-0000-4000-8000-000000000002",
+            "deviceSequence": 2,
+            "timestampMs": 1750000120000,
+            "type": "ITEM_GRANTED",
+            "payload": {
+              "grantId": "99999999-0000-4000-8000-item-mint",
+              "item": "mint",
+              "count": 2
+            }
+          },
+          {
+            "eventId": "5cd68016-5a03-8914-afd8-3c7379fe4dbb",
+            "profileId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "deviceId": "22222222-0000-4000-8000-000000000002",
+            "deviceSequence": 3,
+            "timestampMs": 1750000180000,
+            "type": "ITEM_GRANTED",
+            "payload": {
+              "grantId": "99999999-0000-4000-8000-item-shiny_charm",
+              "item": "shiny_charm",
+              "count": 1
+            }
+          },
+          {
+            "eventId": "a3a42135-f072-8699-8e97-4a3d6056bd8d",
+            "profileId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "deviceId": "22222222-0000-4000-8000-000000000002",
+            "deviceSequence": 4,
+            "timestampMs": 1750000240000,
+            "type": "TRADE_COMMITTED",
+            "payload": {
+              "tradeId": "cccccccc-0000-4000-8000-00000000c004",
+              "proposalHash": "8888888888888888888888888888888888888888888888888888888888888888",
+              "pokemonRemoved": [],
+              "pokemonReceived": [],
+              "tokensSent": 0,
+              "tokensReceived": 0,
+              "itemsSent": {
+                "rareCandy": 2,
+                "mint": 0,
+                "shinyCharm": 1
+              },
+              "itemsReceived": {
+                "rareCandy": 0,
+                "mint": 1,
+                "shinyCharm": 0
+              },
+              "remoteTrainerId": "bbbbbbbb-0000-4000-8000-00000000000b",
+              "remoteDisplayName": "Misty",
+              "commitCertificate": "9999999999999999999999999999999999999999999999999999999999999999",
+              "knownWatermarks": {
+                "22222222-0000-4000-8000-000000000002": 3
+              },
+              "protocolVersion": 1,
+              "committedAtMs": 1750000850000
+            }
+          }
+        ],
+        "watermarks": {
+          "22222222-0000-4000-8000-000000000002": 4
+        },
+        "compactedUsage": 0
+      },
+      "expected": {
+        "stateHash": "ac0d72ffa10f771df287fe0b65fd1365355090433df13c2c36f9ad1324c42726",
+        "walletSpendable": 0,
+        "walletEarned": 0,
+        "shopSpent": 0,
+        "collectionIds": [],
+        "dexSpeciesIds": [],
+        "pendingRecoveryXp": 0,
+        "activePokemonId": null,
+        "inventory": {
+          "rareCandy": 1,
+          "mint": 3,
+          "shinyCharm": 0
+        },
+        "tradeIds": [
+          "cccccccc-0000-4000-8000-00000000c004"
+        ],
+        "revokedDeviceIds": [],
+        "violatedInvariants": [],
+        "noteKinds": []
+      }
+    },
+    {
       "name": "P-dex-survives-trade",
       "description": "trading a Pokemon away does not erase its Pokedex entries",
       "profileId": "aaaaaaaa-0000-4000-8000-000000000001",
@@ -1201,6 +1338,16 @@
               "pokemonReceived": [],
               "tokensSent": 0,
               "tokensReceived": 0,
+              "itemsSent": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
+              "itemsReceived": {
+                "rareCandy": 0,
+                "mint": 0,
+                "shinyCharm": 0
+              },
               "remoteTrainerId": "bbbbbbbb-0000-4000-8000-00000000000b",
               "remoteDisplayName": "Gary",
               "commitCertificate": "7777777777777777777777777777777777777777777777777777777777777777",

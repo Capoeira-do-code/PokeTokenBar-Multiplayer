@@ -23,7 +23,8 @@ behaviour aligned.
 
 The interoperability core is implemented and verified across Swift and Python.
 Both applications now use it for portable save import/export, real encrypted
-LAN or Internet trades against the player's live collection and wallet, and
+LAN or Internet trades against the player's live collection, item inventory
+and wallet, and
 confirmed event-ledger sync with a preview on both devices. On macOS, **Trade**
 opens a persistent standalone window; on both platforms, device synchronization
 lives inside **Settings → Devices & Sync**. A successful coded LAN sync pairs device identity keys for later
@@ -32,7 +33,8 @@ opens Cloudflare. Internet sync always requires a fresh code. Cross-language
 tests exercise real TCP trade and sync frames.
 
 Open **Save Transfer** to move or back up progress, or **Trade** to host/join a
-one-use `PTB1` session. Both trainers review offers, lock them, then confirm. A
+one-use `PTB1` session. Offers can contain Pokémon, PokeTokenBar game tokens,
+Rare Candy, Mints and Shiny Charms. Both trainers review offers, lock them, then confirm. A
 certificate-backed transaction journal makes restart recovery idempotent. See
 the normative [trade protocol](docs/trade-protocol-v1.md),
 [sync protocol](docs/sync-protocol-v1.md), and

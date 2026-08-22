@@ -22,7 +22,7 @@ from poketokenbar.interop import balance, event as ev, payloads, reconciler  # n
 from poketokenbar.interop.event import SyncEvent, Watermarks  # noqa: E402
 from poketokenbar.interop.event_ledger import EventLedger  # noqa: E402
 from poketokenbar.interop.identity import MACOS, WINDOWS, DeviceRecord  # noqa: E402
-from poketokenbar.interop.model import TradePokemon  # noqa: E402
+from poketokenbar.interop.model import Inventory, TradePokemon  # noqa: E402
 
 WIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAC_ROOT = WIN_ROOT.parent / "mac"
@@ -247,6 +247,25 @@ def scenario_item_outcomes() -> tuple[EventLedger, str]:
     return ledger, "mint and post-evolution progress replay as recorded outcomes"
 
 
+def scenario_item_trade() -> tuple[EventLedger, str]:
+    """O — a committed item transfer survives cross-platform reconciliation."""
+    ledger = EventLedger()
+    win = Builder(ledger, WIN_DEV)
+    for item, count in (("rare_candy", 3), ("mint", 2), ("shiny_charm", 1)):
+        win.add(ev.ITEM_GRANTED, payloads.item_granted(
+            f"99999999-0000-4000-8000-item-{item}", item, count))
+    win.add(ev.TRADE_COMMITTED, payloads.trade_committed(
+        trade_id="cccccccc-0000-4000-8000-00000000c004",
+        proposal_hash="88" * 32, removed=[], received=[],
+        tokens_sent=0, tokens_received=0, remote_trainer_id=OTHER_PROFILE,
+        remote_display_name="Misty", commit_certificate_hex="99" * 32,
+        known_watermarks=Watermarks({WIN_DEV: ledger.watermarks.get(WIN_DEV)}),
+        protocol_version=1, committed_at_ms=T0 + 850_000,
+        items_sent=Inventory(rare_candy=2, shiny_charm=1),
+        items_received=Inventory(mint=1)))
+    return ledger, "committed item deltas and history survive device sync"
+
+
 SCENARIOS = {
     "A-independent-progression": scenario_a,
     "B-duplicate-usage": scenario_b,
@@ -258,6 +277,7 @@ SCENARIOS = {
     "H-duplicate-event-delivery": scenario_h,
     "M-device-revocation": scenario_devices,
     "N-item-outcomes": scenario_item_outcomes,
+    "O-item-trade": scenario_item_trade,
     "P-dex-survives-trade": scenario_graduation,
 }
 

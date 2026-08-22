@@ -14,6 +14,7 @@ struct MultiplayerView: View {
     @State private var search = ""
     @State private var tokenText = "0"
     @State private var selectedPokemon: Set<UUID> = []
+    @State private var selectedItems: [ItemKind: Int] = [:]
     @State private var owned: [TradePokemon] = []
 
     var body: some View {
@@ -85,6 +86,7 @@ struct MultiplayerView: View {
                     collectionPicker
                     peerCollectionPreview
                 }
+                itemPicker
                 offerEditor
                 offerSummary
             } else {
@@ -105,7 +107,7 @@ struct MultiplayerView: View {
                             Text(record.remoteDisplayName.isEmpty
                                  ? "Trainer" : record.remoteDisplayName)
                                 .font(.caption.weight(.semibold))
-                            Text("Sent \(record.pokemonSent.count) Pokémon + \(TokenFormatter.compact(record.tokensSent)); received \(record.pokemonReceived.count) + \(TokenFormatter.compact(record.tokensReceived))")
+                            Text("Sent \(record.pokemonSent.count) Pokémon + \(TokenFormatter.compact(record.tokensSent)) + \(itemSummary(record.itemsSent)); received \(record.pokemonReceived.count) + \(TokenFormatter.compact(record.tokensReceived)) + \(itemSummary(record.itemsReceived))")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 3)
@@ -209,7 +211,8 @@ struct MultiplayerView: View {
             Spacer()
             Button("1 · Update Exact Offer") {
                 trade.updateOffer(pokemon: Array(selectedPokemon),
-                                  tokens: Int(tokenText.filter(\.isNumber)) ?? 0)
+                                  tokens: Int(tokenText.filter(\.isNumber)) ?? 0,
+                                  items: selectedItemOffer)
             }
             .buttonStyle(.borderedProminent)
             .disabled(trade.selfLocked)
@@ -237,6 +240,8 @@ struct MultiplayerView: View {
             }
             Text("\(TokenFormatter.grouped(offer.tokens)) tokens")
                 .font(.caption.weight(.semibold))
+            Text(itemSummary(offer.items))
+                .font(.caption2).foregroundStyle(.secondary)
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -352,6 +357,11 @@ struct MultiplayerView: View {
             $0.currentSpeciesID < $1.currentSpeciesID
         }) ?? []
         selectedPokemon.formIntersection(Set(owned.map(\.id)))
+        let available = (try? multiplayer.tradeableInventory()) ?? PortableInventory()
+        for kind in ItemKind.allCases {
+            selectedItems[kind] = min(selectedItems[kind, default: 0],
+                                      itemCount(kind, in: available))
+        }
     }
 
     private func newTrade() {
@@ -360,12 +370,81 @@ struct MultiplayerView: View {
         search = ""
         tokenText = "0"
         selectedPokemon.removeAll()
+        selectedItems.removeAll()
         reloadOwned()
     }
 
     private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    private var selectedItemOffer: PortableInventory {
+        PortableInventory(
+            rareCandy: selectedItems[.rareCandy, default: 0],
+            mint: selectedItems[.mint, default: 0],
+            shinyCharm: selectedItems[.shinyCharm, default: 0])
+    }
+
+    private var itemPicker: some View {
+        let available = (try? multiplayer.tradeableInventory()) ?? PortableInventory()
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("YOUR ITEMS · choose quantities")
+                    .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                Spacer()
+                Text(trade.peerSupportsItems
+                     ? "Peer available: \(itemSummary(trade.peerInventory))"
+                     : "Waiting for item-trade support from peer")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                ForEach(ItemKind.allCases, id: \.self) { kind in
+                    let maximum = itemCount(kind, in: available)
+                    HStack(spacing: 6) {
+                        ItemIconView(kind: kind, size: 24)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(companion.l.itemName(kind)).font(.caption.weight(.semibold))
+                            Stepper(value: itemBinding(kind, maximum: maximum), in: 0...maximum) {
+                                Text("\(selectedItems[kind, default: 0]) of \(maximum)")
+                                    .font(.caption2.monospacedDigit())
+                            }
+                        }
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            if !trade.peerSupportsItems {
+                Text("Pokémon and token trades remain compatible; item controls unlock when both builds support items.")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+        .disabled(trade.selfLocked || !trade.peerSupportsItems)
+    }
+
+    private func itemBinding(_ kind: ItemKind, maximum: Int) -> Binding<Int> {
+        Binding(
+            get: { min(selectedItems[kind, default: 0], maximum) },
+            set: { selectedItems[kind] = min(max(0, $0), maximum) })
+    }
+
+    private func itemCount(_ kind: ItemKind, in inventory: PortableInventory) -> Int {
+        switch kind {
+        case .rareCandy: return inventory.rareCandy
+        case .mint: return inventory.mint
+        case .shinyCharm: return inventory.shinyCharm
+        }
+    }
+
+    private func itemSummary(_ inventory: PortableInventory) -> String {
+        var parts: [String] = []
+        if inventory.rareCandy > 0 { parts.append("\(inventory.rareCandy) Rare Candy") }
+        if inventory.mint > 0 { parts.append("\(inventory.mint) Mint") }
+        if inventory.shinyCharm > 0 { parts.append("\(inventory.shinyCharm) Shiny Charm") }
+        return parts.isEmpty ? "no items" : parts.joined(separator: ", ")
     }
 }
 

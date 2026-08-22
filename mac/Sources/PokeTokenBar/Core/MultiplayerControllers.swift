@@ -24,6 +24,8 @@ final class MacTradeController {
     private(set) var peerPlatform = ""
     private(set) var peerCollection: [TradePokemon] = []
     private(set) var peerSpendable = 0
+    private(set) var peerInventory = PortableInventory()
+    private(set) var peerSupportsItems = false
     private(set) var selfOffer = TradeProtocol.Offer()
     private(set) var peerOffer = TradeProtocol.Offer()
     private(set) var selfLocked = false
@@ -133,12 +135,20 @@ final class MacTradeController {
         }
     }
 
-    func updateOffer(pokemon: [UUID], tokens: Int) {
+    func updateOffer(pokemon: [UUID], tokens: Int,
+                     items: PortableInventory = PortableInventory()) {
         perform { driver in
             guard tokens >= 0, tokens <= (try self.store.spendableTokens()) else {
                 throw MacMultiplayerControllerError.invalidTokenOffer
             }
-            try await self.send(driver.setOffer(pokemon: Array(Set(pokemon)), tokens: tokens))
+            guard (try self.store.tradeableInventory()).covers(items) else {
+                throw MacMultiplayerControllerError.invalidItemOffer
+            }
+            guard items.isEmpty || driver.peerSupportsItems else {
+                throw MacMultiplayerControllerError.itemTradeUnsupported
+            }
+            try await self.send(driver.setOffer(
+                pokemon: Array(Set(pokemon)), tokens: tokens, items: items))
         }
     }
 
@@ -203,6 +213,7 @@ final class MacTradeController {
             platform: .macOS, ledger: store.tradeLedger,
             ownedPokemon: try store.ownedPokemon(),
             walletSpendable: try store.spendableTokens(),
+            ownedItems: try store.currentInventory(),
             persistLedger: { [weak store = store] value in try store?.replaceTradeLedger(value) },
             applyProjection: { [weak store = store] applied in try store?.applyTrade(applied) })
     }
@@ -267,6 +278,8 @@ final class MacTradeController {
         peerPlatform = driver.peerPlatform
         peerCollection = driver.peerCollection
         peerSpendable = driver.peerSpendableTokens
+        peerInventory = driver.peerInventory
+        peerSupportsItems = driver.peerSupportsItems
         selfOffer = driver.selfOffer
         peerOffer = driver.peerOffer
         selfLocked = driver.session.selfLocked
@@ -318,6 +331,7 @@ final class MacTradeController {
         status = "Idle"; if clearCode { inviteCode = "" }
         errorMessage = nil; peerName = ""; peerPlatform = ""
         peerCollection = []; peerSpendable = 0
+        peerInventory = PortableInventory(); peerSupportsItems = false
         selfOffer = .init(); peerOffer = .init()
         selfLocked = false; peerLocked = false
         selfConfirmed = false; peerConfirmed = false; committed = false
@@ -833,6 +847,8 @@ enum MacMultiplayerControllerError: LocalizedError {
     case wrongInviteKind
     case invalidEndpoint
     case invalidTokenOffer
+    case invalidItemOffer
+    case itemTradeUnsupported
     case noConnection
     case noSession
     case profileMismatch
@@ -843,6 +859,8 @@ enum MacMultiplayerControllerError: LocalizedError {
         case .wrongInviteKind: return "That code is for a different PokeTokenBar action."
         case .invalidEndpoint: return "The invite contains an invalid endpoint."
         case .invalidTokenOffer: return "The game-token offer exceeds the available wallet."
+        case .invalidItemOffer: return "The item offer exceeds your available inventory."
+        case .itemTradeUnsupported: return "The other trainer needs a newer build to trade items."
         case .noConnection: return "No trainer or device is connected."
         case .noSession: return "The encrypted session is no longer available."
         case .profileMismatch: return "That device belongs to another profile. Import its save instead."

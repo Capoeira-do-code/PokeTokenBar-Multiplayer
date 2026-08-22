@@ -36,6 +36,14 @@ swift test --enable-code-coverage
 PROF=$(find .build -name 'default.profdata' | head -1)
 # dSYM 안에도 같은 이름의 DWARF 바이너리가 있어 head -1 이 그걸 집으면 llvm-cov 가 실패한다 → 제외.
 BIN=$(find .build -name 'PokeTokenBarPackageTests' -type f ! -path '*.dSYM/*' | head -1)
+# Xcode 27's native SwiftPM build no longer emits the legacy
+# PokeTokenBarPackageTests runner. Coverage lives on the executable inside the
+# xctest bundle instead. Keep both layouts so the gate works with stable and
+# beta toolchains.
+if [[ -z "$BIN" ]]; then
+  BIN=$(find .build -path '*/PokeTokenBarTests.xctest/Contents/MacOS/PokeTokenBarTests' \
+    -type f ! -path '*.dSYM/*' | head -1)
+fi
 if [[ -z "$PROF" || -z "$BIN" ]]; then
   echo "✗ 커버리지 산출물(profdata/binary)을 찾지 못했습니다." >&2
   exit 1
@@ -43,15 +51,30 @@ fi
 
 echo
 echo "▶ 로직 코어 커버리지 (임계값 ${THRESHOLD}%)"
-REPORT=$(xcrun llvm-cov report "$BIN" -instr-profile="$PROF" "${LOGIC_CORE[@]}" 2>/dev/null)
-echo "$REPORT"
-
-# TOTAL 행의 라인 커버리지(%) 추출 — 컬럼: ... Lines MissedLines Cover(=$10)
-COVER=$(echo "$REPORT" | awk '/^TOTAL/ { gsub("%","",$10); print $10 }')
-if [[ -z "$COVER" ]]; then
-  echo "✗ 커버리지 수치 파싱 실패." >&2
+FULL_REPORT=$(xcrun llvm-cov report "$BIN" -instr-profile="$PROF" 2>/dev/null)
+# LLVM 21/Xcode 27 ignores the older positional source filter syntax. Select
+# the intended rows ourselves and aggregate Lines/MissedLines, while retaining
+# compatibility with the report shape from earlier toolchains.
+echo "$FULL_REPORT" | awk 'NR <= 2'
+TOTAL_LINES=0
+MISSED_LINES=0
+for source in "${LOGIC_CORE[@]}"; do
+  ROW=$(awk -v source="$source" '$1 == source { print; exit }' <<< "$FULL_REPORT")
+  if [[ -z "$ROW" ]]; then
+    echo "✗ 커버리지 보고서에서 $source 를 찾지 못했습니다." >&2
+    exit 1
+  fi
+  echo "$ROW"
+  read -r LINES MISSED <<< "$(awk '{ print $8, $9 }' <<< "$ROW")"
+  TOTAL_LINES=$((TOTAL_LINES + LINES))
+  MISSED_LINES=$((MISSED_LINES + MISSED))
+done
+if [[ "$TOTAL_LINES" -le 0 ]]; then
+  echo "✗ 커버리지 라인 수 파싱 실패." >&2
   exit 1
 fi
+COVER=$(awk "BEGIN { printf \"%.2f\", 100 * ($TOTAL_LINES - $MISSED_LINES) / $TOTAL_LINES }")
+echo "LOGIC_CORE lines=$TOTAL_LINES missed=$MISSED_LINES cover=${COVER}%"
 
 echo
 # 소수 비교는 awk 로 (bash 정수 비교 회피)

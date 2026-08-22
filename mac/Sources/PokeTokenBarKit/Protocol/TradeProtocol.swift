@@ -40,29 +40,39 @@ public enum TradeProtocol {
 
     /// What one trainer is putting up.
     ///
-    /// Both halves may be empty, one may be empty, or both may hold Pokemon and
-    /// tokens — every combination the specification lists is just a value of
+    /// Every asset class may be empty, or the offer may combine Pokemon,
+    /// game tokens and inventory items — every combination is just a value of
     /// this type, so none of them needs a special case.
     public struct Offer: Equatable, Sendable {
         public var pokemon: [UUID]
         public var tokens: Int
+        public var items: PortableInventory
 
-        public init(pokemon: [UUID] = [], tokens: Int = 0) {
+        public init(pokemon: [UUID] = [], tokens: Int = 0,
+                    items: PortableInventory = PortableInventory()) {
             self.pokemon = pokemon
             self.tokens = max(0, tokens)
+            self.items = items
         }
 
-        public var isEmpty: Bool { pokemon.isEmpty && tokens == 0 }
+        public var isEmpty: Bool { pokemon.isEmpty && tokens == 0 && items.isEmpty }
 
         public var canonical: CanonicalValue {
             // Sorted so that re-ordering the UI list does not change the hash.
-            .object(["pokemon": .strings(pokemon.map(\.ptbString).sorted()),
-                     "tokens": .int(tokens)])
+            var value: [String: CanonicalValue] = [
+                "pokemon": .strings(pokemon.map(\.ptbString).sorted()),
+                "tokens": .int(tokens),
+            ]
+            // Preserve the exact original v1 hash when no objects are offered,
+            // so updated clients can still trade Pokemon/tokens with v1 peers.
+            if !items.isEmpty { value["items"] = items.canonical }
+            return .object(value)
         }
 
         public init(stored value: CanonicalValue) {
             pokemon = value.list("pokemon").compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) }
             tokens = max(0, value.int("tokens"))
+            items = PortableInventory(stored: value["items"] ?? .object([:]))
         }
     }
 
@@ -379,11 +389,17 @@ public enum TradeProtocol {
     }
 
     public static func collectionPayload(_ pokemon: [TradePokemon],
-                                         spendableTokens: Int) -> CanonicalValue {
-        .object([
+                                         spendableTokens: Int,
+                                         inventory: PortableInventory? = nil) -> CanonicalValue {
+        var payload: [String: CanonicalValue] = [
             "pokemon": .array(pokemon.sorted { $0.id.ptbString < $1.id.ptbString }.map(\.stored)),
             "spendableTokens": .int(spendableTokens),
-        ])
+        ]
+        if let inventory {
+            payload["inventory"] = inventory.canonical
+            payload["supportsItemTrade"] = .bool(true)
+        }
+        return .object(payload)
     }
 
     public static func errorPayload(code: String, message: String) -> CanonicalValue {

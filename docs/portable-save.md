@@ -58,8 +58,9 @@ Important payload shapes are:
 - `wallet`: non-negative `earned`, `shopSpent`, `tradeReceived`, `tradeSent`,
   and signed reconciliation `adjustments`; `spendable = earned - shopSpent +
   tradeReceived - tradeSent + adjustments` must be non-negative.
-- `tradeHistory[]`: committed trade ID/time/peer/sent/received/token/version
-  records. No code, URL or tunnel endpoint is stored.
+- `tradeHistory[]`: committed trade ID/time/peer, sent/received Pokémon UUIDs,
+  game-token amounts, `itemsSent`/`itemsReceived` inventory counts, and protocol
+  version. No code, URL or tunnel endpoint is stored.
 - `ledger`: append-only sync events and device watermarks.
 
 `payloadHash = taggedSHA256("ptb.portable-save.v1", canonical(payload))`.

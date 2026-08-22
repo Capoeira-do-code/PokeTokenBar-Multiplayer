@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from . import crypto
 from .canonical import tagged_hash_hex
-from .model import TradePokemon
+from .model import Inventory, TradePokemon
 
 VERSION = 1
 
@@ -83,21 +83,28 @@ class Offer:
 
     pokemon: list[str] = field(default_factory=list)
     tokens: int = 0
+    items: Inventory = field(default_factory=Inventory)
 
     @property
     def is_empty(self) -> bool:
-        return not self.pokemon and self.tokens == 0
+        return not self.pokemon and self.tokens == 0 and self.items.is_empty
 
     def canonical(self) -> dict:
         # Sorted so that re-ordering the UI list does not change the hash.
-        return {"pokemon": sorted(self.pokemon), "tokens": max(0, self.tokens)}
+        value = {"pokemon": sorted(self.pokemon), "tokens": max(0, self.tokens)}
+        # Omit an empty inventory so item-capable builds retain the exact v1
+        # proposal hash when trading only Pokemon/tokens with an older build.
+        if not self.items.is_empty:
+            value["items"] = self.items.canonical()
+        return value
 
     @classmethod
     def from_canonical(cls, d: dict) -> "Offer":
         d = d or {}
         tokens = d.get("tokens")
         return cls([p for p in (d.get("pokemon") or []) if isinstance(p, str)],
-                   max(0, tokens if isinstance(tokens, int) else 0))
+                   max(0, tokens if isinstance(tokens, int) else 0),
+                   Inventory.from_stored(d.get("items") or {}))
 
 
 @dataclass
@@ -341,9 +348,14 @@ def hello_payload(trainer_id: str, display_name: str, platform: str) -> dict:
             "displayName": display_name, "platform": platform}
 
 
-def collection_payload(pokemon: list[TradePokemon], spendable_tokens: int) -> dict:
-    return {"pokemon": [p.stored() for p in sorted(pokemon, key=lambda p: p.id)],
-            "spendableTokens": spendable_tokens}
+def collection_payload(pokemon: list[TradePokemon], spendable_tokens: int,
+                       inventory: Inventory | None = None) -> dict:
+    payload = {"pokemon": [p.stored() for p in sorted(pokemon, key=lambda p: p.id)],
+               "spendableTokens": spendable_tokens}
+    if inventory is not None:
+        payload["inventory"] = inventory.canonical()
+        payload["supportsItemTrade"] = True
+    return payload
 
 
 def error_payload(code: str, message: str) -> dict:

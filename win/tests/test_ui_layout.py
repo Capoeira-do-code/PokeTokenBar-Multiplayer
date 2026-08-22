@@ -71,3 +71,14 @@ def test_trade_previews_only_read_cached_sprites_on_the_tk_thread():
     peer = inspect.getsource(MainWindow._render_trade_peer_cards)
     assert "cached_only=True" in owned
     assert "cached_only=True" in peer
+
+
+def test_trade_item_controls_show_quantities_and_follow_peer_capability():
+    build = inspect.getsource(MainWindow._build_trade)
+    render = inspect.getsource(MainWindow._render_trade)
+    send = inspect.getsource(MainWindow._send_offer)
+
+    assert "tk.Spinbox" in build
+    assert "rare_candy" in build and "mint" in build and "shiny_charm" in build
+    assert "peer_supports_items" in render
+    assert '"rareCandy"' in send and '"shinyCharm"' in send

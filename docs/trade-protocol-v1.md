@@ -68,8 +68,8 @@ After `CLIENT_HELLO`, every message is encrypted. Payloads are:
 | Type | Payload and meaning |
 |---|---|
 | `HELLO`, `HELLO_ACK` | `{protocolVersion, trainerId, displayName, platform}`. No profile/device/OS username. |
-| `COLLECTION` | `{pokemon:[TradePokemon…], spendableTokens}`. Excludes reserved assets. |
-| `PROPOSAL`, `PROPOSAL_UPDATE` | `{offer:{pokemon:[uuid…],tokens}}`. IDs sorted for hashing; token value is non-negative. |
+| `COLLECTION` | `{pokemon:[TradePokemon…], spendableTokens, inventory:{rareCandy,mint,shinyCharm}, supportsItemTrade:true}`. Excludes reserved assets. `inventory` and the capability flag are optional for older v1 peers. |
+| `PROPOSAL`, `PROPOSAL_UPDATE` | `{offer:{pokemon:[uuid…],tokens,items:{rareCandy,mint,shinyCharm}}}`. IDs are sorted and all quantities are non-negative. `items` is omitted when empty, preserving the original v1 canonical bytes and hash. |
 | `LOCK` | `{proposalHash}`. Refused if it is not the locally computed hash. |
 | `UNLOCK` | `{}`. Clears confirmations. |
 | `CONFIRM` | `{proposalHash}`. Valid only after both locks. |
@@ -87,6 +87,13 @@ evolutionPath,plannedPath,stageIndex,shiny,nature,rarity,caughtAtMs,
 originalTrainerId,originalPlatform,graduated}` plus optional display-only
 `names`. The immutable UUID is never regenerated during transfer.
 
+Item-capable builds advertise `supportsItemTrade: true`. A missing or false
+flag disables item selection but leaves Pokémon/game-token trades compatible
+with earlier v1 builds. Inventory keys are always `rareCandy`, `mint`, and
+`shinyCharm`; each value is an integer count. An item offer is part of the
+proposal hash and therefore cannot change after lock without clearing both
+locks and confirmations.
+
 ## Proposal and state machine
 
 A proposal is `{tradeId,partyA,partyB,offerA,offerB,protocolVersion}`. Parties
@@ -101,8 +108,10 @@ HELLO ↔ HELLO_ACK → COLLECTION ↔ COLLECTION
 ```
 
 Any changed offer clears both locks, confirmations, nonces and prior proposal
-certificate. Before prepare, each side rechecks ownership and spendable game
-currency, then persists reservations. The certificate value is the tagged hash
+certificate. Before prepare, each side rechecks ownership, spendable game
+currency and item inventory, then persists Pokémon, token and item reservations
+plus the incoming asset counts. Reserved items cannot be used or offered
+elsewhere. The certificate value is the tagged hash
 `ptb.trade-certificate.v1` of its canonical object. The certificate is the
 commit point: before it, restart/abort releases reservations; after it, restart
 finishes the exact projection. `completedTradeIds` makes repeated certificate,

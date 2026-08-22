@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .canonical import derive_uuid
-from .model import TradePokemon
+from .model import Inventory, TradePokemon
 
 
 @dataclass
@@ -183,7 +183,8 @@ def trade_committed(trade_id: str, proposal_hash: str, removed: list[str],
                     tokens_received: int, remote_trainer_id: str | None,
                     remote_display_name: str, commit_certificate_hex: str,
                     known_watermarks, protocol_version: int,
-                    committed_at_ms: int) -> dict:
+                    committed_at_ms: int, items_sent=None,
+                    items_received=None) -> dict:
     """Everything another device needs to reconcile around a finished trade.
 
     `knownWatermarks` is the load-bearing field. It records what the trading
@@ -199,6 +200,8 @@ def trade_committed(trade_id: str, proposal_hash: str, removed: list[str],
         "pokemonReceived": [p.stored() for p in sorted(received, key=lambda p: p.id)],
         "tokensSent": tokens_sent,
         "tokensReceived": tokens_received,
+        "itemsSent": (items_sent or Inventory()).canonical(),
+        "itemsReceived": (items_received or Inventory()).canonical(),
         "remoteTrainerId": remote_trainer_id,
         "remoteDisplayName": remote_display_name,
         "commitCertificate": commit_certificate_hex,
@@ -209,10 +212,11 @@ def trade_committed(trade_id: str, proposal_hash: str, removed: list[str],
 
 
 def trade_prepared(trade_id: str, proposal_hash: str, reserved_pokemon: list[str],
-                   reserved_tokens: int) -> dict:
+                   reserved_tokens: int, reserved_items=None) -> dict:
     return {"tradeId": trade_id, "proposalHash": proposal_hash,
             "reservedPokemon": sorted(reserved_pokemon),
-            "reservedTokens": reserved_tokens}
+            "reservedTokens": reserved_tokens,
+            "reservedItems": (reserved_items or Inventory()).canonical()}
 
 
 # ---- currency & recovery -------------------------------------------------

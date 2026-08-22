@@ -19,6 +19,7 @@ from .interop import crypto, invite, wire
 from .interop.cloudflared import CloudflaredManager
 from .interop.http_duplex import HTTPDuplexClient, HTTPDuplexHost
 from .interop.identity import WINDOWS
+from .interop.model import Inventory
 from .interop.trade_session import TradeDriver
 
 
@@ -32,10 +33,14 @@ class TradeSnapshot:
     peer_platform: str
     peer_collection: tuple
     peer_spendable: int
+    peer_inventory: Inventory
+    peer_supports_items: bool
     self_offer_pokemon: tuple[str, ...]
     self_offer_tokens: int
+    self_offer_items: Inventory
     peer_offer_pokemon: tuple[str, ...]
     peer_offer_tokens: int
+    peer_offer_items: Inventory
     self_locked: bool
     peer_locked: bool
     self_confirmed: bool
@@ -203,15 +208,24 @@ class TradeController:
                          name="poke-trade-join", daemon=True).start()
         self._notify()
 
-    def set_offer(self, pokemon_ids: list[str], tokens: int) -> None:
+    def set_offer(self, pokemon_ids: list[str], tokens: int, items=None) -> None:
         driver = self._require_driver()
         tokens = max(0, int(tokens))
+        if isinstance(items, Inventory):
+            offered_items = items
+        else:
+            offered_items = Inventory.from_stored(items or {})
         unknown = set(pokemon_ids) - set(driver.owned)
         if unknown:
             raise ValueError("The offer contains a Pokemon you do not own.")
         if tokens > self.store.game.currency(self._lifetime_tokens()):
             raise ValueError("The offer exceeds the available game-token balance.")
-        self._send(driver.set_offer(list(dict.fromkeys(pokemon_ids)), tokens))
+        if not self.store.tradeable_inventory().covers(offered_items):
+            raise ValueError("The offer contains more items than are available.")
+        if not offered_items.is_empty and not driver.peer_supports_items:
+            raise ValueError("The other trainer needs a newer build to trade items.")
+        self._send(driver.set_offer(
+            list(dict.fromkeys(pokemon_ids)), tokens, offered_items))
         self._notify()
 
     def lock_offer(self) -> None:
@@ -266,10 +280,14 @@ class TradeController:
                 peer_platform=d.peer_platform if d else "",
                 peer_collection=tuple(d.peer_collection) if d else (),
                 peer_spendable=d.peer_spendable if d else 0,
+                peer_inventory=d.peer_inventory if d else Inventory(),
+                peer_supports_items=bool(d and d.peer_supports_items),
                 self_offer_pokemon=tuple(d.self_offer.pokemon) if d else (),
                 self_offer_tokens=d.self_offer.tokens if d else 0,
+                self_offer_items=d.self_offer.items if d else Inventory(),
                 peer_offer_pokemon=tuple(d.peer_offer.pokemon) if d else (),
                 peer_offer_tokens=d.peer_offer.tokens if d else 0,
+                peer_offer_items=d.peer_offer.items if d else Inventory(),
                 self_locked=bool(s and s.self_locked),
                 peer_locked=bool(s and s.peer_locked),
                 self_confirmed=bool(s and s.self_confirmed),
@@ -284,6 +302,7 @@ class TradeController:
             platform=WINDOWS, ledger=self.store.trade_ledger,
             owned_pokemon=self.store.owned_pokemon(),
             wallet_spendable=self.store.game.currency(self._lifetime_tokens()),
+            owned_items=self.store.current_inventory(),
             persist_callback=self.store.persist_trade_ledger,
             apply_callback=lambda applied: self.store.finish_trade(
                 applied, self._lifetime_tokens()))

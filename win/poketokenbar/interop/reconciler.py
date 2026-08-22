@@ -450,6 +450,8 @@ def _apply_trades_and_shop(events, state: GameState) -> None:
             continue
         tokens_sent = max(0, int(event.payload.get("tokensSent") or 0))
         tokens_received = max(0, int(event.payload.get("tokensReceived") or 0))
+        items_sent = Inventory.from_stored(event.payload.get("itemsSent") or {})
+        items_received = Inventory.from_stored(event.payload.get("itemsReceived") or {})
         sent += tokens_sent
         received += tokens_received
         state.trades[trade_id] = TradeRecord(
@@ -461,7 +463,8 @@ def _apply_trades_and_shop(events, state: GameState) -> None:
             [m.id for m in (TradePokemon.from_stored(r)
                             for r in event.payload.get("pokemonReceived") or []) if m],
             tokens_sent, tokens_received,
-            int(event.payload.get("protocolVersion") or 1))
+            int(event.payload.get("protocolVersion") or 1),
+            items_sent, items_received)
 
     state.wallet.trade_sent = sent
     state.wallet.trade_received = received
@@ -508,6 +511,7 @@ def _apply_inventory(events, state: GameState) -> None:
     takes its item with it without anyone having to remember to subtract one."""
     counts: dict[str, int] = {}
     seen_grants = set()
+    seen_trades = set()
 
     for event in sorted(events, key=SyncEvent.order_key):
         if event.type == ev.SHOP_PURCHASED:
@@ -530,6 +534,17 @@ def _apply_inventory(events, state: GameState) -> None:
         elif event.type == ev.ITEM_USED:
             item = event.payload.get("item") or ""
             counts[item] = counts.get(item, 0) - max(1, int(event.payload.get("count") or 1))
+        elif event.type == ev.TRADE_COMMITTED:
+            trade_id = event.payload.get("tradeId")
+            if not isinstance(trade_id, str) or trade_id in seen_trades:
+                continue
+            seen_trades.add(trade_id)
+            sent = Inventory.from_stored(event.payload.get("itemsSent") or {})
+            received = Inventory.from_stored(event.payload.get("itemsReceived") or {})
+            counts["rare_candy"] = counts.get("rare_candy", 0) + received.rare_candy - sent.rare_candy
+            counts["mint"] = counts.get("mint", 0) + received.mint - sent.mint
+            counts["shiny_charm"] = (counts.get("shiny_charm", 0)
+                                      + received.shiny_charm - sent.shiny_charm)
 
     state.inventory = Inventory(max(0, counts.get("rare_candy", 0)),
                                 max(0, counts.get("mint", 0)),

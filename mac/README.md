@@ -35,8 +35,9 @@ with X25519, HKDF-SHA256 and ChaCha20-Poly1305 beneath transport TLS.
 Settings exposes the editable trainer name and stable trainer ID. Every trade
 still gets a new one-time session ID, so the same trainers can trade again.
 
-A trade supports Pokémon, PokeTokenBar game currency, or both. Each side edits,
-locks, reviews the final summary and confirms; durable reservations and a
+A trade supports Pokémon, PokeTokenBar game currency, Rare Candy, Mints and
+Shiny Charms in any combination. Each side edits, locks, reviews the final
+summary and confirms; durable reservations and a
 certificate-backed journal make replay/restart application idempotent. The
 local history never stores a tunnel URL.
 

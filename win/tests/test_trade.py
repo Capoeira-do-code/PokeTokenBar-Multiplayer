@@ -16,8 +16,9 @@ from poketokenbar.interop import balance, crypto
 from poketokenbar.interop import trade_protocol as tp
 from poketokenbar.interop import trade_session, wire
 from poketokenbar.interop.identity import MACOS, WINDOWS
-from poketokenbar.interop.model import TradePokemon
-from poketokenbar.interop.trade_ledger import (InsufficientTokens, NotAtCommitPoint,
+from poketokenbar.interop.model import Inventory, TradePokemon, TradeRecord
+from poketokenbar.interop.trade_ledger import (InsufficientItems, InsufficientTokens,
+                                               NotAtCommitPoint,
                                                PokemonAlreadyReserved, PokemonNotOwned,
                                                TradeLedger)
 
@@ -56,6 +57,7 @@ class Pair:
     """Two drivers connected to each other, delivering frames both ways."""
 
     def __init__(self, host_owned, host_wallet, join_owned, join_wallet,
+                 host_items=None, join_items=None,
                  host_platform=WINDOWS, join_platform=MACOS):
         self.host_ledger = TradeLedger()
         self.join_ledger = TradeLedger()
@@ -66,11 +68,13 @@ class Pair:
             session_id=SESSION, is_host=True, trainer_id=WIN_TRAINER,
             display_name="Gaming PC", platform=host_platform, ledger=self.host_ledger,
             owned_pokemon={p.id: p for p in host_owned}, wallet_spendable=host_wallet,
+            owned_items=host_items or Inventory(),
             clock=lambda: NOW)
         self.join = trade_session.TradeDriver(
             session_id=SESSION, is_host=False, trainer_id=MAC_TRAINER,
             display_name="MacBook", platform=join_platform, ledger=self.join_ledger,
             owned_pokemon={p.id: p for p in join_owned}, wallet_spendable=join_wallet,
+            owned_items=join_items or Inventory(),
             clock=lambda: NOW)
 
         self.dropped_after: str | None = None
@@ -110,7 +114,8 @@ def make_pair(**kwargs) -> Pair:
 
 def test_the_handshake_establishes_an_encrypted_channel():
     pair = make_pair(host_owned=[GENGAR], host_wallet=0,
-                     join_owned=[DRAGONITE], join_wallet=0)
+                     join_owned=[DRAGONITE], join_wallet=0,
+                     host_items=Inventory(3, 0, 1), join_items=Inventory(0, 2, 0))
     assert pair.host.session.peer_trainer == MAC_TRAINER
     assert pair.join.session.peer_trainer == WIN_TRAINER
     assert pair.host.peer_display_name == "MacBook"
@@ -118,6 +123,9 @@ def test_the_handshake_establishes_an_encrypted_channel():
     # Each side saw the other's tradeable collection.
     assert [p.id for p in pair.host.peer_collection] == [DRAGONITE.id]
     assert [p.id for p in pair.join.peer_collection] == [GENGAR.id]
+    assert pair.host.peer_inventory == Inventory(0, 2, 0)
+    assert pair.join.peer_inventory == Inventory(3, 0, 1)
+    assert pair.host.peer_supports_items and pair.join.peer_supports_items
 
 
 def test_a_peer_without_the_invite_secret_is_rejected():
@@ -201,9 +209,12 @@ def test_confirming_before_both_sides_lock_is_refused():
 
 # ---- committing ----------------------------------------------------------
 
-def run_trade(pair, join_pokemon=(), join_tokens=0, host_pokemon=(), host_tokens=0):
-    pair.pump(from_join=pair.join.set_offer(list(join_pokemon), join_tokens))
-    pair.pump(from_host=pair.host.set_offer(list(host_pokemon), host_tokens))
+def run_trade(pair, join_pokemon=(), join_tokens=0, host_pokemon=(), host_tokens=0,
+              join_items=None, host_items=None):
+    pair.pump(from_join=pair.join.set_offer(
+        list(join_pokemon), join_tokens, join_items or Inventory()))
+    pair.pump(from_host=pair.host.set_offer(
+        list(host_pokemon), host_tokens, host_items or Inventory()))
     pair.pump(from_join=pair.join.lock())
     pair.pump(from_host=pair.host.lock())
     pair.pump(from_join=pair.join.confirm())
@@ -287,6 +298,37 @@ def test_a_zero_token_trade_is_valid():
     assert pair.join.applied.tokens_sent == 0 and pair.join.applied.tokens_received == 0
 
 
+def test_items_can_be_exchanged_alone_or_with_other_assets():
+    pair = make_pair(
+        host_owned=[GENGAR], host_wallet=0, join_owned=[DRAGONITE], join_wallet=0,
+        host_items=Inventory(rare_candy=3, shiny_charm=1),
+        join_items=Inventory(rare_candy=1, mint=2))
+    run_trade(
+        pair, join_pokemon=[DRAGONITE.id], host_pokemon=[GENGAR.id],
+        join_items=Inventory(mint=1),
+        host_items=Inventory(rare_candy=2, shiny_charm=1))
+
+    assert pair.host.applied.items_sent == Inventory(2, 0, 1)
+    assert pair.host.applied.items_received == Inventory(0, 1, 0)
+    assert pair.join.applied.items_sent == Inventory(0, 1, 0)
+    assert pair.join.applied.items_received == Inventory(2, 0, 1)
+    assert pair.host.session.certificate.value() == pair.join.session.certificate.value()
+
+
+def test_an_itemless_offer_keeps_the_original_v1_canonical_shape():
+    assert tp.Offer([DRAGONITE.id], 25).canonical() == {
+        "pokemon": [DRAGONITE.id], "tokens": 25}
+    assert tp.Offer([], 0, Inventory(mint=1)).canonical() == {
+        "pokemon": [], "tokens": 0,
+        "items": {"rareCandy": 0, "mint": 1, "shinyCharm": 0},
+    }
+
+    historical = TradeRecord(trade_id=SESSION)
+    assert "itemsSent" not in historical.canonical()
+    historical.items_received = Inventory(mint=1)
+    assert historical.canonical()["itemsReceived"]["mint"] == 1
+
+
 # ---- reservations --------------------------------------------------------
 
 def test_reserved_tokens_are_unavailable_to_the_shop():
@@ -338,6 +380,38 @@ def test_aborting_releases_the_reservations():
     ledger.abort(SESSION, NOW)
     assert ledger.reserved_tokens == 0
     assert ledger.reserved_pokemon == set()
+
+
+def test_reserved_items_cannot_be_used_twice_and_abort_releases_them():
+    ledger = TradeLedger()
+    offered = Inventory(rare_candy=2, shiny_charm=1)
+    owned = Inventory(rare_candy=3, mint=2, shiny_charm=1)
+    proposal = tp.Proposal.between(
+        SESSION, MAC_TRAINER, tp.Offer([], 0, offered),
+        WIN_TRAINER, tp.Offer([], 0, Inventory(mint=1)))
+    ledger.reserve(
+        trade_id=SESSION, proposal=proposal, self_trainer=MAC_TRAINER,
+        peer_trainer=WIN_TRAINER, peer_display_name="PC",
+        owned_pokemon=set(), wallet_spendable=0, owned_items=owned,
+        incoming_pokemon=[], now_ms=NOW)
+
+    assert ledger.reserved_items == offered
+    assert ledger.available_items(owned) == Inventory(1, 2, 0)
+    with pytest.raises(InsufficientItems):
+        ledger.validate_offer(
+            tp.Offer([], 0, Inventory(rare_candy=2)), set(), 0, owned)
+
+    reloaded = TradeLedger.from_canonical(ledger.canonical())
+    assert reloaded.reserved_items == offered
+    reloaded.abort(SESSION, NOW)
+    assert reloaded.reserved_items == Inventory()
+    assert reloaded.available_items(owned) == owned
+
+
+def test_offering_more_items_than_owned_is_refused():
+    with pytest.raises(InsufficientItems):
+        TradeLedger().validate_offer(
+            tp.Offer([], 0, Inventory(mint=2)), set(), 0, Inventory(mint=1))
 
 
 # ---- idempotency and crash recovery --------------------------------------

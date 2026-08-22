@@ -27,7 +27,7 @@ from poketokenbar.interop import balance, crypto, invite  # noqa: E402
 from poketokenbar.interop import trade_protocol as tp  # noqa: E402
 from poketokenbar.interop import trade_session, wire  # noqa: E402
 from poketokenbar.interop.identity import WINDOWS  # noqa: E402
-from poketokenbar.interop.model import TradePokemon  # noqa: E402
+from poketokenbar.interop.model import Inventory, TradePokemon  # noqa: E402
 from poketokenbar.interop.trade_ledger import TradeLedger  # noqa: E402
 
 SESSION = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
@@ -74,7 +74,8 @@ def main() -> int:
     driver = trade_session.TradeDriver(
         session_id=SESSION, is_host=True, trainer_id=HOST_TRAINER,
         display_name="Gaming PC", platform=WINDOWS, ledger=ledger,
-        owned_pokemon={GENGAR.id: GENGAR}, wallet_spendable=500_000_000)
+        owned_pokemon={GENGAR.id: GENGAR}, wallet_spendable=500_000_000,
+        owned_items=Inventory(rare_candy=3, shiny_charm=1))
 
     conn, _ = server.accept()
     conn.settimeout(args.timeout)
@@ -99,7 +100,9 @@ def main() -> int:
         """
         nonlocal offered
         if not offered and driver.peer_collection:
-            send(driver.set_offer([GENGAR.id], args.offer_tokens))
+            send(driver.set_offer(
+                [GENGAR.id], args.offer_tokens,
+                Inventory(rare_candy=2, shiny_charm=1)))
             offered = True
         # Both offers have to be on the table before locking; locking earlier
         # pins a proposal the peer has not seen and its LOCK will not match.
@@ -163,6 +166,8 @@ def main() -> int:
         "receivedDetail": [p.canonical() for p in applied.received_pokemon],
         "tokensSent": applied.tokens_sent,
         "tokensReceived": applied.tokens_received,
+        "itemsSent": applied.items_sent.canonical(),
+        "itemsReceived": applied.items_received.canonical(),
         "peerTrainer": applied.peer_trainer,
         "peerDisplayName": applied.peer_display_name,
         "state": driver.session.state,

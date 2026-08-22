@@ -4,7 +4,7 @@ import time
 import json
 
 from poketokenbar.interop.identity import Identity, WINDOWS
-from poketokenbar.interop.model import TradePokemon
+from poketokenbar.interop.model import Inventory, TradePokemon
 from poketokenbar.interop.trade_ledger import AppliedTrade, TradeLedger
 from poketokenbar.interop.event_ledger import EventLedger
 from poketokenbar.interop.trust_store import TrustStore
@@ -17,25 +17,36 @@ from poketokenbar.pokedata import Pokedex
 
 
 class _Game:
-    def __init__(self) -> None:
+    def __init__(self, inventory: Inventory | None = None) -> None:
         self.reserved = (set(), 0)
+        inventory = inventory or Inventory()
+        self.candies = inventory.rare_candy
+        self.mints = inventory.mint
+        self.shiny_charms = inventory.shiny_charm
 
     def currency(self, _lifetime: int) -> int:
         return 1_000
 
 
 class _Store:
-    def __init__(self, name: str, mon: TradePokemon) -> None:
+    def __init__(self, name: str, mon: TradePokemon,
+                 inventory: Inventory | None = None) -> None:
         self.identity = Identity.fresh(WINDOWS, name)
         self.display_name = name
         self.trade_ledger = TradeLedger()
-        self.game = _Game()
+        self.game = _Game(inventory)
         self._owned = {mon.id: mon}
         self.finished = []
         self.persisted = 0
 
     def owned_pokemon(self):
         return dict(self._owned)
+
+    def current_inventory(self):
+        return Inventory(self.game.candies, self.game.mints, self.game.shiny_charms)
+
+    def tradeable_inventory(self):
+        return self.trade_ledger.available_items(self.current_inventory())
 
     def persist_trade_ledger(self):
         self.persisted += 1
@@ -119,6 +130,37 @@ def test_real_lan_controller_commits_once_and_persists_the_journal():
         join.close()
 
 
+def test_real_lan_controller_commits_item_offers_in_both_directions():
+    a_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    b_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    a = _Store("A", _mon(a_id, 25), Inventory(rare_candy=3, shiny_charm=1))
+    b = _Store("B", _mon(b_id, 133), Inventory(mint=2))
+    host = TradeController(a, lambda: 10_000)
+    join = TradeController(b, lambda: 10_000)
+    try:
+        join.join(host.host_lan())
+        _wait(lambda: host.snapshot().peer_supports_items
+              and join.snapshot().peer_supports_items)
+
+        host.set_offer([], 0, Inventory(rare_candy=2, shiny_charm=1))
+        join.set_offer([], 0, Inventory(mint=1))
+        _wait(lambda: host.snapshot().peer_offer_items == Inventory(mint=1))
+        host.lock_offer()
+        join.lock_offer()
+        _wait(lambda: host.snapshot().peer_locked and join.snapshot().peer_locked)
+        host.confirm()
+        join.confirm()
+        _wait(lambda: len(a.finished) == 1 and len(b.finished) == 1)
+
+        assert a.finished[0].items_sent == Inventory(2, 0, 1)
+        assert a.finished[0].items_received == Inventory(0, 1, 0)
+        assert b.finished[0].items_sent == Inventory(0, 1, 0)
+        assert b.finished[0].items_received == Inventory(2, 0, 1)
+    finally:
+        host.close()
+        join.close()
+
+
 def test_remote_trade_uses_http_bridge_and_removes_one_time_endpoint():
     a_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     b_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -190,11 +232,14 @@ def test_legacy_catch_log_migrates_once_but_cannot_resurrect_traded_pokemon(tmp_
 
 
 def test_committed_trade_debits_tokens_once_persists_and_allows_a_retrade(tmp_path):
-    """The wallet projection and immutable Pokemon IDs survive real store writes."""
+    """Wallet, items, and immutable Pokemon IDs survive real store writes."""
     save_path = tmp_path / "save.json"
     game = Game(Pokedex(tmp_path / "cache"), save_path)
     game.load(0)
     game.spent = 100
+    game.candies = 3
+    game.mints = 1
+    game.shiny_charms = 1
     first = _mon("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 25)
     second = _mon("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", 133)
     game.collection = {first.id: first.stored()}
@@ -208,10 +253,13 @@ def test_committed_trade_debits_tokens_once_persists_and_allows_a_retrade(tmp_pa
         tokens_sent=250, tokens_received=25,
         peer_trainer="trainer-b", peer_display_name="B",
         certificate_hex="certificate-1",
+        items_sent=Inventory(rare_candy=2, shiny_charm=1),
+        items_received=Inventory(mint=2),
     )
     store.finish_trade(outbound, 1_000)
 
     assert game.currency(1_000) == 675  # 1,000 - 100 shop - 250 + 25
+    assert (game.candies, game.mints, game.shiny_charms) == (1, 3, 0)
     assert set(game.collection) == {second.id}
     assert game.reserved_tokens == 0
     # Replaying the same certificate is idempotent.
@@ -235,7 +283,12 @@ def test_committed_trade_debits_tokens_once_persists_and_allows_a_retrade(tmp_pa
     reloaded = Game(Pokedex(tmp_path / "cache-reloaded"), save_path)
     reloaded.load(1_000)
     assert reloaded.currency(1_000) == 675
+    assert (reloaded.candies, reloaded.mints, reloaded.shiny_charms) == (1, 3, 0)
     assert set(reloaded.collection) == {first.id}
+
+    persisted_store = MultiplayerStore(tmp_path, reloaded, "A")
+    assert persisted_store.trade_history[0].items_sent == Inventory(2, 0, 1)
+    assert persisted_store.trade_history[0].items_received == Inventory(0, 2, 0)
 
 
 def test_paired_device_nickname_is_local_and_survives_restart(tmp_path):

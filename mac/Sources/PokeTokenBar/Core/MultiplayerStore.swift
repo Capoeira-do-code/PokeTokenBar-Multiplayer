@@ -113,6 +113,14 @@ final class MultiplayerStore {
         tradeLedger.availableTokens(walletSpendable: try currentPortableSave().payload.wallet.spendable)
     }
 
+    func tradeableInventory() throws -> PortableInventory {
+        tradeLedger.availableItems(ownedItems: try currentPortableSave().payload.inventory)
+    }
+
+    func currentInventory() throws -> PortableInventory {
+        try currentPortableSave().payload.inventory
+    }
+
     func replaceTradeLedger(_ value: TradeLedger) throws {
         tradeLedger = value
         try persist()
@@ -134,6 +142,10 @@ final class MultiplayerStore {
         guard applied.tokensSent <= save.payload.wallet.spendable else {
             throw MultiplayerStoreError.invalidProjection("the game-token wallet changed before commit")
         }
+        guard save.payload.inventory.covers(applied.itemsSent) else {
+            throw MultiplayerStoreError.invalidProjection(
+                "the item inventory changed before commit")
+        }
 
         save.payload.collection.removeAll { removed.contains($0.id) }
         let remaining = Set(save.payload.collection.map(\.id))
@@ -143,6 +155,8 @@ final class MultiplayerStore {
         save.payload.collection.append(contentsOf: applied.receivedPokemon)
         save.payload.wallet.tradeSent += applied.tokensSent
         save.payload.wallet.tradeReceived += applied.tokensReceived
+        save.payload.inventory = save.payload.inventory
+            .subtracting(applied.itemsSent).adding(applied.itemsReceived)
 
         if let active = save.payload.active, removed.contains(active.pokemonID) {
             if let replacement = save.payload.collection.first(where: { !$0.graduated }) {
@@ -176,6 +190,7 @@ final class MultiplayerStore {
             pokemonSent: applied.removedPokemon,
             pokemonReceived: applied.receivedPokemon.map(\.id),
             tokensSent: applied.tokensSent, tokensReceived: applied.tokensReceived,
+            itemsSent: applied.itemsSent, itemsReceived: applied.itemsReceived,
             protocolVersion: TradeProtocol.version)
         var nextLedger = ledger
         try nextLedger.append(
@@ -185,6 +200,7 @@ final class MultiplayerStore {
                 tradeID: applied.tradeID, proposalHash: applied.proposalHash,
                 removed: applied.removedPokemon, received: applied.receivedPokemon,
                 tokensSent: applied.tokensSent, tokensReceived: applied.tokensReceived,
+                itemsSent: applied.itemsSent, itemsReceived: applied.itemsReceived,
                 remoteTrainerID: applied.peerTrainer,
                 remoteDisplayName: applied.peerDisplayName,
                 commitCertificateHex: applied.certificateHex,
@@ -475,6 +491,11 @@ final class MultiplayerStore {
     func use(_ kind: ItemKind) {
         let beforeSave = try? currentPortableSave()
         let before = beforeSave?.payload.inventory ?? PortableInventory()
+        let available = tradeLedger.availableItems(ownedItems: before)
+        guard Self.itemCount(kind, in: available) > 0 else {
+            errorMessage = "That item is reserved by an in-progress trade."
+            return
+        }
         switch kind {
         case .rareCandy: _ = companion.useRareCandy()
         case .mint: _ = companion.useMint()

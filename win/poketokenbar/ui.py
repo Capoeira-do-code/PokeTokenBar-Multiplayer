@@ -403,6 +403,28 @@ class MainWindow(tk.Toplevel):
         peer_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.trade_peer = self._scrollable(peer_scroll)
 
+        item_offer = tk.Frame(wrap, bg="#252832", padx=8, pady=6)
+        item_offer.pack(fill="x", pady=(8, 0))
+        tk.Label(item_offer, text=t("trade.items"), bg="#252832", fg=FG,
+                 font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 10))
+        self._trade_item_vars = {}
+        self._trade_item_controls = {}
+        for key in ("rare_candy", "mint", "shiny_charm"):
+            tk.Label(item_offer, text=t(f"item.{key}"), bg="#252832", fg=MUTED,
+                     font=("Segoe UI", 8)).pack(side="left", padx=(5, 3))
+            value = tk.StringVar(value="0")
+            control = tk.Spinbox(
+                item_offer, from_=0, to=0, textvariable=value, width=4,
+                bg="#20222b", fg=FG, insertbackground=FG, relief="flat",
+                buttonbackground="#33363f", disabledbackground="#252832",
+                disabledforeground=MUTED)
+            control.pack(side="left")
+            self._trade_item_vars[key] = value
+            self._trade_item_controls[key] = control
+        self.trade_peer_items = tk.Label(
+            wrap, text="", bg=PANEL, fg=MUTED, anchor="w", font=("Segoe UI", 8))
+        self.trade_peer_items.pack(fill="x", pady=(4, 0))
+
         offer = tk.Frame(wrap, bg=PANEL)
         offer.pack(fill="x", pady=(8, 0))
         tk.Label(offer, text=t("trade.tokens"), bg=PANEL, fg=FG).pack(side="left")
@@ -459,6 +481,8 @@ class MainWindow(tk.Toplevel):
         self.app.trade.close()
         self.trade_code.set("")
         self.trade_tokens.set("0")
+        for value in self._trade_item_vars.values():
+            value.set("0")
         self._trade_selected_ids.clear()
         self._trade_owned_signature = None
         self._trade_peer_signature = None
@@ -486,7 +510,13 @@ class MainWindow(tk.Toplevel):
         try:
             owned = set(self.app.multiplayer.owned_pokemon())
             ids = sorted(self._trade_selected_ids & owned)
-            self.app.trade.set_offer(ids, int(self.trade_tokens.get().strip() or "0"))
+            items = {
+                "rareCandy": int(self._trade_item_vars["rare_candy"].get() or "0"),
+                "mint": int(self._trade_item_vars["mint"].get() or "0"),
+                "shinyCharm": int(self._trade_item_vars["shiny_charm"].get() or "0"),
+            }
+            self.app.trade.set_offer(
+                ids, int(self.trade_tokens.get().strip() or "0"), items)
         except Exception as exc:
             self.trade_status.configure(text=str(exc), fg="#e0665f")
 
@@ -545,12 +575,34 @@ class MainWindow(tk.Toplevel):
         net = snap.peer_offer_tokens - snap.self_offer_tokens
         self.trade_wallet.configure(text=t(
             "trade.wallet", balance=compact(wallet), net=(f"{net:+,}" if net else "0")))
+        available_items = self.app.multiplayer.tradeable_inventory()
+        maxima = {
+            "rare_candy": available_items.rare_candy,
+            "mint": available_items.mint,
+            "shiny_charm": available_items.shiny_charm,
+        }
+        for key, maximum in maxima.items():
+            value = self._trade_item_vars[key]
+            try:
+                current = max(0, int(value.get() or "0"))
+            except ValueError:
+                current = 0
+            if current > maximum:
+                value.set(str(maximum))
+            self._trade_item_controls[key].configure(
+                to=maximum,
+                state=("normal" if snap.peer_supports_items
+                       and not snap.self_locked else "disabled"))
+        self.trade_peer_items.configure(text=(
+            t("trade.peer_items", items=self._trade_items_text(snap.peer_inventory))
+            if snap.peer_supports_items else t("trade.items_unsupported")))
         peer_by_id = {mon.id: mon for mon in snap.peer_collection}
         offered = ", ".join(
             self._trade_mon_title(peer_by_id[x])
             for x in snap.peer_offer_pokemon if x in peer_by_id) or "—"
         self.trade_peer_offer.configure(text=t(
             "trade.peer_offer", pokemon=offered,
+            items=self._trade_items_text(snap.peer_offer_items),
             tokens=compact(snap.peer_offer_tokens),
             locked="✓" if snap.peer_locked else "—",
             confirmed="✓" if snap.peer_confirmed else "—"))
@@ -573,7 +625,9 @@ class MainWindow(tk.Toplevel):
                                  for x in snap.peer_offer_pokemon if x in peer_by_id) or "—"
             self.trade_final.configure(text=t(
                 "trade.final", gives=gives, sent=compact(snap.self_offer_tokens),
-                receives=receives, received=compact(snap.peer_offer_tokens)))
+                sent_items=self._trade_items_text(snap.self_offer_items),
+                receives=receives, received=compact(snap.peer_offer_tokens),
+                received_items=self._trade_items_text(snap.peer_offer_items)))
         else:
             self.trade_final.configure(text=t("trade.final_waiting"))
         recent = sorted(self.app.multiplayer.trade_history,
@@ -581,6 +635,8 @@ class MainWindow(tk.Toplevel):
         history = "\n".join(t(
             "trade.history_row", name=record.remote_display_name or "Trainer",
             sent=len(record.pokemon_sent), received=len(record.pokemon_received),
+            items_sent=self._trade_items_text(record.items_sent),
+            items_received=self._trade_items_text(record.items_received),
             tokens_sent=compact(record.tokens_sent),
             tokens_received=compact(record.tokens_received)) for record in recent)
         self.trade_history.configure(
@@ -588,6 +644,8 @@ class MainWindow(tk.Toplevel):
         if snap.committed and not self._trade_commit_seen:
             self._trade_commit_seen = True
             self._trade_selected_ids.clear()
+            for value in self._trade_item_vars.values():
+                value.set("0")
             self._trade_owned_signature = None
             self.trade_status.configure(text=t("trade.committed"), fg=GOOD)
 
@@ -684,6 +742,17 @@ class MainWindow(tk.Toplevel):
         return (f"{name} · "
                 f"{tr_nature(mon.nature or '—')} · {tr_rarity(mon.rarity)} · "
                 f"→ {final_name} · OT {trainer} · ID {mon.id[:8]}")
+
+    @staticmethod
+    def _trade_items_text(inventory) -> str:
+        parts = []
+        if inventory.rare_candy:
+            parts.append(f"{inventory.rare_candy} Rare Candy")
+        if inventory.mint:
+            parts.append(f"{inventory.mint} Mint")
+        if inventory.shiny_charm:
+            parts.append(f"{inventory.shiny_charm} Shiny Charm")
+        return ", ".join(parts) or "no items"
 
     def _build_sync(self) -> None:
         # Device synchronization belongs to Settings; Trade stays a focused,

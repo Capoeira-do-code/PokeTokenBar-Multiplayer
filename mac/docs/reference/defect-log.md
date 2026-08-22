@@ -474,3 +474,37 @@ read_when:
   자동 업데이트 시 앱 종료를 기다릴 때 `pgrep -x PokeTokenBar`를 쓰면, 중복 인스턴스가 살아있는 동안 루프를
   결코 빠져나오지 못하고 20초 타임아웃을 온전히 소모한다(#175). `ProcessInfo.processInfo.processIdentifier`로
   종료 대상 프로세스 PID를 전달하고 `kill -0 "$3"`로 특정 프로세스의 종료를 대기한다.
+
+## Transactional asset completeness
+
+- **A new tradable asset is incomplete until it crosses every transaction
+  boundary.** Item inventory already existed in portable saves and device sync,
+  but Trade's offer type represented only Pokémon and game tokens. Adding a UI
+  quantity control alone would have produced an unreserved, unrecoverable
+  snapshot mutation. Every tradable asset must be carried through capability
+  exchange, canonical proposal/hash, availability validation, durable outgoing
+  and incoming reservations, commit projection, history, committed event, and
+  reconciliation. While reserved, its ordinary consume/spend path must also
+  exclude it.
+- The previous trade matrix covered host/platform direction, Pokémon/token
+  combinations, replay and restart, but its asset dimension listed only those
+  two original asset types. That gave false confidence while inventory was an
+  entirely separate tested domain. Regression guards now include item-only and
+  mixed-asset encrypted trades, insufficient/abort/reload reservation cases,
+  native-save persistence, duplicate-event reconciliation, and a real
+  Swift↔Python socket trade containing items. When another asset type is added,
+  extend this matrix rather than testing its storage domain in isolation.
+
+## Build and coverage tooling
+
+- **Do not identify a SwiftPM coverage binary by one toolchain-specific file
+  name.** Xcode 27 runs the full suite and writes `default.profdata`, but names
+  the instrumented runner
+  `PokeTokenBarTests.xctest/Contents/MacOS/PokeTokenBarTests` instead of the
+  former `PokeTokenBarPackageTests`. The gate therefore reported “coverage
+  artifacts not found” after 732 passing tests. Its LLVM 21 `llvm-cov report`
+  also ignores the older positional source-filter arguments and reports the
+  whole package, falsely lowering the core-only percentage. Search the legacy
+  runner and then the xctest executable, obtain one complete report, select the
+  exact core rows, and aggregate `Lines`/`MissedLines` explicitly. The real
+  Xcode 27 output is the regression fixture for this shell path.

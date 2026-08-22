@@ -84,7 +84,7 @@ the current 5-hour block, 7- and 30-day rolling totals, and a burn-rate forecast
 | **Pin a favourite** | Click any owned species to pin it to the tray icon and desktop pet |
 | **Bag / Shop** | Rare Candy, Mints, Shiny Charms, and graded eggs, bought with tokens |
 | **Save Transfer** | Atomic portable backup/import between Windows and macOS, with preview and pre-import backup |
-| **Trade** | End-to-end encrypted, one-use-code LAN or Quick Tunnel trades of individual Pokemon and game tokens |
+| **Trade** | End-to-end encrypted, one-use-code LAN or Quick Tunnel trades of individual Pokemon, game tokens and bag items |
 | **Devices & Sync** | Event-based LAN/Internet merge with a concrete preview and approval on both devices |
 
 ### Save transfer, trading and synchronization
@@ -98,8 +98,9 @@ changes anything. The existing save is copied to a timestamped
 Open **Trade** on two machines. One trainer selects **Host LAN trade**, or
 **Host Internet trade** to launch a Cloudflare Quick Tunnel, and sends only the
 displayed `PTB1` code to the other; the other pastes it and selects **Join**.
-Choose Pokemon and an optional amount of PokeTokenBar
-game tokens, update the offer, then both trainers lock and confirm. Editing an
+Choose Pokemon, an optional amount of PokeTokenBar game tokens, and quantities
+of Rare Candy, Mints or Shiny Charms; update the offer, then both trainers lock
+and confirm. Editing an
 offer clears both locks and confirmations. Codes expire after ten minutes and
 are burned when a connection is accepted. All post-handshake messages are
 encrypted and authenticated end to end.
