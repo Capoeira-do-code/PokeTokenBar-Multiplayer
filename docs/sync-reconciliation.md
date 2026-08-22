@@ -1,4 +1,7 @@
-# Sync and deterministic reconciliation
+# Sync and deterministic reconciliation (overview)
+
+The normative message, journal and state-machine specification is
+[sync-protocol-v1.md](sync-protocol-v1.md).
 
 Sync exchanges watermark vectors followed by missing immutable events. Event
 IDs are `(deviceId, sequence)` and insertion is idempotent. Both peers sort the
@@ -23,3 +26,9 @@ challenges. Revocation keeps historical events/watermarks but removes future
 access. Remote sessions always require a fresh expiring `PTBSYNC1` code and do
 not create standing authorization. Synchronization is optional: failure leaves
 normal offline play available.
+
+After a successful coded LAN sync, both installations retain only the peer's
+public identity key. They advertise rotating ephemeral endpoints with a
+profile fingerprint, then permit one-click or optional five-minute auto-sync
+only after mutual signature verification. Mint nature and Rare Candy progress
+are persisted as deterministic event results, so they converge without rerolls.

@@ -1,4 +1,7 @@
-# Trade protocol v1
+# Trade protocol v1 (overview)
+
+The normative byte-level specification is
+[trade-protocol-v1.md](trade-protocol-v1.md).
 
 A `PTB1` code contains a session UUID, ephemeral X25519 host public key,
 128-bit invite secret, expiry and endpoint, protected by Base58Check. It is an

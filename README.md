@@ -7,9 +7,9 @@ repositories or submodules.
 
 ## Repository layout
 
-- `PokeTokenBar/` — macOS app plus the Swift `PokeTokenBarKit` interoperability
+- `mac/` — macOS app plus the Swift `PokeTokenBarKit` interoperability
   core.
-- `PokeTokenBar-for-Windows/` — Windows app plus the matching Python
+- `win/` — Windows app plus the matching Python
   `poketokenbar.interop` implementation.
 - `scripts/test-interop.sh` — runs the Windows tests and the cross-language
   Swift verification suite.
@@ -22,18 +22,21 @@ behaviour aligned.
 ## Current status
 
 The interoperability core is implemented and verified across Swift and Python.
-The Windows application now uses it for portable save import/export, real
-encrypted LAN trades against the player's live collection and wallet, and
-confirmed event-ledger sync with a preview on both devices. The macOS
-Settings screen reads and writes the same portable format (including Windows
-raw saves) while preserving Mac-local preferences. The TCP verification tools
-continue to exercise cross-language trade and ledger-sync frames.
+Both applications now use it for portable save import/export, real encrypted
+LAN or Internet trades against the player's live collection and wallet, and
+confirmed event-ledger sync with a preview on both devices. The macOS menu-bar
+popover exposes **Trade & Devices Sync**; Windows uses the matching left-side
+destinations. A successful coded LAN sync pairs device identity keys for later
+one-click discovery; optional automatic local sync is off by default and never
+opens Cloudflare. Internet sync always requires a fresh code. Cross-language
+tests exercise real TCP trade and sync frames.
 
-On Windows open **Save Transfer** to move or back up progress, or **Trade** to
-host/join a one-use `PTB1` LAN session. Both trainers review offers, lock them,
-then confirm. A certificate-backed transaction journal makes restart recovery
-idempotent. See [trade protocol](docs/trade.md) and
-[sync/reconciliation](docs/sync-reconciliation.md) for the precise rules.
+Open **Save Transfer** to move or back up progress, or **Trade** to host/join a
+one-use `PTB1` session. Both trainers review offers, lock them, then confirm. A
+certificate-backed transaction journal makes restart recovery idempotent. See
+the normative [trade protocol](docs/trade-protocol-v1.md),
+[sync protocol](docs/sync-protocol-v1.md), and
+[portable save](docs/portable-save.md) specifications.
 
 PokeTokenBar game tokens are not Claude, OpenAI, or Anthropic account credits.
 They are a local game balance only; trading never changes provider usage,
@@ -49,7 +52,7 @@ Requirements:
 Create the Windows environment once:
 
 ```sh
-cd PokeTokenBar-for-Windows
+cd win
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 cd ..
@@ -65,6 +68,61 @@ The normal macOS application test target additionally needs a full Xcode
 installation because the app uses SwiftUI macros. The standalone
 `PokeTokenBarKitCheck` target intentionally works with Command Line Tools.
 
+## Run it from source
+
+### macOS
+
+```sh
+cd mac
+swift run PokeTokenBar
+```
+
+For the normal `.app` bundle (full Xcode required):
+
+```sh
+cd mac
+./scripts/build-app.sh
+open /Applications/PokeTokenBar.app
+```
+
+The script leaves a bundle at `mac/build/PokeTokenBar.app` and installs a copy
+at `/Applications/PokeTokenBar.app`; its compiled executable is produced under
+`mac/.build/release/`.
+
+### Windows
+
+Run in PowerShell or Command Prompt on Windows:
+
+```powershell
+cd win
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m poketokenbar
+```
+
+Build the standalone executable with:
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python build.py
+```
+
+The artifact is `win\dist\PokeTokenBar.exe` (or `PokeTokenBar-new.exe` if an
+existing executable is running).
+
+Internet hosting additionally needs `cloudflared` on the host:
+
+```sh
+brew install cloudflared       # macOS
+```
+
+```powershell
+winget install --id Cloudflare.cloudflared
+```
+
+LAN mode does not launch Cloudflare. Quick Tunnels require no account and are
+closed on commit, cancel, expiry, process failure, or app exit.
+
 ## Upstream projects
 
 This work builds on:
@@ -74,4 +132,5 @@ This work builds on:
 - [PokeTokenBar for Windows](https://github.com/NMHK-134711/PokeTokenBar-for-Windows),
   imported from commit `3b528af` (`v0.2.0`).
 
-See each application directory for its platform-specific documentation.
+See [`mac/README.md`](mac/README.md) and [`win/README.md`](win/README.md) for
+platform-specific documentation.
