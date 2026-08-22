@@ -38,6 +38,17 @@ enum TransportChecks {
                 string: "http://192.168.1.2/ptb-v1/abcdefghijklmnopqrstuvwxyz")!)
         }
 
+        let managed = PTBCloudflaredManager.managedAsset
+        check.expect("managed cloudflared uses a pinned SHA-256",
+                     managed.sha256.count == 64 && managed.sha256.allSatisfy {
+                         $0.isHexDigit
+                     })
+        check.equal("managed cloudflared download is the pinned official release",
+                    managed.url.host, "github.com")
+        check.expect("managed cloudflared lives in app-private Application Support",
+                     PTBCloudflaredManager.managedExecutableURL.path.contains(
+                        "/PokeTokenBar/bin/cloudflared-"))
+
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("ptb-cloudflared-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)

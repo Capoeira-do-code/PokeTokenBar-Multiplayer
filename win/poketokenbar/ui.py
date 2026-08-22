@@ -8,6 +8,7 @@ an optional always-on-top floating pet that shows the sprite plus today's count.
 from __future__ import annotations
 
 import tkinter as tk
+import threading
 from datetime import datetime, timezone
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -178,6 +179,10 @@ class MainWindow(tk.Toplevel):
         super().__init__(master)
         self.app = app
         self._images: list = []          # keeps PhotoImages alive
+        self._trade_owned_images: list = []
+        self._trade_peer_images: list = []
+        self._trade_sprite_requested: set[tuple[int, bool]] = set()
+        self._trade_sprite_refresh_pending = False
         self._dex_view = "dex"
         self._dex_page = 0
         self._scope = ALL
@@ -191,7 +196,7 @@ class MainWindow(tk.Toplevel):
         shell = tk.Frame(self, bg=BG)
         shell.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Eight horizontal notebook tabs no longer fit once the multiplayer
+        # Horizontal notebook tabs no longer fit once the multiplayer
         # areas are present (and translated labels make it worse).  A stable
         # navigation rail gives every destination its own full-width row and
         # leaves the content area free to resize independently.
@@ -214,14 +219,12 @@ class MainWindow(tk.Toplevel):
         self.shop_tab = tk.Frame(self.content, bg=PANEL)
         self.transfer_tab = tk.Frame(self.content, bg=PANEL)
         self.trade_tab = tk.Frame(self.content, bg=PANEL)
-        self.sync_tab = tk.Frame(self.content, bg=PANEL)
         self.settings_tab = tk.Frame(self.content, bg=PANEL)
         self._tabs = (
             (self.home, "tab.home"), (self.dex_tab, "tab.pokedex"),
             (self.bag_tab, "tab.bag"), (self.shop_tab, "tab.shop"),
             (self.transfer_tab, "tab.transfer"),
             (self.trade_tab, "tab.trade"),
-            (self.sync_tab, "tab.sync"),
             (self.settings_tab, "tab.settings"),
         )
         self._nav_buttons: list[tk.Button] = []
@@ -240,8 +243,8 @@ class MainWindow(tk.Toplevel):
         self._build_home()
         self._build_transfer()
         self._build_trade()
-        self._build_sync()
         self._build_settings()
+        self._build_sync()
         self._select_tab(0)
         self.withdraw()
         self._tick_countdown()
@@ -353,6 +356,8 @@ class MainWindow(tk.Toplevel):
             row=0, column=1, sticky="w", padx=(8, 0))
         _action(connect, t("trade.cancel"), self._cancel_trade, True).grid(
             row=0, column=2, sticky="w", padx=(8, 0))
+        _action(connect, t("trade.new"), self._new_trade, True).grid(
+            row=0, column=3, sticky="w", padx=(8, 0))
         self.trade_code = tk.StringVar()
         entry = tk.Entry(connect, textvariable=self.trade_code, bg="#2a2d38",
                          fg=FG, insertbackground=FG, relief="flat")
@@ -366,6 +371,10 @@ class MainWindow(tk.Toplevel):
         self.trade_status = tk.Label(wrap, text="", bg=PANEL, fg=GOOD,
                                      font=("Segoe UI", 9), anchor="w")
         self.trade_status.pack(fill="x", pady=(8, 6))
+        self.trade_wallet = tk.Label(
+            wrap, text="", bg="#252832", fg=ACCENT, anchor="w",
+            font=("Segoe UI", 9, "bold"), padx=9, pady=5)
+        self.trade_wallet.pack(fill="x", pady=(0, 7))
 
         columns = tk.Frame(wrap, bg=PANEL)
         columns.pack(fill="both", expand=True)
@@ -375,19 +384,24 @@ class MainWindow(tk.Toplevel):
         right.pack(side="left", fill="both", expand=True, padx=(5, 0))
         tk.Label(left, text=t("trade.yours"), bg="#252832", fg=FG,
                  font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(7, 2))
+        tk.Label(left, text=t("trade.select_hint"), bg="#252832", fg=MUTED,
+                 font=("Segoe UI", 8), anchor="w").pack(fill="x", padx=8)
         self.trade_search = tk.StringVar()
         tk.Entry(left, textvariable=self.trade_search, bg="#20222b", fg=FG,
                  insertbackground=FG, relief="flat").pack(fill="x", padx=8,
                                                             pady=(0, 5), ipady=3)
-        self.trade_owned = tk.Listbox(left, selectmode="extended", exportselection=False,
-                                      bg="#20222b", fg=FG, selectbackground=ACCENT,
-                                      relief="flat", height=10)
-        self.trade_owned.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        owned_scroll = tk.Frame(left, bg="#20222b")
+        owned_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 5))
+        self.trade_owned = self._scrollable(owned_scroll)
+        self.trade_selected_label = tk.Label(
+            left, text="", bg="#252832", fg=ACCENT, anchor="w",
+            font=("Segoe UI", 8, "bold"))
+        self.trade_selected_label.pack(fill="x", padx=8, pady=(0, 6))
         tk.Label(right, text=t("trade.theirs"), bg="#252832", fg=FG,
                  font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(7, 2))
-        self.trade_peer = tk.Listbox(right, bg="#20222b", fg=FG,
-                                     relief="flat", height=10)
-        self.trade_peer.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        peer_scroll = tk.Frame(right, bg="#20222b")
+        peer_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.trade_peer = self._scrollable(peer_scroll)
 
         offer = tk.Frame(wrap, bg=PANEL)
         offer.pack(fill="x", pady=(8, 0))
@@ -401,8 +415,13 @@ class MainWindow(tk.Toplevel):
         self.trade_lock_button.pack(side="left", padx=7)
         self.trade_unlock_button = _action(offer, t("trade.unlock"), self._unlock_trade, True)
         self.trade_unlock_button.pack(side="left")
-        self.trade_confirm_button = _action(offer, t("trade.confirm"), self._confirm_trade, True)
-        self.trade_confirm_button.pack(side="left")
+        self.trade_confirm_button = _action(
+            offer, t("trade.confirm"), self._confirm_trade, True)
+        self.trade_confirm_button.pack(side="right")
+        self.trade_steps = tk.Label(
+            wrap, text=t("trade.steps"), bg=PANEL, fg=MUTED,
+            anchor="w", font=("Segoe UI", 8, "bold"))
+        self.trade_steps.pack(fill="x", pady=(6, 0))
         self.trade_peer_offer = tk.Label(wrap, text="", bg=PANEL, fg=MUTED,
                                          anchor="w", justify="left")
         self.trade_peer_offer.pack(fill="x", pady=(7, 0))
@@ -414,7 +433,10 @@ class MainWindow(tk.Toplevel):
                                       anchor="w", justify="left",
                                       wraplength=650, font=("Segoe UI", 8))
         self.trade_history.pack(fill="x", pady=(5, 0))
-        self._trade_owned_ids: list[str] = []
+        self._trade_selected_ids: set[str] = set()
+        self._trade_owned_signature = None
+        self._trade_peer_signature = None
+        self._trade_commit_seen = False
         self.after(500, self._poll_trade)
 
     def _host_trade(self) -> None:
@@ -431,6 +453,16 @@ class MainWindow(tk.Toplevel):
     def _cancel_trade(self) -> None:
         self.app.trade.close()
         self.trade_code.set("")
+
+    def _new_trade(self) -> None:
+        """Reset only the transient session; persistent trainer IDs stay put."""
+        self.app.trade.close()
+        self.trade_code.set("")
+        self.trade_tokens.set("0")
+        self._trade_selected_ids.clear()
+        self._trade_owned_signature = None
+        self._trade_peer_signature = None
+        self._trade_commit_seen = False
 
     def _unlock_trade(self) -> None:
         try:
@@ -452,7 +484,8 @@ class MainWindow(tk.Toplevel):
 
     def _send_offer(self) -> None:
         try:
-            ids = [self._trade_owned_ids[i] for i in self.trade_owned.curselection()]
+            owned = set(self.app.multiplayer.owned_pokemon())
+            ids = sorted(self._trade_selected_ids & owned)
             self.app.trade.set_offer(ids, int(self.trade_tokens.get().strip() or "0"))
         except Exception as exc:
             self.trade_status.configure(text=str(exc), fg="#e0665f")
@@ -493,27 +526,29 @@ class MainWindow(tk.Toplevel):
         self.trade_status.configure(text=status,
                                     fg="#e0665f" if snap.error else GOOD)
         all_owned = list(self.app.multiplayer.owned_pokemon().values())
+        self._ensure_trade_sprites([*all_owned, *snap.peer_collection])
+        if self._trade_sprite_refresh_pending:
+            self._trade_sprite_refresh_pending = False
+            self._trade_owned_signature = None
+            self._trade_peer_signature = None
         query = self.trade_search.get().strip().casefold()
         owned = [mon for mon in all_owned if not query or query in
                  self._trade_mon_name(mon).casefold()]
-        previous = {self._trade_owned_ids[i] for i in self.trade_owned.curselection()
-                    if i < len(self._trade_owned_ids)}
-        ids = [mon.id for mon in owned]
-        if ids != self._trade_owned_ids:
-            self._trade_owned_ids = ids
-            self.trade_owned.delete(0, "end")
-            for index, mon in enumerate(owned):
-                self.trade_owned.insert("end", self._trade_mon_name(mon))
-                if mon.id in previous:
-                    self.trade_owned.selection_set(index)
-        peer_ids = [mon.id for mon in snap.peer_collection]
-        current_peer_ids = [self.trade_peer.get(i).split(" · ")[-1]
-                            for i in range(self.trade_peer.size())]
-        if peer_ids != current_peer_ids:
-            self.trade_peer.delete(0, "end")
-            for mon in snap.peer_collection:
-                self.trade_peer.insert("end", self._trade_mon_name(mon))
-        offered = ", ".join(x[:8] for x in snap.peer_offer_pokemon) or "—"
+        valid_owned = {mon.id for mon in all_owned}
+        self._trade_selected_ids.intersection_update(valid_owned)
+        self._render_trade_owned_cards(owned, snap.self_locked)
+        self._render_trade_peer_cards(snap.peer_collection)
+        self.trade_selected_label.configure(text=t(
+            "trade.selected", count=len(self._trade_selected_ids)))
+        wallet = self.app.multiplayer.game.currency(
+            self.app.snapshot.lifetime_tokens)
+        net = snap.peer_offer_tokens - snap.self_offer_tokens
+        self.trade_wallet.configure(text=t(
+            "trade.wallet", balance=compact(wallet), net=(f"{net:+,}" if net else "0")))
+        peer_by_id = {mon.id: mon for mon in snap.peer_collection}
+        offered = ", ".join(
+            self._trade_mon_title(peer_by_id[x])
+            for x in snap.peer_offer_pokemon if x in peer_by_id) or "—"
         self.trade_peer_offer.configure(text=t(
             "trade.peer_offer", pokemon=offered,
             tokens=compact(snap.peer_offer_tokens),
@@ -525,9 +560,13 @@ class MainWindow(tk.Toplevel):
         self.trade_unlock_button.configure(state="normal" if snap.self_locked else "disabled")
         self.trade_confirm_button.configure(
             state="normal" if both_locked and not snap.self_confirmed else "disabled")
+        if both_locked and not snap.self_confirmed:
+            self.trade_confirm_button.configure(bg=GOOD, fg="#102018", cursor="hand2")
+        else:
+            self.trade_confirm_button.configure(
+                bg="#33363f", fg=MUTED, disabledforeground=MUTED, cursor="arrow")
         if both_locked:
             own_by_id = {mon.id: mon for mon in all_owned}
-            peer_by_id = {mon.id: mon for mon in snap.peer_collection}
             gives = ", ".join(self._trade_mon_name(own_by_id[x])
                               for x in snap.self_offer_pokemon if x in own_by_id) or "—"
             receives = ", ".join(self._trade_mon_name(peer_by_id[x])
@@ -546,22 +585,112 @@ class MainWindow(tk.Toplevel):
             tokens_received=compact(record.tokens_received)) for record in recent)
         self.trade_history.configure(
             text=(t("trade.history") + "\n" + history) if history else "")
-        if snap.committed:
-            self.app.request_refresh()
+        if snap.committed and not self._trade_commit_seen:
+            self._trade_commit_seen = True
+            self._trade_selected_ids.clear()
+            self._trade_owned_signature = None
+            self.trade_status.configure(text=t("trade.committed"), fg=GOOD)
 
-    def _trade_mon_name(self, mon) -> str:
+    def _render_trade_owned_cards(self, owned, locked: bool) -> None:
+        signature = (
+            tuple(mon.id for mon in owned), tuple(sorted(self._trade_selected_ids)), locked)
+        if signature == self._trade_owned_signature:
+            return
+        self._trade_owned_signature = signature
+        self._clear(self.trade_owned)
+        self._trade_owned_images.clear()
+        if not owned:
+            tk.Label(self.trade_owned, text=t("trade.none"), bg=PANEL, fg=MUTED,
+                     anchor="w", padx=8, pady=8).pack(fill="x")
+            return
+        for mon in owned:
+            card = tk.Frame(self.trade_owned, bg="#20222b", padx=5, pady=4)
+            card.pack(fill="x", padx=3, pady=2)
+            self._sprite_label(
+                card, mon.current_species_id, mon.shiny, 46, "#20222b",
+                self._trade_owned_images, cached_only=True).pack(
+                    side="left", padx=(0, 6))
+            selected = tk.BooleanVar(value=mon.id in self._trade_selected_ids)
+            control = tk.Checkbutton(
+                card, text=self._trade_mon_name(mon), variable=selected,
+                command=lambda identifier=mon.id, value=selected:
+                    self._set_trade_selected(identifier, value.get()),
+                state="disabled" if locked else "normal",
+                bg="#20222b", fg=FG, selectcolor="#20222b",
+                activebackground="#20222b", activeforeground=FG,
+                disabledforeground=MUTED, anchor="w", justify="left",
+                wraplength=245, highlightthickness=0, bd=0,
+                font=("Segoe UI", 8), padx=2, pady=2,
+            )
+            control.pack(side="left", fill="x", expand=True)
+
+    def _render_trade_peer_cards(self, peer_collection) -> None:
+        signature = tuple(mon.id for mon in peer_collection)
+        if signature == self._trade_peer_signature:
+            return
+        self._trade_peer_signature = signature
+        self._clear(self.trade_peer)
+        self._trade_peer_images.clear()
+        if not peer_collection:
+            tk.Label(self.trade_peer, text=t("trade.peer_waiting"), bg=PANEL,
+                     fg=MUTED, anchor="w", padx=8, pady=8).pack(fill="x")
+            return
+        for mon in peer_collection:
+            card = tk.Frame(self.trade_peer, bg="#20222b", padx=5, pady=4)
+            card.pack(fill="x", padx=3, pady=2)
+            self._sprite_label(
+                card, mon.current_species_id, mon.shiny, 46, "#20222b",
+                self._trade_peer_images, cached_only=True).pack(
+                    side="left", padx=(0, 6))
+            tk.Label(
+                card, text=self._trade_mon_name(mon), bg="#20222b", fg=FG,
+                anchor="w", justify="left", wraplength=245,
+                font=("Segoe UI", 8), padx=2, pady=2,
+            ).pack(side="left", fill="x", expand=True)
+
+    def _set_trade_selected(self, identifier: str, selected: bool) -> None:
+        if selected:
+            self._trade_selected_ids.add(identifier)
+        else:
+            self._trade_selected_ids.discard(identifier)
+        self._trade_owned_signature = None
+
+    def _ensure_trade_sprites(self, pokemon) -> None:
+        wanted = {(mon.current_species_id, bool(mon.shiny)) for mon in pokemon}
+        missing = wanted - self._trade_sprite_requested
+        if not missing:
+            return
+        self._trade_sprite_requested.update(missing)
+
+        def fetch() -> None:
+            self.app.prefetch_sprites(sorted(missing))
+            # A bool assignment is atomic under CPython. Tk observes and clears
+            # it on its next poll; the worker never calls Tk from this thread.
+            self._trade_sprite_refresh_pending = True
+
+        threading.Thread(target=fetch, name="trade-sprite-prefetch",
+                         daemon=True).start()
+
+    def _trade_mon_title(self, mon) -> str:
         species = self.app.dex.species.get(mon.current_species_id)
         name = species.name(self.app.config.language) if species else f"#{mon.current_species_id}"
+        return name + (" ✨" if mon.shiny else "")
+
+    def _trade_mon_name(self, mon) -> str:
+        name = self._trade_mon_title(mon)
         final = self.app.dex.species.get(mon.final_species_id)
         final_name = final.name(self.app.config.language) if final else f"#{mon.final_species_id}"
         trainer = (mon.original_trainer_id or "—")[:8]
-        return (f"{name}{' ✨' if mon.shiny else ''} · "
+        return (f"{name} · "
                 f"{tr_nature(mon.nature or '—')} · {tr_rarity(mon.rarity)} · "
-                f"→ {final_name} · OT {trainer} · {mon.id}")
+                f"→ {final_name} · OT {trainer} · ID {mon.id[:8]}")
 
     def _build_sync(self) -> None:
-        wrap = tk.Frame(self.sync_tab, bg=PANEL)
-        wrap.pack(fill="both", expand=True, padx=18, pady=18)
+        # Device synchronization belongs to Settings; Trade stays a focused,
+        # single-purpose destination in the main navigation.
+        sync_scroll = tk.Frame(self.settings_sync, bg=PANEL)
+        sync_scroll.pack(fill="both", expand=True, padx=18, pady=18)
+        wrap = self._scrollable(sync_scroll)
         tk.Label(wrap, text=t("sync.title"), bg=PANEL, fg=FG,
                  font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x")
         tk.Label(wrap, text=t("sync.help"), bg=PANEL, fg=MUTED,
@@ -695,11 +824,10 @@ class MainWindow(tk.Toplevel):
                 status += f": {snap.error}"
             self.sync_status.configure(text=status,
                                        fg="#e0665f" if snap.error else GOOD)
-            if len(self._nav_buttons) > 6:
-                marker = "●" if snap.status not in ("Idle", "Sync committed") else (
-                    "✓" if snap.committed else "")
-                self._nav_buttons[6].configure(
-                    text=(t("tab.sync") + (f"  {marker}" if marker else "")))
+            marker = "●" if snap.status not in ("Idle", "Sync committed") else (
+                "✓" if snap.committed else "")
+            self.settings_sync_button.configure(
+                text=(t("tab.sync") + (f"  {marker}" if marker else "")))
             identity = self.app.multiplayer.identity
             self.sync_profile.configure(text=t(
                 "sync.profile", profile=identity.profile_id[:8],
@@ -730,8 +858,6 @@ class MainWindow(tk.Toplevel):
                     gained=p.pokemon_gained, removed=p.pokemon_removed,
                     trades=p.trades_gained, currency=compact(p.currency_delta),
                     recovery=compact(p.recovery_xp), notes=notes or "—"))
-            if snap.committed:
-                self.app.request_refresh()
         finally:
             self.after(500, self._poll_sync)
 
@@ -791,6 +917,10 @@ class MainWindow(tk.Toplevel):
         self.today_sub = tk.Label(stats, text="", bg=PANEL, fg=MUTED,
                                   font=("Segoe UI", 9), anchor="w")
         self.today_sub.pack(fill="x")
+        self.cost_note = tk.Label(
+            stats, text=t("home.cost_note"), bg=PANEL, fg="#6f7686",
+            font=("Segoe UI", 8), anchor="w", justify="left", wraplength=620)
+        self.cost_note.pack(fill="x", pady=(2, 0))
 
         meters = tk.Frame(self.home, bg=PANEL)
         meters.pack(fill="x", **pad)
@@ -821,8 +951,35 @@ class MainWindow(tk.Toplevel):
 
     def _build_settings(self) -> None:
         cfg = self.app.config
-        wrap = tk.Frame(self.settings_tab, bg=PANEL)
-        wrap.pack(fill="both", expand=True, padx=16, pady=16)
+        section_bar = tk.Frame(self.settings_tab, bg="#181a21")
+        section_bar.pack(fill="x", padx=16, pady=(14, 0))
+        self.settings_general_button = tk.Button(
+            section_bar, text=t("tab.settings"),
+            command=lambda: self._select_settings_section("general"),
+            bg="#2a2d38", fg=FG, activebackground="#30333e",
+            activeforeground=FG, relief="flat", bd=0, padx=12, pady=6,
+            cursor="hand2", font=("Segoe UI", 9, "bold"),
+        )
+        self.settings_general_button.pack(side="left")
+        self.settings_sync_button = tk.Button(
+            section_bar, text=t("tab.sync"),
+            command=lambda: self._select_settings_section("sync"),
+            bg="#181a21", fg=MUTED, activebackground="#30333e",
+            activeforeground=FG, relief="flat", bd=0, padx=12, pady=6,
+            cursor="hand2", font=("Segoe UI", 9, "bold"),
+        )
+        self.settings_sync_button.pack(side="left", padx=(6, 0))
+
+        self.settings_body = tk.Frame(self.settings_tab, bg=PANEL)
+        self.settings_body.pack(fill="both", expand=True)
+        self.settings_general = tk.Frame(self.settings_body, bg=PANEL)
+        self.settings_sync = tk.Frame(self.settings_body, bg=PANEL)
+        for frame in (self.settings_general, self.settings_sync):
+            frame.place(x=0, y=0, relwidth=1, relheight=1)
+
+        general_scroll = tk.Frame(self.settings_general, bg=PANEL)
+        general_scroll.pack(fill="both", expand=True, padx=16, pady=16)
+        wrap = self._scrollable(general_scroll)
 
         self.vars = {
             "refresh_minutes": tk.StringVar(value=str(cfg.refresh_minutes)),
@@ -854,6 +1011,24 @@ class MainWindow(tk.Toplevel):
                          justify="left").pack(fill="x", pady=(2, 0))
 
         field(t("set.trainer"), "trainer_name")
+        tk.Label(wrap, text=t("set.trainer_id"), bg=PANEL, fg=FG, anchor="w",
+                 font=("Segoe UI", 9, "bold")).pack(fill="x", pady=(10, 2))
+        identity_row = tk.Frame(wrap, bg=PANEL)
+        identity_row.pack(fill="x")
+        trainer_id = (self.app.multiplayer.identity.trainer_id
+                      if self.app.multiplayer is not None else "—")
+        trainer_box = tk.Entry(
+            identity_row, bg="#23262f", fg=MUTED, relief="flat",
+            font=("Consolas", 8))
+        trainer_box.insert(0, trainer_id)
+        trainer_box.configure(state="readonly", readonlybackground="#23262f")
+        trainer_box.pack(side="left", fill="x", expand=True, ipady=3)
+        _action(identity_row, t("trade.copy"),
+                lambda value=trainer_id: self._copy_value(value), True).pack(
+                    side="left", padx=(6, 0))
+        tk.Label(wrap, text=t("set.trainer_id_hint"), bg=PANEL, fg=MUTED,
+                 anchor="w", font=("Segoe UI", 8), wraplength=620,
+                 justify="left").pack(fill="x", pady=(2, 0))
         field(t("set.refresh"), "refresh_minutes")
         field(t("set.block"), "block_limit_tokens", t("set.block.hint"))
         field(t("set.anchor"), "block_anchor", t("set.anchor.hint"))
@@ -900,6 +1075,17 @@ class MainWindow(tk.Toplevel):
         self.settings_msg = tk.Label(wrap, text="", bg=PANEL, fg=GOOD,
                                      font=("Segoe UI", 9))
         self.settings_msg.pack(fill="x", pady=(8, 0))
+        self._select_settings_section("general")
+
+    def _select_settings_section(self, section: str) -> None:
+        sync = section == "sync"
+        (self.settings_sync if sync else self.settings_general).tkraise()
+        self.settings_general_button.configure(
+            bg="#181a21" if sync else "#2a2d38",
+            fg=MUTED if sync else FG)
+        self.settings_sync_button.configure(
+            bg="#2a2d38" if sync else "#181a21",
+            fg=FG if sync else MUTED)
 
     def _save_settings(self) -> None:
         """Validate every field, apply what is valid, and prove the write landed.
@@ -960,11 +1146,18 @@ class MainWindow(tk.Toplevel):
     def _settings_error(self, message: str) -> None:
         self.settings_msg.configure(text=message, fg="#e0665f")
 
+    def _copy_value(self, value: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(value)
+
     def _retitle(self) -> None:
         """Re-label window chrome after a language change."""
         self.title(t("app.title"))
         for button, (_frame, key) in zip(self._nav_buttons, self._tabs):
             button.configure(text=t(key))
+        self.cost_note.configure(text=t("home.cost_note"))
+        self.settings_general_button.configure(text=t("tab.settings"))
+        self.settings_sync_button.configure(text=t("tab.sync"))
 
     # ---- rendering -------------------------------------------------
 
@@ -1100,13 +1293,16 @@ class MainWindow(tk.Toplevel):
         for child in frame.winfo_children():
             child.destroy()
 
-    def _sprite_label(self, parent, species_id, shiny, size, bg):
+    def _sprite_label(self, parent, species_id, shiny, size, bg,
+                      image_store=None, cached_only=False):
         """A static sprite, or a dim placeholder while it is still downloading."""
-        img = self.app.still(species_id, shiny, size)
+        img = (self.app.still_cached(species_id, shiny, size) if cached_only
+               else self.app.still(species_id, shiny, size))
         if img is None:
             return tk.Frame(parent, width=size, height=size, bg=bg)
         photo = ImageTk.PhotoImage(img)
-        self._images.append(photo)          # Tk does not own PhotoImage refs
+        (self._images if image_store is None else image_store).append(photo)
+        # Tk does not own PhotoImage references, hence the dedicated stores.
         return tk.Label(parent, image=photo, bg=bg, bd=0, highlightthickness=0)
 
     def _icon_label(self, parent, item_key, size, bg):

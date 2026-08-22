@@ -19,7 +19,6 @@ enum PopoverMetrics {
 @Observable
 final class PopoverNavigation {
     var showSettings = false
-    var showMultiplayer = false
     var tab: PopoverTab = .home
     /// 일반적인 컬렉션 재진입에는 마지막 세그먼트를 유지하되, 대표 포켓몬 선택 진입점은 도감으로 강제한다.
     var showingCollectionLog = false
@@ -28,7 +27,6 @@ final class PopoverNavigation {
 
     func reset() {
         showSettings = false
-        showMultiplayer = false
         tab = .home
     }
 
@@ -36,7 +34,6 @@ final class PopoverNavigation {
     /// 컬렉션 세그먼트를 도감으로 명시해, 직전에 포획 로그를 봤어도 선택 액션이 있는 화면을 연다.
     func openRepresentativeDex() {
         showSettings = false
-        showMultiplayer = false
         showingCollectionLog = false
         tab = .collection
     }
@@ -46,7 +43,7 @@ struct PopoverView: View {
     @Environment(UsageStore.self) private var store
     @Environment(CompanionStore.self) private var companion
     @Environment(UpdateChecker.self) private var updater
-    @Environment(MacSyncController.self) private var sync
+    @Environment(TradeWindowRouter.self) private var tradeWindow
     @Environment(PopoverNavigation.self) private var nav
 
     private var l: L { companion.l }
@@ -59,17 +56,11 @@ struct PopoverView: View {
             if nav.showSettings {
                 SettingsView(
                     onClose: { nav.showSettings = false },
-                    onChooseRepresentative: { nav.openRepresentativeDex() },
-                    onOpenDevices: {
-                        nav.showSettings = false
-                        nav.showMultiplayer = true
-                    }
+                    onChooseRepresentative: { nav.openRepresentativeDex() }
                 )
                     .environment(store)
                     .environment(companion)
                     .environment(updater)
-            } else if nav.showMultiplayer {
-                MultiplayerView(onClose: { nav.showMultiplayer = false })
             } else {
                 mainContent
             }
@@ -82,7 +73,7 @@ struct PopoverView: View {
     private var updateBanner: some View {
         if let update = updater.available, store.updateNotificationsEnabled {
             HStack(spacing: 8) {
-                Text(l.updateAvailable(update.version, current: updater.currentVersion))
+                Text(l.updateAvailable(update.version, current: updater.currentRevisionLabel))
                     .font(.caption)
                 Spacer()
                 if updater.isUpdating {
@@ -157,6 +148,11 @@ struct PopoverView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+            }
+            if store.showsCost {
+                Text(l.costEstimateNote)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
 
             // 주간/월간 누적 (전 서비스 합산 — 오늘 합계와 함께 통합 통계)
@@ -611,16 +607,13 @@ struct PopoverView: View {
             }
             Spacer()
             Button {
-                nav.showMultiplayer = true
+                tradeWindow.openTrade()
             } label: {
-                Image(systemName: sync.errorMessage == nil
-                      ? (sync.committed ? "checkmark.icloud.fill" : "arrow.left.arrow.right.circle")
-                      : "exclamationmark.icloud.fill")
-                    .foregroundStyle(sync.errorMessage != nil ? Color.red
-                                     : (sync.committed ? Color.green : Color.secondary))
+                Image(systemName: "arrow.left.arrow.right.circle")
+                    .foregroundStyle(Color.secondary)
             }
             .buttonStyle(.borderless)
-            .help("Trade & Devices Sync · \(sync.status)")
+            .help("Open Pokémon Trade window")
             Button {
                 nav.showSettings = true
             } label: {

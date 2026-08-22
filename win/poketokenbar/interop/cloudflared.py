@@ -5,12 +5,12 @@ account, it is torn down the moment the session it was opened for ends, and its
 URL is never shown to the user or written to disk - the invite code carries it
 inside a checksummed payload instead.
 
-`cloudflared` is *detected*, never bundled. Shipping someone else's binary inside
-this app would mean inheriting its update story and its licensing, and a stale
-copy of a network tool is worse than no copy.
+If no system installation exists, the app downloads one pinned official build
+into its private data directory. The SHA-256 digest is checked before the file
+is published or executed. This needs neither an administrator account nor a
+package manager, and replacing the app cannot strand a public tunnel process.
 
 Nothing here disables SmartScreen, Defender, Gatekeeper or any other OS control.
-If the executable is missing, the honest answer is an install instruction.
 
 The Swift counterpart is `Sources/PokeTokenBarKit/Transport/CloudflaredManager.swift`.
 """
@@ -18,18 +18,29 @@ The Swift counterpart is `Sources/PokeTokenBarKit/Transport/CloudflaredManager.s
 from __future__ import annotations
 
 import os
+import hashlib
 import queue
 import re
 import shutil
 import subprocess
-import sys
 import threading
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.request import urlopen
 
 # The hostname Quick Tunnels are always issued under.
 QUICK_TUNNEL_HOST = "trycloudflare.com"
+
+MANAGED_VERSION = "2026.8.2"
+MANAGED_URL = (
+    "https://github.com/cloudflare/cloudflared/releases/download/"
+    f"{MANAGED_VERSION}/cloudflared-windows-amd64.exe"
+)
+MANAGED_SHA256 = "c29eee2b121f5436a642eed69fd9767da7e7b8c510fa50aaa130337f931357b5"
+_MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+_INSTALL_LOCK = threading.Lock()
 
 # Matched against cloudflared's own log lines, which it writes to stderr and
 # decorates with a box drawing. Anchored on the scheme and the fixed hostname so
@@ -50,24 +61,79 @@ _COMMON_LOCATIONS = [
     "/usr/bin/cloudflared",
 ]
 
-INSTALL_HINT_WINDOWS = "winget install --id Cloudflare.cloudflared"
-INSTALL_HINT_MACOS = "brew install cloudflared"
-
-
-def install_hint() -> str:
-    return INSTALL_HINT_WINDOWS if os.name == "nt" else INSTALL_HINT_MACOS
-
-
 class CloudflaredError(Exception):
     pass
 
 
-class CloudflaredNotFound(CloudflaredError):
-    def __init__(self) -> None:
-        super().__init__(
-            "cloudflared is not installed. Internet trading and syncing need it "
-            f"to open a temporary tunnel.\n\nInstall it with:\n    {install_hint()}\n\n"
-            "Local network syncing works without it.")
+def managed_directory() -> Path:
+    """Private, non-admin location owned by this Windows user."""
+    base = os.environ.get("LOCALAPPDATA")
+    if base:
+        return Path(base) / "PokeTokenBar" / "bin"
+    return Path.home() / "AppData" / "Local" / "PokeTokenBar" / "bin"
+
+
+def managed_executable() -> Path:
+    return managed_directory() / f"cloudflared-{MANAGED_VERSION}.exe"
+
+
+def _has_managed_hash(path: Path) -> bool:
+    """Reject a partial, corrupt or replaced managed binary before execution."""
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest().lower() == MANAGED_SHA256
+    except OSError:
+        return False
+
+
+def install_managed() -> Path:
+    """Download, verify and atomically publish the pinned official executable."""
+    target = managed_executable()
+    with _INSTALL_LOCK:
+        if target.is_file() and _has_managed_hash(target):
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, prefix="cloudflared.", suffix=".download",
+                delete=False,
+            ) as output:
+                temporary = Path(output.name)
+                digest = hashlib.sha256()
+                total = 0
+                with urlopen(MANAGED_URL, timeout=60) as response:
+                    while chunk := response.read(1024 * 1024):
+                        total += len(chunk)
+                        if total > _MAX_DOWNLOAD_BYTES:
+                            raise CloudflaredError(
+                                "The cloudflared download exceeded the safety limit.")
+                        digest.update(chunk)
+                        output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if digest.hexdigest().lower() != MANAGED_SHA256:
+                raise CloudflaredError(
+                    "The automatic cloudflared download failed its SHA-256 check. "
+                    "Nothing was installed.")
+            os.chmod(temporary, 0o700)
+            os.replace(temporary, target)
+            temporary = None
+            return target
+        except CloudflaredError:
+            raise
+        except Exception as exc:
+            raise CloudflaredError(
+                f"cloudflared could not be installed automatically: {exc}") from exc
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
 
 def find_executable(extra: str | None = None) -> Path | None:
@@ -82,10 +148,17 @@ def find_executable(extra: str | None = None) -> Path | None:
     found = shutil.which("cloudflared")
     if found:
         candidates.append(Path(found))
+    managed = managed_executable()
+    if _has_managed_hash(managed):
+        candidates.append(managed)
     candidates.extend(Path(p) for p in _COMMON_LOCATIONS)
 
     for candidate in candidates:
         try:
+            if (os.path.normcase(os.path.abspath(candidate))
+                    == os.path.normcase(os.path.abspath(managed))
+                    and not _has_managed_hash(candidate)):
+                continue
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
         except OSError:
@@ -162,7 +235,7 @@ class CloudflaredManager:
         self.stop()                       # never run two at once
         executable = find_executable(self.executable_override)
         if executable is None:
-            raise CloudflaredNotFound()
+            executable = install_managed()
         if version(executable) is None:
             raise CloudflaredError(
                 "cloudflared was found but could not run. Reinstall it and try again.")

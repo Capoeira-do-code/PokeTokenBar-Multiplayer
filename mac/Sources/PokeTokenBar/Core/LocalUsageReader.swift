@@ -440,8 +440,9 @@ enum LocalUsageReader {
         var currentSessionID: String?
         var previousUsageState: (sessionID: String, state: CodexUsageState)?
         // 실모델은 아래 codexModel 이 로그에서 동적 추출(신모델 자동 대응). 이 값은 세션에 model 라인이
-        // 아예 없을 때만 쓰는 버전무관 폴백 — Codex 비용은 항상 0이라 표시 숫자엔 영향 없다(업데이트 불필요).
-        var model = "codex"
+        // 아예 없을 때만 쓰는 버전무관 폴백. ModelPricing은 이를 Codex coding-model
+        // API 정가로 추정하며 UI에서 구독 청구액과 다를 수 있음을 명시한다.
+        var model = "gpt-5-codex"
         do {
             try forEachCodexLine(in: url) { line in
                 autoreleasepool {   // JSONSerialization 의 autoreleased 객체를 라인마다 배출(콜드 파싱 피크 억제)

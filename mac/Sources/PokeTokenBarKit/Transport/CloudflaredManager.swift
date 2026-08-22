@@ -1,21 +1,24 @@
 import Foundation
+import CryptoKit
 import Darwin
 
 /// Finds and owns one Cloudflare Quick Tunnel child process.
 ///
-/// The binary is detected, never bundled. Every caller owns the manager for one
-/// trade/sync session and must call `stop()` on completion/cancel; `deinit` is a
-/// final safety net so a public tunnel cannot outlive the feature that opened it.
+/// A system binary is reused when available. Otherwise a pinned official archive
+/// is downloaded into Application Support and SHA-256 verified before execution.
+/// Every caller owns the manager for one trade/sync session and must call
+/// `stop()` on completion/cancel; `deinit` is a final safety net so a public
+/// tunnel cannot outlive the feature that opened it.
 public final class PTBCloudflaredManager: @unchecked Sendable {
     public enum ManagerError: Error, Equatable {
-        case notInstalled(String)
         case cannotExecute
+        case installFailed(String)
         case launchFailed(String)
         case urlTimeout
         case cancelled
     }
 
-    public static let installHint = "brew install cloudflared"
+    public static let managedVersion = "2026.8.2"
     private let executableOverride: URL?
     private let lock = NSLock()
     private var process: Process?
@@ -31,16 +34,27 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
     }
 
     public func start(localPort: UInt16, timeout: TimeInterval = 30) async throws -> URL {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            try startBlocking(localPort: localPort, timeout: timeout)
+        let executable: URL
+        if let found = Self.findExecutable(override: executableOverride) {
+            let valid = await Task.detached { Self.version(executable: found) != nil }.value
+            if valid {
+                executable = found
+            } else if executableOverride != nil {
+                throw ManagerError.cannotExecute
+            } else {
+                executable = try await PTBManagedCloudflaredInstaller.shared.install()
+            }
+        } else {
+            executable = try await PTBManagedCloudflaredInstaller.shared.install()
+        }
+        return try await Task.detached(priority: .userInitiated) { [self] in
+            try startBlocking(executable: executable, localPort: localPort, timeout: timeout)
         }.value
     }
 
-    private func startBlocking(localPort: UInt16, timeout: TimeInterval) throws -> URL {
+    private func startBlocking(executable: URL, localPort: UInt16,
+                               timeout: TimeInterval) throws -> URL {
         stop()
-        guard let executable = Self.findExecutable(override: executableOverride) else {
-            throw ManagerError.notInstalled(Self.installHint)
-        }
         guard Self.version(executable: executable) != nil else {
             throw ManagerError.cannotExecute
         }
@@ -137,6 +151,7 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         candidates += path.split(separator: ":").map {
             URL(fileURLWithPath: String($0)).appendingPathComponent("cloudflared")
         }
+        candidates.append(Self.managedExecutableURL)
         candidates += ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared",
                        "/usr/bin/cloudflared"].map(URL.init(fileURLWithPath:))
         return candidates.first {
@@ -165,7 +180,103 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
             .split(whereSeparator: \Character.isNewline).first.map(String.init)
     }
 
+    public static var managedExecutableURL: URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("PokeTokenBar/bin", isDirectory: true)
+            .appendingPathComponent("cloudflared-\(managedVersion)")
+    }
+
+    public static var managedAsset: (name: String, sha256: String, url: URL) {
+#if arch(arm64)
+        let name = "cloudflared-darwin-arm64.tgz"
+        let hash = "9042c2c5d8b2de78e60f313d5fb31b6c5c1cebde787a3caf1f2c9588084ac442"
+#elseif arch(x86_64)
+        let name = "cloudflared-darwin-amd64.tgz"
+        let hash = "f1727723c586500e2092368ae21871b3df7ddfd2cb097f22d81bee4a9c458bb4"
+#else
+        let name = "unsupported"
+        let hash = ""
+#endif
+        let url = URL(string:
+            "https://github.com/cloudflare/cloudflared/releases/download/" +
+            "\(managedVersion)/\(name)")!
+        return (name, hash, url)
+    }
+
     deinit { stop() }
+}
+
+private actor PTBManagedCloudflaredInstaller {
+    static let shared = PTBManagedCloudflaredInstaller()
+
+    func install() async throws -> URL {
+        let fileManager = FileManager.default
+        let target = PTBCloudflaredManager.managedExecutableURL
+        if fileManager.isExecutableFile(atPath: target.path),
+           PTBCloudflaredManager.version(executable: target) != nil {
+            return target
+        }
+
+        let asset = PTBCloudflaredManager.managedAsset
+        guard asset.sha256.count == 64 else {
+            throw PTBCloudflaredManager.ManagerError.installFailed(
+                "this Mac architecture has no managed cloudflared build")
+        }
+        let directory = target.deletingLastPathComponent()
+        let staging = directory.appendingPathComponent(
+            ".cloudflared-install-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fileManager.removeItem(at: staging) }
+
+            let archive = staging.appendingPathComponent(asset.name)
+            let (downloaded, response) = try await URLSession.shared.download(from: asset.url)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                throw PTBCloudflaredManager.ManagerError.installFailed(
+                    "the official download server returned an unexpected response")
+            }
+            try fileManager.moveItem(at: downloaded, to: archive)
+            let bytes = try Data(contentsOf: archive, options: [.mappedIfSafe])
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard digest == asset.sha256 else {
+                throw PTBCloudflaredManager.ManagerError.installFailed(
+                    "the download failed its SHA-256 integrity check; nothing was installed")
+            }
+
+            let extracted = staging.appendingPathComponent("cloudflared")
+            let tar = Process()
+            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            tar.arguments = ["-xzf", archive.path, "-C", staging.path, "cloudflared"]
+            try tar.run()
+            tar.waitUntilExit()
+            guard tar.terminationStatus == 0,
+                  fileManager.fileExists(atPath: extracted.path) else {
+                throw PTBCloudflaredManager.ManagerError.installFailed(
+                    "the verified archive could not be extracted")
+            }
+            try fileManager.setAttributes([.posixPermissions: 0o700],
+                                          ofItemAtPath: extracted.path)
+            guard PTBCloudflaredManager.version(executable: extracted) != nil else {
+                throw PTBCloudflaredManager.ManagerError.installFailed(
+                    "the verified cloudflared binary cannot run on this Mac")
+            }
+
+            if fileManager.fileExists(atPath: target.path) {
+                try fileManager.removeItem(at: target)
+            }
+            try fileManager.moveItem(at: extracted, to: target)
+            return target
+        } catch let error as PTBCloudflaredManager.ManagerError {
+            throw error
+        } catch {
+            throw PTBCloudflaredManager.ManagerError.installFailed(
+                error.localizedDescription)
+        }
+    }
 }
 
 private final class CloudflaredOutput: @unchecked Sendable {
@@ -196,10 +307,10 @@ private final class CloudflaredOutput: @unchecked Sendable {
 extension PTBCloudflaredManager.ManagerError: LocalizedError {
     public var errorDescription: String? {
         switch self {
-        case .notInstalled(let hint):
-            return "cloudflared is not installed. Install it with: \(hint)"
         case .cannotExecute:
             return "cloudflared was found but could not be executed."
+        case .installFailed(let detail):
+            return "cloudflared could not be installed automatically: \(detail)"
         case .launchFailed(let detail):
             return "cloudflared failed: \(detail)"
         case .urlTimeout:

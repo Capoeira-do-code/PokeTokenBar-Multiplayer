@@ -107,6 +107,11 @@ struct L {
     var menuBarItems: String { t("메뉴바 표시 항목 (복수 선택)", "Menu bar items (multi-select)", "メニューバー表示項目（複数選択）", "Elementos de la barra de menús (selección múltiple)") }
     var todayTokensShort: String { t("오늘 토큰", "Today's tokens", "本日のトークン", "Tokens de hoy") }
     var todayCost: String { t("오늘 비용 ($)", "Today's cost ($)", "本日のコスト ($)", "Coste de hoy ($)") }
+    var costEstimateNote: String { t(
+        "API 정가 기준 추정치입니다. ChatGPT/Codex 구독 청구액은 다를 수 있습니다.",
+        "Estimated API list-price equivalent; ChatGPT/Codex subscription billing may differ.",
+        "API 定価換算の推定値です。ChatGPT/Codex のサブスクリプション請求とは異なる場合があります。",
+        "Estimación equivalente al precio de API; la facturación de la suscripción ChatGPT/Codex puede ser distinta.") }
     var limitPercent: String { t("한도 %", "Limit %", "上限 %", "Límite %") }
     var limitDisplayModeLabel: String { t("한도 표시 방식", "Limit display", "上限の表示", "Visualización del límite") }
     var limitDisplayUsed: String { t("사용량", "Used", "使用量", "Usado") }
@@ -482,7 +487,7 @@ struct L {
           "🆕 v\(version) が利用可能（現在 \(current)）",
           "🆕 v\(version) disponible (tienes \(current))")
     }
-    var updateButton: String { t("업데이트", "Update", "更新", "Actualizar") }
+    var updateButton: String { t("변경 보기", "View changes", "変更を見る", "Ver cambios") }
     var updateLater: String { t("나중에", "Later", "後で", "Más tarde") }
     var updating: String { t("업데이트 중…", "Updating…", "更新中…", "Actualizando…") }
     var updateSectionTitle: String { t("업데이트", "Updates", "アップデート", "Actualizaciones") }

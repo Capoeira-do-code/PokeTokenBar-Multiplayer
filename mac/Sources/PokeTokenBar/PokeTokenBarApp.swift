@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import QuartzCore
 import SwiftUI
 
@@ -14,6 +15,13 @@ struct PokeTokenBarApp: App {
 }
 
 @MainActor
+@Observable
+final class TradeWindowRouter {
+    var open: () -> Void = {}
+    func openTrade() { open() }
+}
+
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
@@ -26,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var sync: MacSyncController!
     private var floatingPet: FloatingPetController!
     private let navigation = PopoverNavigation()
+    private let tradeWindowRouter = TradeWindowRouter()
+    private var tradeWindow: NSWindow?
 
     // 메뉴바 캐릭터 애니메이션 — 단일 타이머로 프레임 순환.
     // 프레임 = 이미 22px 로 합성된 이미지 + delay. egg/static 은 2프레임 bob, animated 는 GIF 실제 프레임.
@@ -72,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         trade = tradeController
         sync = syncController
+        tradeWindowRouter.open = { [weak self] in self?.openTradeWindow() }
         sync.startLocalService()
         store.localizationLanguage = companion.language   // 알림 현지화용 미러 시드
         store.onRefresh = { [weak self] in self?.onStoreRefreshed() }   // 한도 로드 후 companion·사탕 지급
@@ -384,7 +395,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             rootView: PopoverView()
                 .environment(store).environment(companion).environment(updater)
                 .environment(multiplayer).environment(trade).environment(sync)
-                .environment(navigation))
+                .environment(navigation).environment(tradeWindowRouter))
+    }
+
+    private func openTradeWindow() {
+        if let window = tradeWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = NSHostingController(
+            rootView: MultiplayerView()
+                .environment(companion).environment(multiplayer).environment(trade)
+                .environment(\.locale, companion.language.displayLocale))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.title = "Pokémon Trade"
+        window.contentViewController = controller
+        window.minSize = NSSize(width: 700, height: 600)
+        window.isReleasedWhenClosed = false
+        window.setFrameAutosaveName("PokeTokenBarTradeWindow")
+        window.center()
+        tradeWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

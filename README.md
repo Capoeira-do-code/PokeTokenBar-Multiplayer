@@ -24,9 +24,9 @@ behaviour aligned.
 The interoperability core is implemented and verified across Swift and Python.
 Both applications now use it for portable save import/export, real encrypted
 LAN or Internet trades against the player's live collection and wallet, and
-confirmed event-ledger sync with a preview on both devices. The macOS menu-bar
-popover exposes **Trade & Devices Sync**; Windows uses the matching left-side
-destinations. A successful coded LAN sync pairs device identity keys for later
+confirmed event-ledger sync with a preview on both devices. On macOS, **Trade**
+opens a persistent standalone window; on both platforms, device synchronization
+lives inside **Settings → Devices & Sync**. A successful coded LAN sync pairs device identity keys for later
 one-click discovery; optional automatic local sync is off by default and never
 opens Cloudflare. Internet sync always requires a fresh code. Cross-language
 tests exercise real TCP trade and sync frames.
@@ -41,6 +41,10 @@ the normative [trade protocol](docs/trade-protocol-v1.md),
 PokeTokenBar game tokens are not Claude, OpenAI, or Anthropic account credits.
 They are a local game balance only; trading never changes provider usage,
 billing, rate limits, or coding history.
+
+The usage screens estimate ChatGPT/Codex prompts at the corresponding public
+API list price, including cached input. This is a comparison estimate; an
+individual ChatGPT/Codex subscription can be billed differently.
 
 ## Set up and verify
 
@@ -110,18 +114,12 @@ Build the standalone executable with:
 The artifact is `win\dist\PokeTokenBar.exe` (or `PokeTokenBar-new.exe` if an
 existing executable is running).
 
-Internet hosting additionally needs `cloudflared` on the host:
-
-```sh
-brew install cloudflared       # macOS
-```
-
-```powershell
-winget install --id Cloudflare.cloudflared
-```
-
-LAN mode does not launch Cloudflare. Quick Tunnels require no account and are
-closed on commit, cancel, expiry, process failure, or app exit.
+Internet hosting installs a pinned official `cloudflared` build automatically
+inside the current user's application-data directory when no system copy is
+available. Its SHA-256 is verified before execution; no administrator account
+or package manager is required. LAN mode never launches Cloudflare. Quick
+Tunnels require no account and are closed on commit, cancel, expiry, process
+failure, or app exit.
 
 ## Upstream projects
 

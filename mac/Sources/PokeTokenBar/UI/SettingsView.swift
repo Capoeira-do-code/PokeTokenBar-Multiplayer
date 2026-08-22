@@ -10,8 +10,6 @@ struct SettingsView: View {
     var onClose: () -> Void
     /// 기존 컬렉션의 도감으로 돌아가 대표 포켓몬을 고르게 한다.
     var onChooseRepresentative: () -> Void
-    /// Opens the dedicated trade/device screen inside the same popover.
-    var onOpenDevices: () -> Void
     @State private var launchAtLogin = LoginItem.isEnabled
     @State private var launchAtLoginError: String?
     @State private var reportError: String?
@@ -93,12 +91,9 @@ struct SettingsView: View {
         HStack(spacing: 5) {
             Text("v\(Self.appVersion)")
             Text("·")
-            footerLink("GitHub", "https://github.com/chattymin/PokeTokenBar")
+            footerLink("GitHub", "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer")
             Text("·")
-            footerLink("Web", "https://chattymin.github.io/PokeTokenBar/")
-            Text("·")
-            // 개발자 후원 — 기능 잠금·너지 없는 푸터 링크
-            footerLink("♥ Sponsor", "https://github.com/sponsors/chattymin")
+            footerLink("Issues", "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/issues")
             Spacer()
         }
         .font(.caption2)
@@ -110,17 +105,7 @@ struct SettingsView: View {
     // MARK: 그룹 섹션
 
     private var devicesAndSyncGroup: some View {
-        settingsSection("Devices & Sync") {
-            groupRow {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("PTB Profile \(multiplayer.identity.profileID.uuidString.prefix(8))")
-                    Text("Trade Pokémon or reconcile another installation")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Open", action: onOpenDevices).controlSize(.small)
-            }
-        }
+        SyncSettingsView()
     }
 
     @ViewBuilder
@@ -215,6 +200,9 @@ struct SettingsView: View {
                 toggleRow(l.todayTokensShort, $store.showTokensInMenu)
                 Divider()
                 toggleRow(l.todayCost, $store.showCostInMenu)
+                Text(l.costEstimateNote)
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
                 Divider()
                 toggleRow(l.limitPercent, $store.showLimitInMenu)
             }

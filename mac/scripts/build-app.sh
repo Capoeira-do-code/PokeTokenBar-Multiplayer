@@ -6,7 +6,12 @@ cd "$(dirname "$0")/.."
 VERSION="2.5.1"
 APP_NAME="PokeTokenBar"
 BUILD_DIR="build"
-APP="$BUILD_DIR/$APP_NAME.app"
+OUTPUT_APP="$BUILD_DIR/$APP_NAME.app"
+STAGING_DIR=$(mktemp -d /tmp/poketokenbar-app.XXXXXX)
+trap 'rm -rf "$STAGING_DIR"' EXIT
+APP="$STAGING_DIR/$APP_NAME.app"
+SOURCE_COMMIT="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+if [[ ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then SOURCE_COMMIT=""; fi
 
 echo "==> swift build -c release"
 swift build -c release
@@ -30,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$VERSION</string>
+    <key>PTBSourceCommit</key><string>$SOURCE_COMMIT</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSUIElement</key><true/>
@@ -65,6 +71,10 @@ cat > "$APP/Contents/Library/LaunchAgents/io.github.chattymin.poketokenbar.login
 AGENT
 
 echo "==> codesign"
+# The repository may be managed by Finder/File Provider under Documents. Build
+# and sign in /tmp so those services cannot reattach FinderInfo between cleanup
+# and codesign.
+xattr -cr "$APP"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-PokeTokenBar Local}"
 # 안정적 Keychain ACL 을 위해서는 인증서 존재가 아니라 유효한 codesigning identity 가 필요하다.
 if security find-identity -v -p codesigning | grep -F "\"$SIGN_IDENTITY\"" >/dev/null; then
@@ -83,9 +93,12 @@ else
     codesign --force -s - "$APP"
 fi
 
-echo "==> 기존 인스턴스 종료 + /Applications 설치"
+echo "==> 빌드 결과 게시 + 기존 인스턴스 종료 + /Applications 설치"
+mkdir -p "$BUILD_DIR"
+rm -rf "$OUTPUT_APP"
+COPYFILE_DISABLE=1 cp -R "$APP" "$OUTPUT_APP"
 pkill -x "$APP_NAME" 2>/dev/null || true
 rm -rf "/Applications/$APP_NAME.app"
-cp -R "$APP" /Applications/
+COPYFILE_DISABLE=1 cp -R "$APP" /Applications/
 
 echo "완료: open /Applications/$APP_NAME.app"

@@ -433,7 +433,7 @@ class App:
             st.week_tokens, st.week_cost = r.rolling(7, provider)
         st.month_tokens, st.month_cost = r.rolling(30, provider)
         st.lifetime_tokens, st.lifetime_cost = r.lifetime(provider)
-        st.priced = st.lifetime_cost > 0 or provider != "codex"
+        st.priced = r.cost_is_priced(provider)
 
         active = r.active_block(anchor, provider)
         if active:
@@ -554,6 +554,31 @@ class App:
         if img is not None:
             self._still_cache[key] = img
         return img
+
+    def still_cached(self, species_id: int, shiny: bool,
+                     size: int) -> Image.Image | None:
+        """Static sprite lookup that can never block Tk on a download."""
+        key = (species_id, shiny, size)
+        if key in self._still_cache:
+            return self._still_cache[key]
+        path = self.dex.cached_sprite_path(species_id, shiny)
+        if path is None:
+            return None
+        try:
+            source = Image.open(path).convert("RGBA")
+        except OSError:
+            return None
+        box = source.getbbox()
+        img = _fit(source.crop(box) if box else source, size)
+        self._still_cache[key] = img
+        return img
+
+    def prefetch_sprites(self, sprites) -> None:
+        """Warm an explicit set of (species, shiny) pairs off the UI thread."""
+        for species_id, shiny in sprites:
+            if self._stop.is_set():
+                return
+            self.dex.sprite_path(int(species_id), bool(shiny))
 
     def item_image(self, item_key: str, size: int) -> Image.Image | None:
         """Icon for a bag/shop item.

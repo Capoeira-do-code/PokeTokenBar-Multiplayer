@@ -2,78 +2,58 @@ import AppKit
 import SwiftUI
 import PokeTokenBarKit
 
-/// Compact product UI for the shared trade and synchronization engines.
-/// Transport, crypto and persistence remain outside the view; this screen only
-/// reflects the observable controllers and asks them to perform user actions.
+/// A persistent, standalone trade surface. It is intentionally not hosted in
+/// the transient menu-bar popover: closing that popover must never hide the
+/// offer, lock state or final confirmation from either trainer.
 struct MultiplayerView: View {
-    enum Section: String, CaseIterable { case trade = "Trade", sync = "Devices & Sync" }
-
     @Environment(CompanionStore.self) private var companion
     @Environment(MultiplayerStore.self) private var multiplayer
     @Environment(MacTradeController.self) private var trade
-    @Environment(MacSyncController.self) private var sync
-    let onClose: () -> Void
 
-    @State private var section: Section = .trade
     @State private var tradeCode = ""
-    @State private var syncCode = ""
     @State private var search = ""
     @State private var tokenText = "0"
     @State private var selectedPokemon: Set<UUID> = []
     @State private var owned: [TradePokemon] = []
-    @State private var deviceName = ""
-    @State private var peerNames: [UUID: String] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
-            Picker("", selection: $section) {
-                ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-
             ScrollView {
-                Group {
-                    if section == .trade { tradeContent }
-                    else { syncContent }
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                tradeContent
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            Divider()
+            fixedActionBar
         }
-        .frame(height: 500)
-        .task {
-            reloadOwned()
-            deviceName = multiplayer.displayName
-            peerNames = Dictionary(uniqueKeysWithValues:
-                multiplayer.deviceRecords.map { ($0.deviceID, $0.displayName) })
+        .frame(minWidth: 700, idealWidth: 760, minHeight: 600, idealHeight: 700)
+        .task { reloadOwned() }
+        .onChange(of: trade.committed) { _, committed in
+            if committed { reloadOwned() }
         }
-        .onChange(of: trade.committed) { _, committed in if committed { reloadOwned() } }
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
-            Button(action: onClose) {
-                Label("Back", systemImage: "chevron.backward")
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.left.arrow.right.circle.fill")
+                .font(.title2).foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Pokémon Trade").font(.headline)
+                Text("The trade stays here even when the menu-bar popover closes.")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
-            .keyboardShortcut(.cancelAction)
             Spacer()
-            Text("Multiplayer").font(.headline)
-            Spacer()
-            Image(systemName: "arrow.left.arrow.right").opacity(0)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("Spendable wallet").font(.caption2).foregroundStyle(.secondary)
+                Text("\(TokenFormatter.grouped((try? multiplayer.spendableTokens()) ?? 0)) tokens")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+            }
+            Button("New Trade", action: newTrade).controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16).padding(.vertical, 11)
     }
-
-    // MARK: Trade
 
     private var tradeContent: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -83,7 +63,7 @@ struct MultiplayerView: View {
             HStack {
                 Button("Start on LAN") { trade.hostLAN() }
                 Button("Start on Internet") { trade.hostInternet() }
-                Button("Cancel") { trade.cancel() }.disabled(trade.status == "Idle")
+                Button("Cancel session") { trade.cancel() }.disabled(trade.status == "Idle")
             }
             .controlSize(.small)
 
@@ -97,21 +77,33 @@ struct MultiplayerView: View {
 
             if !trade.peerName.isEmpty {
                 Divider()
-                Text("Connected to \(trade.peerName) · \(trade.peerPlatform)")
+                Label("Connected to \(trade.peerName) · \(trade.peerPlatform)",
+                      systemImage: "person.2.fill")
                     .font(.subheadline.weight(.semibold))
-                collectionPicker
+
+                HStack(alignment: .top, spacing: 12) {
+                    collectionPicker
+                    peerCollectionPreview
+                }
                 offerEditor
                 offerSummary
-                tradeActions
+            } else {
+                ContentUnavailableView(
+                    "Connect another trainer",
+                    systemImage: "person.2.badge.gearshape",
+                    description: Text("Host a session or enter their one-time code. You will review both collections and both exact offers before anything can move."))
+                    .frame(maxWidth: .infinity, minHeight: 180)
             }
 
             if !multiplayer.tradeHistory.isEmpty {
                 Divider()
                 DisclosureGroup("Trade History (\(multiplayer.tradeHistory.count))") {
-                    ForEach(multiplayer.tradeHistory.sorted(by: { $0.committedAtMs > $1.committedAtMs }),
-                            id: \.tradeID) { record in
+                    ForEach(multiplayer.tradeHistory.sorted(by: {
+                        $0.committedAtMs > $1.committedAtMs
+                    }), id: \.tradeID) { record in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(record.remoteDisplayName.isEmpty ? "Trainer" : record.remoteDisplayName)
+                            Text(record.remoteDisplayName.isEmpty
+                                 ? "Trainer" : record.remoteDisplayName)
                                 .font(.caption.weight(.semibold))
                             Text("Sent \(record.pokemonSent.count) Pokémon + \(TokenFormatter.compact(record.tokensSent)); received \(record.pokemonReceived.count) + \(TokenFormatter.compact(record.tokensReceived))")
                                 .font(.caption2).foregroundStyle(.secondary)
@@ -122,7 +114,7 @@ struct MultiplayerView: View {
                 .font(.caption)
             }
 
-            Text("Tokens are PokeTokenBar game currency only—not Claude, Codex, OpenAI or Anthropic credits.")
+            Text("These are PokeTokenBar game tokens only—not Claude, Codex, OpenAI or Anthropic credits.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -140,6 +132,8 @@ struct MultiplayerView: View {
 
     private var collectionPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
+            Text("YOUR POKÉMON · click each circle to select")
+                .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
             TextField("Search your collection", text: $search)
                 .textFieldStyle(.roundedBorder)
             LazyVStack(spacing: 4) {
@@ -149,43 +143,75 @@ struct MultiplayerView: View {
                         if chosen { selectedPokemon.remove(pokemon.id) }
                         else { selectedPokemon.insert(pokemon.id) }
                     } label: {
-                        HStack(spacing: 8) {
-                            SpriteView(speciesID: pokemon.currentSpeciesID, size: 36,
-                                       shiny: pokemon.isShiny)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(pokemonName(pokemon) + (pokemon.isShiny ? " ✨" : ""))
-                                    .font(.caption.weight(.semibold))
-                                Text("\(pokemon.nature ?? "—") · \(pokemon.rarity.rawValue) · final #\(pokemon.finalSpeciesID)")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(chosen ? Color.accentColor : .secondary)
-                        }
-                        .contentShape(Rectangle())
+                        pokemonRow(pokemon, selected: chosen)
                     }
                     .buttonStyle(.plain)
                     .padding(5)
-                    .background(chosen ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.06))
+                    .background(chosen ? Color.accentColor.opacity(0.12)
+                                : Color.secondary.opacity(0.06))
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                     .disabled(trade.selfLocked)
                 }
             }
+            Text("\(selectedPokemon.count) selected")
+                .font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
         }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var peerCollectionPreview: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("\(trade.peerName.uppercased())'S POKÉMON · preview")
+                .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            if trade.peerCollection.isEmpty {
+                Text("No tradeable Pokémon")
+                    .font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+            }
+            ForEach(trade.peerCollection) { pokemon in
+                pokemonRow(pokemon, selected: trade.peerOffer.pokemon.contains(pokemon.id))
+                    .padding(5)
+                    .background(trade.peerOffer.pokemon.contains(pokemon.id)
+                                ? Color.green.opacity(0.10) : Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func pokemonRow(_ pokemon: TradePokemon, selected: Bool) -> some View {
+        HStack(spacing: 8) {
+            SpriteView(speciesID: pokemon.currentSpeciesID, size: 42,
+                       shiny: pokemon.isShiny)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(pokemonName(pokemon) + (pokemon.isShiny ? " ✨" : ""))
+                    .font(.caption.weight(.semibold))
+                Text("\(pokemon.nature ?? "—") · \(pokemon.rarity.rawValue) · final #\(pokemon.finalSpeciesID)")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text("Pokémon ID \(pokemon.id.uuidString.prefix(8))")
+                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
+            }
+            Spacer()
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(selected ? Color.accentColor : .secondary)
+        }
+        .contentShape(Rectangle())
     }
 
     private var offerEditor: some View {
         HStack {
-            Text("Game tokens")
+            Text("Game tokens to offer")
             TextField("0", text: $tokenText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 110)
+                .frame(width: 120)
                 .multilineTextAlignment(.trailing)
+            Text("of \(TokenFormatter.grouped((try? multiplayer.spendableTokens()) ?? 0))")
+                .font(.caption2).foregroundStyle(.secondary)
             Spacer()
-            Button("Update Offer") {
+            Button("1 · Update Exact Offer") {
                 trade.updateOffer(pokemon: Array(selectedPokemon),
                                   tokens: Int(tokenText.filter(\.isNumber)) ?? 0)
             }
+            .buttonStyle(.borderedProminent)
             .disabled(trade.selfLocked)
         }
         .controlSize(.small)
@@ -194,7 +220,8 @@ struct MultiplayerView: View {
     private var offerSummary: some View {
         HStack(alignment: .top, spacing: 8) {
             offerCard(title: "YOU GIVE", offer: trade.selfOffer, pokemon: owned)
-            offerCard(title: "YOU RECEIVE", offer: trade.peerOffer, pokemon: trade.peerCollection)
+            offerCard(title: "YOU RECEIVE", offer: trade.peerOffer,
+                      pokemon: trade.peerCollection)
         }
     }
 
@@ -211,149 +238,68 @@ struct MultiplayerView: View {
             Text("\(TokenFormatter.grouped(offer.tokens)) tokens")
                 .font(.caption.weight(.semibold))
         }
-        .padding(8)
+        .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private var tradeActions: some View {
+    /// Never scrolls out of view. Lock and Confirm remain visible throughout
+    /// review so the state machine is legible without hunting at the bottom.
+    private var fixedActionBar: some View {
         VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                stepBadge("1", "Offer", done: !trade.selfOffer.isEmpty)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                stepBadge("2", "Both lock", done: trade.selfLocked && trade.peerLocked)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                stepBadge("3", "Both confirm", done: trade.committed)
+                Spacer()
+                Text("You: \(trade.selfLocked ? "LOCKED" : "editing") · Peer: \(trade.peerLocked ? "LOCKED" : "editing")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(trade.selfLocked && trade.peerLocked ? .green : .secondary)
+            }
             HStack {
                 if trade.selfLocked {
                     Button("Unlock Offer") { trade.unlockOffer() }
                 } else {
-                    Button("Lock Offer") { trade.lockOffer() }
-                        .disabled(trade.selfOffer.isEmpty)
+                    Button("2 · Lock Exact Offer") { trade.lockOffer() }
+                        .disabled(trade.peerName.isEmpty || trade.selfOffer.isEmpty)
                 }
                 Spacer()
-                Text("You \(trade.selfLocked ? "locked" : "editing") · Peer \(trade.peerLocked ? "locked" : "editing")")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            if trade.selfLocked && trade.peerLocked {
-                Text("Final trade summary").font(.caption.weight(.bold))
-                Text("Both offers are locked. Confirm only after checking exactly what you give and receive above.")
-                    .font(.caption2).foregroundStyle(.secondary)
-                Button(trade.selfConfirmed ? "Waiting for other trainer…" : "Confirm Trade") {
-                    trade.confirm()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(trade.selfConfirmed)
-            }
-            if trade.committed {
-                Label("Trade committed and saved", systemImage: "checkmark.seal.fill")
-                    .font(.caption).foregroundStyle(.green)
-            }
-        }
-        .controlSize(.small)
-    }
-
-    // MARK: Sync
-
-    private var syncContent: some View {
-        @Bindable var sync = sync
-        let reachable = Set(sync.reachableTrustedPeers.map(\.deviceID))
-        return VStack(alignment: .leading, spacing: 12) {
-            statusCard(title: "Profile & devices", status: sync.status,
-                       error: sync.errorMessage)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("My profile: PTB Profile \(multiplayer.identity.profileID.uuidString.prefix(8))")
-                Text("This device: \(multiplayer.displayName) · macOS")
-            }
-            .font(.caption)
-
-            HStack {
-                TextField("Device display name", text: $deviceName)
-                    .textFieldStyle(.roundedBorder)
-                Button("Rename") {
-                    try? multiplayer.renameThisDevice(deviceName)
-                    deviceName = multiplayer.displayName
-                }
-            }
-            .controlSize(.small)
-
-            Toggle("Automatically sync with trusted local devices",
-                   isOn: $sync.autoLocalSync)
-                .font(.caption)
-
-            HStack {
-                Button("Host on LAN") { sync.hostLAN() }
-                Button("Host on Internet") { sync.hostInternet() }
-                Button("Cancel") { sync.cancel() }.disabled(sync.status == "Idle")
-            }
-            .controlSize(.small)
-
-            joinRow(code: $syncCode, placeholder: "PTBSYNC1-…") {
-                sync.join(code: syncCode)
-            }
-
-            if !sync.inviteCode.isEmpty {
-                inviteCard(code: sync.inviteCode, label: "One-time sync code")
-            }
-
-            if let preview = sync.preview {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Sync Summary").font(.subheadline.weight(.semibold))
-                    Text("Events: +\(preview.incomingEventCount) incoming · \(preview.outgoingEventCount) outgoing")
-                    Text("Progression: +\(TokenFormatter.compact(preview.progressionGained)) · Recovery XP: \(TokenFormatter.compact(preview.recoveryXP))")
-                    Text("Pokémon: +\(preview.pokemonGained) / −\(preview.pokemonRemoved) · Trades: +\(preview.tradesGained)")
-                    Text("Currency change: \(TokenFormatter.grouped(preview.currencyDelta))")
-                    ForEach(preview.notes.map(\.message), id: \.self) { note in
-                        Text("• \(note)")
-                    }
-                }
-                .font(.caption)
-                if sync.awaitingApproval {
-                    Button("Apply Sync") { sync.approve() }
+                if trade.committed {
+                    Label("Trade committed and saved", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green).font(.caption.weight(.semibold))
+                    Button("Start Another Trade", action: newTrade)
                         .buttonStyle(.borderedProminent)
-                    Button("Cancel") { sync.cancel() }
+                } else {
+                    Text(trade.selfLocked && trade.peerLocked
+                         ? "Final summary reviewed? Both locked offers above are now immutable."
+                         : "Confirm unlocks only after both trainers lock.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Button(trade.selfConfirmed
+                           ? "Waiting for Other Trainer…" : "3 · Confirm Trade") {
+                        trade.confirm()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!(trade.selfLocked && trade.peerLocked)
+                              || trade.selfConfirmed)
                 }
             }
-            if sync.committed {
-                Label("Both devices committed the same state", systemImage: "checkmark.icloud.fill")
-                    .font(.caption).foregroundStyle(.green)
-            }
-
-            Divider()
-            Text("Paired Devices").font(.subheadline.weight(.semibold))
-            ForEach(multiplayer.deviceRecords, id: \.deviceID) { device in
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(device.displayName).font(.caption.weight(.semibold))
-                        Text("\(device.platform.rawValue) · \(device.revoked ? "Revoked" : (device.trustedLocal ? (reachable.contains(device.deviceID) ? "Trusted · reachable" : "Trusted locally") : "Known"))")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if device.deviceID != multiplayer.identity.deviceID && !device.revoked {
-                        TextField("Nickname", text: Binding(
-                            get: { peerNames[device.deviceID] ?? device.displayName },
-                            set: { peerNames[device.deviceID] = $0 }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 90)
-                        .controlSize(.mini)
-                        Button("Rename") {
-                            try? multiplayer.renamePeer(
-                                device.deviceID,
-                                to: peerNames[device.deviceID] ?? device.displayName)
-                        }
-                        .controlSize(.mini)
-                        Button("Sync") { sync.syncTrusted(deviceID: device.deviceID) }
-                            .controlSize(.mini)
-                            .disabled(!reachable.contains(device.deviceID))
-                        Button("Revoke") { try? multiplayer.revoke(device.deviceID) }
-                            .controlSize(.mini)
-                    }
-                }
-            }
-
-            Text("Internet sync always requires a new code. Import/export remains a separate manual backup and migration feature.")
-                .font(.caption2).foregroundStyle(.secondary)
         }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(.bar)
     }
 
-    // MARK: Shared presentation
+    private func stepBadge(_ number: String, _ title: String, done: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: done ? "checkmark.circle.fill" : "\(number).circle")
+            Text(title)
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(done ? Color.green : Color.secondary)
+    }
 
     private func statusCard(title: String, status: String, error: String?) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -361,11 +307,9 @@ struct MultiplayerView: View {
             Text(status).font(.caption).foregroundStyle(.secondary)
             if let error, !error.isEmpty {
                 Text(error).font(.caption).foregroundStyle(.red)
-                if error.localizedCaseInsensitiveContains("cloudflared") {
-                    Text("Install with: brew install cloudflared")
-                        .font(.caption2).textSelection(.enabled)
-                }
             }
+            Text("For Internet sessions, the app installs a pinned, verified cloudflared automatically when needed.")
+                .font(.caption2).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
@@ -408,6 +352,168 @@ struct MultiplayerView: View {
             $0.currentSpeciesID < $1.currentSpeciesID
         }) ?? []
         selectedPokemon.formIntersection(Set(owned.map(\.id)))
+    }
+
+    private func newTrade() {
+        trade.cancel()
+        tradeCode = ""
+        search = ""
+        tokenText = "0"
+        selectedPokemon.removeAll()
+        reloadOwned()
+    }
+
+    private func copy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+}
+
+/// Full device reconciliation UI embedded in Settings, separate from Trade.
+struct SyncSettingsView: View {
+    @Environment(MultiplayerStore.self) private var multiplayer
+    @Environment(MacSyncController.self) private var sync
+
+    @State private var syncCode = ""
+    @State private var trainerName = ""
+    @State private var peerNames: [UUID: String] = [:]
+
+    var body: some View {
+        @Bindable var sync = sync
+        let reachable = Set(sync.reachableTrustedPeers.map(\.deviceID))
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Trainer identity").font(.subheadline.weight(.semibold))
+                Text("Your unique trainer ID stays stable, so the same two trainers can trade again using a fresh trade session.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                HStack {
+                    TextField("Trainer name", text: $trainerName)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Save Name") {
+                        try? multiplayer.renameThisDevice(trainerName)
+                        trainerName = multiplayer.displayName
+                    }
+                }
+                .controlSize(.small)
+                HStack {
+                    Text("Trainer ID")
+                    Text(multiplayer.identity.trainerID.uuidString)
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                    Spacer()
+                    Button("Copy") { copy(multiplayer.identity.trainerID.uuidString) }
+                        .controlSize(.mini)
+                }
+                HStack {
+                    Text("Profile ID")
+                    Text(multiplayer.identity.profileID.uuidString)
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                }
+            }
+            .padding(10)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+
+            Divider()
+            Text("Devices & confirmed sync").font(.subheadline.weight(.semibold))
+            Text(sync.status).font(.caption).foregroundStyle(.secondary)
+            if let error = sync.errorMessage, !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+            Text("Internet sync installs a pinned, verified cloudflared automatically when first needed.")
+                .font(.caption2).foregroundStyle(.tertiary)
+
+            Toggle("Automatically sync with trusted local devices",
+                   isOn: $sync.autoLocalSync).font(.caption)
+
+            HStack {
+                Button("Host on LAN") { sync.hostLAN() }
+                Button("Host on Internet") { sync.hostInternet() }
+                Button("Cancel") { sync.cancel() }.disabled(sync.status == "Idle")
+            }
+            .controlSize(.small)
+
+            HStack {
+                TextField("PTBSYNC1-…", text: $syncCode)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+                Button("Connect") { sync.join(code: syncCode) }
+            }
+            .controlSize(.small)
+
+            if !sync.inviteCode.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("One-time sync code").font(.caption.weight(.semibold))
+                    Text(sync.inviteCode).font(.caption2.monospaced())
+                        .textSelection(.enabled).lineLimit(3)
+                    Button("Copy Code") { copy(sync.inviteCode) }.controlSize(.small)
+                }
+                .padding(8)
+                .background(Color.accentColor.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let preview = sync.preview {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Sync Summary").font(.subheadline.weight(.semibold))
+                    Text("Events: +\(preview.incomingEventCount) incoming · \(preview.outgoingEventCount) outgoing")
+                    Text("Progression: +\(TokenFormatter.compact(preview.progressionGained)) · Recovery XP: \(TokenFormatter.compact(preview.recoveryXP))")
+                    Text("Pokémon: +\(preview.pokemonGained) / −\(preview.pokemonRemoved) · Trades: +\(preview.tradesGained)")
+                    Text("Currency change: \(TokenFormatter.grouped(preview.currencyDelta))")
+                    ForEach(preview.notes.map(\.message), id: \.self) { Text("• \($0)") }
+                }
+                .font(.caption)
+                if sync.awaitingApproval {
+                    HStack {
+                        Button("Apply Sync") { sync.approve() }
+                            .buttonStyle(.borderedProminent)
+                        Button("Cancel") { sync.cancel() }
+                    }
+                }
+            }
+            if sync.committed {
+                Label("Both devices committed the same state",
+                      systemImage: "checkmark.icloud.fill")
+                    .font(.caption).foregroundStyle(.green)
+            }
+
+            Divider()
+            Text("Paired Devices").font(.subheadline.weight(.semibold))
+            ForEach(multiplayer.deviceRecords, id: \.deviceID) { device in
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(device.displayName).font(.caption.weight(.semibold))
+                        Text("\(device.platform.rawValue) · \(device.revoked ? "Revoked" : (device.trustedLocal ? (reachable.contains(device.deviceID) ? "Trusted · reachable" : "Trusted locally") : "Known"))")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if device.deviceID != multiplayer.identity.deviceID && !device.revoked {
+                        TextField("Nickname", text: Binding(
+                            get: { peerNames[device.deviceID] ?? device.displayName },
+                            set: { peerNames[device.deviceID] = $0 }))
+                            .textFieldStyle(.roundedBorder).frame(width: 100)
+                            .controlSize(.mini)
+                        Button("Rename") {
+                            try? multiplayer.renamePeer(
+                                device.deviceID,
+                                to: peerNames[device.deviceID] ?? device.displayName)
+                        }
+                        .controlSize(.mini)
+                        Button("Sync") { sync.syncTrusted(deviceID: device.deviceID) }
+                            .controlSize(.mini).disabled(!reachable.contains(device.deviceID))
+                        Button("Revoke") { try? multiplayer.revoke(device.deviceID) }
+                            .controlSize(.mini)
+                    }
+                }
+            }
+
+            Text("Both devices preview and approve before either save changes. Import/export remains a separate manual backup feature.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .task {
+            trainerName = multiplayer.displayName
+            peerNames = Dictionary(uniqueKeysWithValues:
+                multiplayer.deviceRecords.map { ($0.deviceID, $0.displayName) })
+        }
     }
 
     private func copy(_ value: String) {

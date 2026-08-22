@@ -155,6 +155,15 @@ class Pokedex:
         url = f"{SPRITE_BASE}/{'shiny/' if shiny else ''}{species_id}.gif"
         return self._cached(self.sprite_dir / name, url)
 
+    def cached_sprite_path(self, species_id: int, shiny: bool) -> Path | None:
+        """Return an existing sprite without performing network I/O."""
+        name = f"{species_id}{'-shiny' if shiny else ''}.gif"
+        path = self.sprite_dir / name
+        try:
+            return path if path.is_file() and path.stat().st_size > 0 else None
+        except OSError:
+            return None
+
     def item_sprite_path(self, item_name: str) -> Path | None:
         """Local path to a PokeAPI item sprite (e.g. 'rare-candy')."""
         return self._cached(self.item_dir / f"{item_name}.png",

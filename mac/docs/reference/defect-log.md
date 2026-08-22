@@ -284,6 +284,42 @@ read_when:
   초록인데 #174 가 다시 산다. (#174)
 
 ## 표시·UI
+- **A transaction terminal state is not a recurring refresh event.** The Windows
+  trade and sync panels poll snapshots every 500 ms. Calling the expensive
+  usage-log refresh whenever `committed == true` converted that durable state
+  into two full rescans per second forever, making the app appear hung after a
+  successful local trade. Mutation callbacks already render the committed game
+  state, so terminal polling now only paints it. Regression guard:
+  `test_terminal_multiplayer_polling_never_rescans_usage_logs_forever` covers
+  both trade and sync. Sweep every timer/poll path for level-triggered side
+  effects; side effects must be edge-triggered or idempotently gated.
+- **A UI render path must never discover that it needs a network download.** A
+  peer's Pokémon can be absent from the Windows sprite cache. Rendering its
+  preview through the ordinary `still()` path synchronously fetched PokeAPI on
+  Tk's only thread, recreating an unresponsive trade screen precisely when a
+  remote collection first appeared. Trade previews now read cache only and a
+  worker prefetches explicit `(species, shiny)` pairs; the Tk poll only consumes
+  an atomic completion flag. The same rule applies to image metadata, avatars,
+  and any lazy resource used from layout or paint.
+- **A multi-step transaction cannot live only in a transient popover.** macOS
+  discarded the SwiftUI popover tree on close for sound idle-energy reasons,
+  but Trade inherited that surface and therefore hid selection, Lock, and
+  Confirm whenever the user clicked elsewhere. Trade is now an owned standalone
+  `NSWindow`, while its action bar is outside the scrolling region so Lock and
+  Confirm remain visible. Device Sync is a Settings concern and no longer shares
+  the trade entry point. Preserve controller state independently from either
+  window's visibility.
+- **An app bundle must be assembled and signed outside Finder/File Provider
+  directories.** A repository under `Documents` can gain
+  `com.apple.FinderInfo`, `com.apple.fileprovider.*`, or resource-fork metadata.
+  `codesign` rejects those attributes even though Swift compilation succeeded,
+  and File Provider can reattach them immediately after `xattr -cr`, creating a
+  race. Every local and release bundle assembly path must stage under `/tmp`,
+  sanitize there immediately before signing, and publish/package without copying
+  resource forks. A release must then extract its ZIP under `/tmp` and pass
+  `codesign --verify --deep --strict`; checking the File Provider-managed build
+  copy itself produces a false failure after its valid signature is published.
+  The full app build script, not `swift build` alone, is the regression check.
 - **앱 언어와 시스템 로케일은 다른 축이다 — SwiftUI 가 스스로 만드는 문장은 로케일을 따른다.**
   `L` 문구는 `AppLanguage` 를 따르는데 `Text(_, style: .relative)` 는 `Locale.current` 를 따라, 한국어
   Mac 에서 앱을 영어로 쓰면 "Catch log" 옆에 "3시간 46분" 이 붙는 한 화면 두 언어가 된다. 팝오버 루트

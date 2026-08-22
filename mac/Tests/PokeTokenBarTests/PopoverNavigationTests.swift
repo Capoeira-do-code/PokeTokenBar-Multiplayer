@@ -8,7 +8,6 @@ final class PopoverNavigationTests: XCTestCase {
     func testDefaultsToHome() {
         let nav = PopoverNavigation()
         XCTAssertFalse(nav.showSettings)
-        XCTAssertFalse(nav.showMultiplayer)
         XCTAssertEqual(nav.tab, .home)
         XCTAssertFalse(nav.showingCollectionLog)
     }
@@ -16,12 +15,10 @@ final class PopoverNavigationTests: XCTestCase {
     func testResetReturnsToHomeFromSettings() {
         let nav = PopoverNavigation()
         nav.showSettings = true
-        nav.showMultiplayer = true
         nav.tab = .collection
         nav.showingCollectionLog = true
         nav.reset()
         XCTAssertFalse(nav.showSettings)   // 설정 화면 닫힘
-        XCTAssertFalse(nav.showMultiplayer)
         XCTAssertEqual(nav.tab, .home)     // 탭도 Home 으로
         XCTAssertTrue(nav.showingCollectionLog, "일반 재진입은 사용자가 보던 컬렉션 세그먼트를 유지")
     }

@@ -126,16 +126,12 @@ default and runs no more often than every five minutes. Revocation requires a
 new pairing code. Internet sync deliberately never becomes trusted and always
 requires a fresh code.
 
-Internet hosting requires `cloudflared`:
-
-```powershell
-winget install --id Cloudflare.cloudflared
-```
-
-No Cloudflare account is required. The app binds the bridge to loopback,
+Internet hosting automatically downloads a pinned official `cloudflared` build
+to the current user's local app-data directory when no system installation is
+available. It verifies SHA-256 before execution and needs neither Winget nor
+administrator access. No Cloudflare account is required. The app binds the bridge to loopback,
 validates Quick Tunnel endpoints, encrypts payloads end to end, and terminates
-the child process on completion, cancellation, expiry or exit. If it is absent,
-the UI reports the install command instead of exposing a raw URL.
+the child process on completion, cancellation, expiry or exit.
 
 Shiny hatches (~1 in 256, better with Shiny Charms) keep their colours through
 every evolution.

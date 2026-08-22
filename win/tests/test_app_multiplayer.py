@@ -5,7 +5,7 @@ import json
 
 from poketokenbar.interop.identity import Identity, WINDOWS
 from poketokenbar.interop.model import TradePokemon
-from poketokenbar.interop.trade_ledger import TradeLedger
+from poketokenbar.interop.trade_ledger import AppliedTrade, TradeLedger
 from poketokenbar.interop.event_ledger import EventLedger
 from poketokenbar.interop.trust_store import TrustStore
 from poketokenbar.interop import event as ev, payloads
@@ -187,6 +187,55 @@ def test_legacy_catch_log_migrates_once_but_cannot_resurrect_traded_pokemon(tmp_
     current.load(1_000)
     MultiplayerStore(other, current, "B").initialize_game(1_000)
     assert current.collection == {}
+
+
+def test_committed_trade_debits_tokens_once_persists_and_allows_a_retrade(tmp_path):
+    """The wallet projection and immutable Pokemon IDs survive real store writes."""
+    save_path = tmp_path / "save.json"
+    game = Game(Pokedex(tmp_path / "cache"), save_path)
+    game.load(0)
+    game.spent = 100
+    first = _mon("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 25)
+    second = _mon("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", 133)
+    game.collection = {first.id: first.stored()}
+    game.save()
+    store = MultiplayerStore(tmp_path, game, "A")
+    store.initialize_game(1_000)
+
+    outbound = AppliedTrade(
+        trade_id="trade-outbound", proposal_hash="proposal-1",
+        removed_pokemon=[first.id], received_pokemon=[second],
+        tokens_sent=250, tokens_received=25,
+        peer_trainer="trainer-b", peer_display_name="B",
+        certificate_hex="certificate-1",
+    )
+    store.finish_trade(outbound, 1_000)
+
+    assert game.currency(1_000) == 675  # 1,000 - 100 shop - 250 + 25
+    assert set(game.collection) == {second.id}
+    assert game.reserved_tokens == 0
+    # Replaying the same certificate is idempotent.
+    store.finish_trade(outbound, 1_000)
+    assert game.currency(1_000) == 675
+    assert len(store.trade_history) == 1
+
+    # A new trade ID between the same trainers is valid, and may send back a
+    # Pokemon received earlier because ownership is based on its stable UUID.
+    returned = AppliedTrade(
+        trade_id="trade-return", proposal_hash="proposal-2",
+        removed_pokemon=[second.id], received_pokemon=[first],
+        tokens_sent=0, tokens_received=0,
+        peer_trainer="trainer-b", peer_display_name="B",
+        certificate_hex="certificate-2",
+    )
+    store.finish_trade(returned, 1_000)
+    assert set(game.collection) == {first.id}
+    assert len(store.trade_history) == 2
+
+    reloaded = Game(Pokedex(tmp_path / "cache-reloaded"), save_path)
+    reloaded.load(1_000)
+    assert reloaded.currency(1_000) == 675
+    assert set(reloaded.collection) == {first.id}
 
 
 def test_paired_device_nickname_is_local_and_survives_restart(tmp_path):

@@ -164,17 +164,21 @@ class CodexSource(Source):
         except OSError:
             return out
         running = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
+        model = "gpt-5-codex"
         with fh:
             for index, line in enumerate(fh):
-                if '"token_count"' not in line:
+                if '"token_count"' not in line and '"model"' not in line:
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
                     continue
+                payload = rec.get("payload") or {}
+                discovered = _codex_model(payload)
+                if discovered:
+                    model = discovered
                 if rec.get("type") != "event_msg":
                     continue
-                payload = rec.get("payload") or {}
                 if payload.get("type") != "token_count":
                     continue
                 ts = _iso(rec.get("timestamp"))
@@ -203,12 +207,12 @@ class CodexSource(Source):
                 # Report the cached slice separately so the UI can show it, but
                 # subtract it from input so the total is not counted twice.
                 uncached = max(0, inp - cached)
-                # Codex records no per-model price, so cost is left at zero
-                # rather than invented.
+                cost = price(model, ts, uncached, max(0, out_tok), 0, 0,
+                             max(0, cached))
                 out.append((
                     ("codex", str(path), index),
-                    Entry(ts, "codex", uncached, max(0, out_tok), 0, 0,
-                          max(0, cached), 0.0, "codex"),
+                    Entry(ts, model, uncached, max(0, out_tok), 0, 0,
+                          max(0, cached), cost, "codex"),
                 ))
         return out
 
@@ -221,6 +225,18 @@ class CodexSource(Source):
 
     def limits(self) -> tuple[Limit | None, Limit | None]:
         return self._primary, self._secondary
+
+
+def _codex_model(payload: dict) -> str | None:
+    direct = payload.get("model")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    context = payload.get("turn_context")
+    if isinstance(context, dict):
+        nested = context.get("model")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return None
 
 
 def _limit(raw) -> Limit | None:

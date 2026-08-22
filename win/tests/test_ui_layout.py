@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 from poketokenbar.ui import MainWindow, action_button_options
@@ -49,3 +50,24 @@ def test_navigation_raises_exactly_one_panel_and_marks_one_destination():
     assert [frame.raised for frame in frames] == [False, True, False]
     assert [button.options["fg"] for button in buttons].count("#f2b544") == 1
     assert buttons[1].options["bg"] == "#2a2d38"
+
+
+def test_terminal_multiplayer_polling_never_rescans_usage_logs_forever():
+    """Committed is a durable state, not a 500 ms refresh event."""
+    assert "request_refresh" not in inspect.getsource(MainWindow._render_trade)
+    assert "request_refresh" not in inspect.getsource(MainWindow._poll_sync)
+
+
+def test_trade_is_primary_but_sync_is_nested_in_settings():
+    shell = inspect.getsource(MainWindow.__init__)
+    sync = inspect.getsource(MainWindow._build_sync)
+    assert "self.trade_tab" in shell
+    assert "self.sync_tab" not in shell
+    assert "self.settings_sync" in sync
+
+
+def test_trade_previews_only_read_cached_sprites_on_the_tk_thread():
+    owned = inspect.getsource(MainWindow._render_trade_owned_cards)
+    peer = inspect.getsource(MainWindow._render_trade_peer_cards)
+    assert "cached_only=True" in owned
+    assert "cached_only=True" in peer

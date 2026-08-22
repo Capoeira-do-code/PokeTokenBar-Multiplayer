@@ -13,8 +13,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-REPO="chattymin/PokeTokenBar"
-TAP_REPO="chattymin/homebrew-tap"
+REPO="Capoeira-do-code/PokeTokenBar-Multiplayer"
+TAP_REPO="${PTB_TAP_REPO:-}"
 CASK_PATH="Casks/poke-token-bar.rb"
 
 # ── 문서 일관성 검토 (배포 전 항상 실행) ───────────────────────────────────
@@ -132,7 +132,17 @@ perl -pi -e "s/VERSION=\"[0-9.]+\"/VERSION=\"$VERSION\"/" scripts/build-app.sh
 echo "▶ 4/8 빌드 + zip (push 전 검증 — 실패해도 범프 미커밋이라 origin/main 무손상)"
 ./scripts/build-app.sh >/dev/null
 rm -f build/PokeTokenBar.zip
-ditto -c -k --keepParent build/PokeTokenBar.app build/PokeTokenBar.zip
+COPYFILE_DISABLE=1 ditto --norsrc -c -k --keepParent \
+  build/PokeTokenBar.app build/PokeTokenBar.zip
+VERIFY_DIR=$(mktemp -d /tmp/poketokenbar-release-verify.XXXXXX)
+trap 'rm -rf "$VERIFY_DIR"' EXIT
+ditto -x -k build/PokeTokenBar.zip "$VERIFY_DIR"
+codesign --verify --deep --strict "$VERIFY_DIR/PokeTokenBar.app" || {
+  echo "✗ packaged app failed strict signature verification" >&2
+  exit 1
+}
+rm -rf "$VERIFY_DIR"
+trap - EXIT
 BUILT=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" build/PokeTokenBar.app/Contents/Info.plist)
 [[ "$BUILT" == "$VERSION" ]] || { echo "✗ 빌드 버전 불일치: $BUILT (수동 복구: git checkout scripts/build-app.sh)"; exit 1; }
 
@@ -154,14 +164,18 @@ else
 fi
 
 echo "▶ 7/8 Homebrew cask $VERSION"
-TMP_CASK=$(mktemp)
-gh api "repos/$TAP_REPO/contents/$CASK_PATH" --jq '.content' | base64 -d \
-  | perl -pe "s/version \"[0-9.]+\"/version \"$VERSION\"/" > "$TMP_CASK"
-SHA=$(gh api "repos/$TAP_REPO/contents/$CASK_PATH" --jq '.sha')
-gh api -X PUT "repos/$TAP_REPO/contents/$CASK_PATH" \
-  -f message="cask: poke-token-bar $VERSION" \
-  -f content="$(base64 -i "$TMP_CASK")" -f sha="$SHA" --jq '.commit.html_url'
-rm -f "$TMP_CASK"
+if [[ -n "$TAP_REPO" ]]; then
+  TMP_CASK=$(mktemp)
+  gh api "repos/$TAP_REPO/contents/$CASK_PATH" --jq '.content' | base64 -d \
+    | perl -pe "s/version \"[0-9.]+\"/version \"$VERSION\"/" > "$TMP_CASK"
+  SHA=$(gh api "repos/$TAP_REPO/contents/$CASK_PATH" --jq '.sha')
+  gh api -X PUT "repos/$TAP_REPO/contents/$CASK_PATH" \
+    -f message="cask: poke-token-bar $VERSION" \
+    -f content="$(base64 -i "$TMP_CASK")" -f sha="$SHA" --jq '.commit.html_url'
+  rm -f "$TMP_CASK"
+else
+  echo "  ↷ skipped (set PTB_TAP_REPO only for a tap you own)"
+fi
 
 echo "▶ 8/8 GitHub Pages 재빌드(랜딩 동적 배지 갱신 유도)"
 gh api -X POST "repos/$REPO/pages/builds" >/dev/null 2>&1 || true

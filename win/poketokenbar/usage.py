@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .entry import Entry
+from .entry import Entry, rates
 from .providers import CLAUDE_PROJECTS, Limit, Source, all_sources
 
 __all__ = [
@@ -131,6 +131,11 @@ class UsageReader:
     def lifetime(self, provider: str | None = None) -> tuple[int, float]:
         scope = self._scope(provider)
         return sum(e.total for e in scope), sum(e.cost for e in scope)
+
+    def cost_is_priced(self, provider: str | None = None) -> bool:
+        scope = self._scope(provider)
+        return not scope or all(rates(entry.model, entry.ts) is not None
+                                or entry.cost > 0 for entry in scope)
 
     def blocks(self, anchor: datetime | None = None,
                provider: str | None = None) -> list[Block]:

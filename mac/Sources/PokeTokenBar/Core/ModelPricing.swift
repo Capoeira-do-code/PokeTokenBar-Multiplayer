@@ -26,6 +26,13 @@ enum ModelPricing {
         "claude-haiku-4-5-20251001":  .perMillion(1, 5, 1.25, 0.1),
         "claude-fable-5":             .zero,                          // ccusage 미가격 → $0
         "gpt-5.5":                    .perMillion(5, 30, 0, 0.5),
+        "gpt-5-codex":                .perMillion(1.25, 10, 0, 0.125),
+        "gpt-5.6-sol":                .perMillion(5, 30, 6.25, 0.5),
+        "gpt-5.6-terra":              .perMillion(2.5, 15, 3.125, 0.25),
+        "gpt-5.6-luna":               .perMillion(1, 6, 1.25, 0.1),
+        "gpt-5.4":                    .perMillion(2.5, 15, 0, 0.25),
+        "gpt-5.4-mini":               .perMillion(0.75, 4.5, 0, 0.075),
+        "gpt-5.4-nano":               .perMillion(0.2, 1.25, 0, 0.02),
         // Gemini — 공식 API 단가(기본 티어, ≤200K 프롬프트). 캐시는 read 단가만(스토리지 시간요금 제외).
         "gemini-2.5-pro":             .perMillion(1.25, 10, 0, 0.3125),
         "gemini-2.5-flash":           .perMillion(0.30, 2.5, 0, 0.075),
@@ -47,7 +54,10 @@ enum ModelPricing {
         if m.contains("opus")   { return .perMillion(5, 25, 6.25, 0.5) }
         if m.contains("sonnet") { return .perMillion(3, 15, 3.75, 0.3) }
         if m.contains("haiku")  { return .perMillion(1, 5, 1.25, 0.1) }
-        if m.contains("gpt") || m.contains("codex") || m.contains("o4") || m.contains("o3") {
+        if m.contains("codex") {
+            return .perMillion(1.25, 10, 0, 0.125)
+        }
+        if m.contains("gpt") || m.contains("o4") || m.contains("o3") {
             return .perMillion(5, 30, 0, 0.5)
         }
         // Gemini 패밀리 폴백 — pro/flash 만(버전 드리프트 대비). 그 외 gemini 변형은 0(오표시 방지).

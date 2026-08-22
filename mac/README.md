@@ -20,18 +20,20 @@ credits.
 
 ## Trading and device sync
 
-Open the menu-bar popover and select the **Trade & Devices Sync** arrows. Both
-macOS and Windows use the same `PTB1` trade and `PTBSYNC1` synchronization
-codes. LAN works directly; **Start/Host on Internet** launches a loopback-only
-Cloudflare Quick Tunnel. Install the optional host dependency with:
-
-```bash
-brew install cloudflared
-```
+Open the menu-bar popover and select the **Trade** arrows to open a persistent,
+standalone trade window. Device synchronization is under **Settings → Devices
+& Sync**. Both macOS and Windows use the same `PTB1` trade and `PTBSYNC1`
+synchronization codes. LAN works directly; **Start/Host on Internet** launches
+a loopback-only Cloudflare Quick Tunnel. If necessary, the app downloads a
+pinned official `cloudflared` archive into Application Support and verifies its
+SHA-256 before execution; no Homebrew or administrator access is required.
 
 No Cloudflare account is required. Codes expire after roughly ten minutes and
 are burned on connection. Application messages remain end-to-end encrypted
 with X25519, HKDF-SHA256 and ChaCha20-Poly1305 beneath transport TLS.
+
+Settings exposes the editable trainer name and stable trainer ID. Every trade
+still gets a new one-time session ID, so the same trainers can trade again.
 
 A trade supports Pokémon, PokeTokenBar game currency, or both. Each side edits,
 locks, reviews the final summary and confirms; durable reservations and a
@@ -148,7 +150,9 @@ The tokens you've already used are your currency. Spend them in the new <b>Shop<
 - **Per-service tabs** — when two or more of Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, Hermes Agent, Cursor, Grok CLI, Copilot CLI, and Kiro CLI are detected, compact tabs switch between them; today's total stays combined.
 - **Official limits** — Claude & Codex 5-hour / weekly utilization with reset countdowns, right under today's numbers.
 - **Burn-rate forecast** — projects when the current 5h window hits 100%.
-- **In-app updates** — one-click update check; current version shown in Settings.
+- **Commit-based update notifications** — compares the embedded build commit with
+  `Capoeira-do-code/PokeTokenBar-Multiplayer/main` and opens the exact GitHub
+  comparison for review; the current revision is shown in Settings.
 
 ## Works with
 
@@ -219,7 +223,7 @@ swift test                   # unit tests
 | [PokéAPI](https://pokeapi.co/) — `pokeapi.co`, `graphql.pokeapi.co` | Pokémon species &amp; evolution | runtime fetch; cached locally, never bundled |
 | `raw.githubusercontent.com/PokeAPI/sprites` | Pokémon &amp; item sprites | runtime fetch; cached under Application Support, never bundled |
 | `status.claude.com`, `status.openai.com` | provider incident banner | statuspage summary; display only — turn it off in Settings |
-| `api.github.com` | update check | latest release tag; on launch and when the popover opens |
+| `api.github.com` | update check | commits ahead of the embedded revision on this repository's `main`; on launch and when the popover opens |
 
 ## Privacy & permissions
 
