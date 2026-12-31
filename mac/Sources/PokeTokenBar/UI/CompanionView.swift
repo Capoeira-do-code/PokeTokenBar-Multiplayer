@@ -500,14 +500,25 @@ struct CompanionHeader: View {
 
     private var summary: some View {
         HStack(alignment: .center, spacing: 12) {
-            SpriteView(speciesID: store.currentSpeciesID, size: 76, bob: true, animated: true,
+            SpriteView(speciesID: store.currentSpeciesID, size: store.isEgg ? 50 : 64, bob: true, animated: true,
                        shiny: store.currentIsShiny)
-                .frame(width: 76, height: 76)
-                .background(Color.secondary.opacity(0.06))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
                 .rotationEffect(.degrees(eggImminent && !reduceMotion ? (eggWiggle ? 5 : -5) : 0))
+                .frame(width: 76, height: 76)
+                .background {
+                    Circle().fill(Color.accentColor.opacity(hovering ? 0.09 : 0.035))
+                    Circle().strokeBorder(.quaternary, lineWidth: 4)
+                }
+                .overlay {
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .padding(2)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: progress)
+                }
+                .accessibilityHidden(true)
                 .scaleEffect(celebScale)
-                .overlay(RoundedRectangle(cornerRadius: 12).fill(.white).opacity(flashOpacity))
+                .overlay(Circle().fill(.white).opacity(flashOpacity))
                 .overlay(alignment: .topTrailing) {
                     if shinyBurst {
                         Text("✨").font(.system(size: 22))
@@ -545,67 +556,62 @@ struct CompanionHeader: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(store.isEgg ? store.l.eggTitle : store.displayName)
-                        .font(.headline).lineLimit(1).minimumScaleFactor(0.8)
+                        .font(.system(size: 15, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
                     if store.currentIsShiny { Text("✨").font(.system(size: 11)) }
                     if let r = store.rarity {
-                        Text(store.l.rarityLabel(r).uppercased()).font(.system(size: 8, weight: .bold))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(rarityColor(r)).foregroundStyle(.white)
-                            .clipShape(Capsule())
+                        HStack(spacing: 4) {
+                            Circle().fill(rarityColor(r)).frame(width: 6, height: 6)
+                            Text(store.l.rarityLabel(r)).font(.caption).foregroundStyle(.secondary)
+                        }.fixedSize()
                     }
                     Spacer(minLength: 0)
                     Image(systemName: navigation.showsTrainerCard ? "chevron.up" : "chevron.down")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(hovering ? Color.accentColor : Color.secondary)
                 }
+                HStack(spacing: 5) {
+                    if store.hasActive {
+                        Text(store.stageText)
+                        if let nature = store.currentNature {
+                            Text("· \(nature.name(store.language))")
+                        }
+                    } else {
+                        Text(eggImminent ? store.l.eggImminent : store.l.eggIncubating.replacingOccurrences(of: "🥚 ", with: ""))
+                        if let guarantee = store.eggGuarantee {
+                            Circle().fill(rarityColor(guarantee)).frame(width: 6, height: 6)
+                            Text(store.l.eggGuaranteeHint(guarantee)).font(.caption)
+                        }
+                    }
+                    Text("·").accessibilityHidden(true)
+                    Text(progress, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
+                        .monospacedDigit().foregroundStyle(.primary)
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.8)
                 if store.hasActive {
-                    // 단계 + 성격(부화 시 확정된 개체 아이덴티티)
-                    let nature = store.currentNature.map { " · \($0.name(store.language))" } ?? ""
-                    Text(store.stageText + nature).font(.caption).foregroundStyle(.secondary)
-                    progressBar(store.progress)
                     if store.tokensToNext > 0 {
                         let amount = TokenFormatter.compact(store.tokensToNext)
                         Text(store.isFinalStage ? store.l.toGraduation(amount) : store.l.toNextEvolution(amount))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.callout)
                     }
+                    Text(statusLine).font(.caption).foregroundStyle(.secondary)
                 } else {
-                    // 알 인큐베이션 — 부화까지 진행 (임박 시 문구·색 전환)
-                    HStack(spacing: 6) {
-                        Text(eggImminent ? store.l.eggImminent : store.l.eggIncubating.replacingOccurrences(of: "🥚 ", with: ""))
-                            .font(.caption)
-                            .foregroundStyle(eggImminent ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                        // 등급 보증 알이면 무엇을 품고 있는지 — 도감 칩과 같은 라벨·색.
-                        // 알 스프라이트는 한 장뿐이라 등급 구분은 이 배지가 유일한 신호다.
-                        if let guarantee = store.eggGuarantee {
-                            Text(store.l.eggGuaranteeHint(guarantee)).font(.system(size: 8, weight: .bold))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(rarityColor(guarantee)).foregroundStyle(.white)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    progressBar(store.eggProgress)
                     Text(store.l.eggToHatch(TokenFormatter.compact(store.eggTokensToHatch)))
-                        .font(.caption).foregroundStyle(.secondary)
-                    // 첫 실행(적립 0) — 정적 알 앞에서 "고장났나" 오해 방지용 한 줄 안내
+                        .font(.callout)
                     if !store.eggStarted {
                         Text(store.l.eggFirstRunHint)
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if store.hasActive { Text(statusLine).font(.caption).foregroundStyle(.secondary) }
             }
         }
+        .padding(.vertical, 2)
     }
 
-    private func progressBar(_ progress: Double) -> some View {
-        HStack(spacing: 8) {
-            ProgressView(value: min(1, max(0, progress)))
-                .progressViewStyle(.linear).controlSize(.small)
-                .accessibilityHidden(true)
-            Text(progress, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-        }
+    private var progress: Double {
+        min(1, max(0, store.isEgg ? store.eggProgress : store.progress))
     }
 
     private func playCelebrationIfNeeded() {
@@ -685,15 +691,12 @@ struct CompanionHeader: View {
     }
 }
 
-/// 희귀도 1종 캡슐 — 색 점 + 라벨 + 개수. 선택 시 원색 링 + 체크마크로 강조.
-/// (solid 채움 대신 링+체크 — green/orange 위 흰 텍스트 대비 문제 회피 + 라이트/다크 양쪽 가독.
-///  텍스트는 .primary 라 모드 자동 적응, 색 정체성은 점·링·체크로 유지 → 엔트리 배지와 안 어긋남.)
-/// 0이면 흐리게(필터 불가).
+/// Keep the filter label visible even when the rarity color is hard to distinguish.
 struct RarityTally: View {
     let label: String
     let count: Int
     let color: Color
-    var isSelected: Bool = false      // 이 희귀도로 필터 활성 → 원색 링 + 체크
+    var isSelected: Bool = false
     var body: some View {
         HStack(spacing: 3) {
             if isSelected {
@@ -722,11 +725,9 @@ struct DexSummaryHeader: View {
     let onSelect: (Rarity) -> Void         // 캡슐 탭 → 토글
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(store.l.catchLogTitle).font(.callout.weight(.semibold))
-                Text(store.l.dexTotal(store.dexEntries.count))
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
+            Text(store.l.dexTotal(store.dexEntries.count))
+                .font(.callout.weight(.medium))
+                .padding(.leading, 4)
             HStack(spacing: 4) {
                 ForEach(rarityDisplayOrder, id: \.self) { r in
                     let count = store.dexCount(r)
@@ -776,7 +777,7 @@ struct CollectionView: View {
             emptyState   // 둘 다 비어 있으니 세그먼트를 그리지 않는다
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                Picker("", selection: $nav.showingCollectionLog) {
+                Picker(store.l.collection, selection: $nav.showingCollectionLog) {
                     Text(store.l.dexTitle).tag(false)
                     Text(store.l.catchLogTitle).tag(true)
                 }
@@ -821,11 +822,22 @@ struct CollectionView: View {
     /// Show progress towards the first entry and a way back to training.
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Image(systemName: "square.grid.2x2").font(.largeTitle).foregroundStyle(.secondary)
+            SpriteView(speciesID: nil, size: 44)
+                .frame(width: 66, height: 66)
+                .background(Circle().fill(Color.accentColor.opacity(0.05)))
+                .overlay {
+                    Circle().strokeBorder(.quaternary, lineWidth: 3)
+                    Circle().trim(from: 0, to: min(1, max(0, store.eggProgress)))
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90)).padding(1.5)
+                }
+                .accessibilityHidden(true)
             Text(store.l.dexEmptyTitle).font(.headline)
             Text(store.l.dexEmptyHint).font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button(store.l.home) { navigation.tab = .home }.padding(.top, 4)
+            Button(store.l.home) { navigation.tab = .home }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                .tint(.accentColor).padding(.top, 4)
         }
         .multilineTextAlignment(.center)
         .padding(.horizontal, 24)
@@ -861,6 +873,38 @@ struct RepresentativeFooterButton: View {
 /// 우회(고정 높이 + maxHeight)가 아니라 회피로 피한다. 페이지 크기가 고정이라 모든 칸이 항상
 /// 렌더되므로 지연 격자(LazyVGrid)도 필요 없다 — 평범한 VStack/HStack 으로 동기 렌더한다.
 /// 미보유 종은 아예 그리지 않는다(물음표·실루엣 칸 없음).
+/// Use the system search field so Escape and the inline clear button also
+/// update the result count, filter and current page.
+private struct DexSearchField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+
+    @MainActor final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var query: Binding<String>
+        init(_ text: Binding<String>) { query = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSSearchField { query.wrappedValue = field.stringValue }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.delegate = context.coordinator
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(placeholder)
+        if field.stringValue != text { field.stringValue = text }
+    }
+}
+
 private struct DexGridView: View {
     let store: CompanionStore
     @State private var selectedRarity: Rarity?
@@ -888,7 +932,7 @@ private struct DexGridView: View {
         let current = min(page, pageCount - 1)   // 보유 종이 줄어든 경우(필터 등) 범위 방어
         let slice = Array(visible.dropFirst(current * Self.pageSize).prefix(Self.pageSize))
         VStack(alignment: .leading, spacing: 8) {
-            header(all)
+            header(all, matching: visible.count)
             if slice.isEmpty {
                 ContentUnavailableView(store.l.noResults, systemImage: "magnifyingglass")
             } else {
@@ -904,17 +948,15 @@ private struct DexGridView: View {
     /// 희귀도 필터 — 로그와 같은 RarityTally 를 쓰되 개수는 **종 단위**다.
     /// (DexSummaryHeader 는 개체 수 dexCount 를 내부에서 직접 부르므로 재사용하려면 시그니처를 바꿔
     ///  로그 경로까지 건드려야 한다. 캡슐 4개짜리 헤더라 여기서는 인라인으로 둔다.)
-    private func header(_ all: [CompanionStore.DexSpecies]) -> some View {
+    private func header(_ all: [CompanionStore.DexSpecies], matching: Int) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Text(store.l.dexTitle).font(.callout.weight(.semibold))
-                // 총계는 필터와 무관한 전체 종 수 — 로그 헤더(dexTotal)와 같은 규칙.
-                // 필터 중인 희귀도의 개수는 아래 캡슐이 이미 보여준다.
-                Text(store.l.dexSpeciesTotal(all.count)).font(.caption2).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                TextField(store.l.searchDex, text: $query)
-                    .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 142)
+                DexSearchField(placeholder: store.l.searchDex, text: $query)
+                    .frame(height: 23)
                     .onChange(of: query) { page = 0; selectedID = nil }
+                Text(store.l.dexSpeciesTotal(matching))
+                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    .fixedSize().padding(.horizontal, 4)
             }
             HStack(spacing: 4) {
                 ForEach(rarityDisplayOrder, id: \.self) { r in
@@ -1034,7 +1076,7 @@ private struct DexSpeciesCell: View {
                         if species.isRaising { raisingBadge.fixedSize() }
                     }
                 Text(species.name)
-                    .font(.system(size: 9))
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity)
@@ -1042,7 +1084,9 @@ private struct DexSpeciesCell: View {
             // 가운데 정렬된 44 기준이라 좌우 15 씩 안으로 밀려 번호가 칸 중앙 쪽에 떠 보인다.
             // 칸 기준으로 두면 양 끝으로 붙고, 픽셀아트 몸통과 겹치는 폭도 줄어든다.
             .overlay(alignment: .topLeading) {
-                if isRepresentative || species.name != "#\(species.id)" { numberTag }
+                if isRepresentative || species.name != "#\(species.id)" {
+                    numberTag
+                }
             }
             .overlay(alignment: .topTrailing) {
                 // ✨ = 이 종의 이로치를 잡은 적이 있다는 표식(탭하면 그 색으로 바뀐다).
@@ -1140,18 +1184,12 @@ private struct DexEntryRow: View {
         let names = resolved.isEmpty ? store.dexStoredChainNames(entry) : resolved
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(store.l.rarityLabel(entry.rarity).uppercased())
-                    .font(.system(size: 8, weight: .bold))
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(rarityColor(entry.rarity)).foregroundStyle(.white)
-                    .clipShape(Capsule())
+                HStack(spacing: 4) {
+                    Circle().fill(rarityColor(entry.rarity)).frame(width: 6, height: 6)
+                    Text(store.l.rarityLabel(entry.rarity)).font(.caption.weight(.medium))
+                }
                 if store.isActiveDexEntry(entry) {
-                    Text(store.l.dexRaising.uppercased())
-                        .font(.system(size: 8, weight: .bold))
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.14))
-                        .foregroundStyle(Color.accentColor)
-                        .clipShape(Capsule())
+                    Text(store.l.dexRaising).font(.caption).foregroundStyle(Color.accentColor)
                 }
                 if entry.isShiny {
                     // 이모지는 스크린리더가 일관되게 읽지 못해 명사 라벨을 붙인다(도감 칸과 동일 규칙).

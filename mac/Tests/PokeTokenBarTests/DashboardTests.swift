@@ -36,6 +36,25 @@ final class DashboardTests: XCTestCase {
         }
     }
 
+    func testTradeInvitationAcceptsACompleteCodeUntilExpiry() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let code = try InviteCode.encode(.init(
+            kind: .trade, sessionID: UUID(), hostPublicKey: Data(repeating: 3, count: 32),
+            inviteSecret: Data(repeating: 4, count: 16), expiresAt: InviteCode.defaultExpiry(now: now),
+            endpoint: "tcp://127.0.0.1:8800"))
+        XCTAssertTrue(code.hasPrefix("PTB1-"))
+        try SessionInput.validate(code, for: .trade, profileID: UUID(), now: now.addingTimeInterval(599))
+        XCTAssertThrowsError(try SessionInput.validate(code, for: .trade, profileID: UUID(),
+                                                       now: now.addingTimeInterval(601))) {
+            XCTAssertEqual($0 as? SessionInput.Problem, .expired)
+        }
+        for truncated in [String(code.dropLast()), String(code.prefix(17)) + "…" + String(code.suffix(9))] {
+            XCTAssertThrowsError(try SessionInput.validate(truncated, for: .trade, profileID: UUID(), now: now)) {
+                XCTAssertEqual($0 as? SessionInput.Problem, .invalid)
+            }
+        }
+    }
+
     func testImportCapsReadAtEightMiB() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -58,6 +77,27 @@ final class DashboardTests: XCTestCase {
         XCTAssertFalse(nav.showsTrainerCard)
         nav.openSettings()
         XCTAssertEqual(nav.settingsPage, .general)
+    }
+
+    func testBreakdownDoesNotInventCacheUsage() {
+        let daily = DashboardProvider().daily
+        for lang in AppLanguage.allCases {
+            let parts = TokenMix(daily: daily, l: L(lang)).parts
+            XCTAssertEqual(parts.map(\.tokens), [305_000, 72_000, 0, 1_078_000])
+            XCTAssertEqual(Set(parts.map(\.label)).count, 4)
+            XCTAssertTrue(parts.allSatisfy { !$0.label.isEmpty })
+        }
+    }
+
+    func testZeroBreakdownStillShowsCountsAndFitsThePopover() {
+        let empty = DailyUsage(date: LocalUsageReader.todayKey(), inputTokens: 0, outputTokens: 0,
+                               cacheCreationTokens: 0, cacheReadTokens: 0, totalTokens: 0, totalCost: 0)
+        let view = TokenMix(daily: empty, l: L(.es))
+        let width = PopoverMetrics.contentWidth
+        let size = NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: width, height: 300))
+        XCTAssertLessThanOrEqual(size.width, width)
+        XCTAssertGreaterThan(size.height, 20)
+        XCTAssertLessThan(size.height, 60)
     }
 
     func testUsageFitsEveryLanguage() {
@@ -152,9 +192,18 @@ extension DashboardTests {
             let bytes = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             try bytes.write(to: URL(fileURLWithPath: out).appendingPathComponent("\(file).png"))
         }
+        let cached = await SpriteLoader.eggImage(cacheOnly: true)
+        if let cached { XCTAssertIdentical(SpriteLoader.cachedEggImage(), cached) }
         nav.providerID = "codex"
         try render(PopoverView(), file: "dashboard", scheme: .dark)
         try render(PopoverView(), file: "day", scheme: .light)
+        let additional = ["Gemini", "Antigravity", "OpenCode", "Hermes Agent", "Cursor", "Grok", "Copilot", "Kiro"]
+            .map { DashboardProvider(id: $0.lowercased(), displayName: $0) }
+        let many = UsageStore(providers: [DashboardProvider(), second] + additional,
+                              codexLimitsProvider: PreviewLimits(), autoRefresh: false, defaults: defaults)
+        await many.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(many.snapshots.count, 10)
+        try render(PopoverView().environment(many), file: "providers", scheme: .light)
         nav.showsTrainerCard = true
         try render(PopoverView(), file: "trainer", scheme: .dark)
         nav.reset()
@@ -168,7 +217,7 @@ extension DashboardTests {
                                 usedAtStage: 80_000_000, rarity: .common, totalForms: 3)
         state.dex = (4...28).map { id in
             DexEntry(baseID: id, finalID: id, chainOrder: [id], rarity: rarityDisplayOrder[id % 4],
-                     caughtAt: nil, names: [id: ["es": "N.º "+String(id)]])
+                     caughtAt: nil, names: [id: ["es": "#" + String(id)]])
         }
         try JSONEncoder().encode(state).write(to: example)
         let active = CompanionStore(fileURL: example)
@@ -193,6 +242,16 @@ extension DashboardTests {
         try render(PopoverView(), file: "saves", scheme: .dark)
         try render(MultiplayerView(), file: "trade", scheme: .dark, size: CGSize(width: 620, height: 360))
         try render(MultiplayerView(), file: "trade-light", scheme: .light, size: CGSize(width: 560, height: 300))
+        let create = SessionControls(kind: .trade, active: true, invite: "", hostLAN: {}, hostInternet: {},
+                                     join: { _ in }, cancel: {})
+        let sharing = SharedTradeCode(code: "PTB1-DEMO-0000-0000-0000-0000-0000-0000",
+                                      expiry: Date().addingTimeInterval(587), cancel: {})
+        try render(create.padding(.horizontal, 22).padding(.vertical, 20)
+            .frame(maxHeight: .infinity, alignment: .top), file: "trade-create",
+            scheme: .dark, size: CGSize(width: 620, height: 360))
+        try render(sharing.padding(.horizontal, 22).padding(.vertical, 20)
+            .frame(maxHeight: .infinity, alignment: .top), file: "trade-share",
+            scheme: .dark, size: CGSize(width: 620, height: 360))
         for language in AppLanguage.allCases where language != .es {
             nav.reset()
             companion.setLanguage(language)

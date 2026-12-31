@@ -108,6 +108,9 @@ struct L {
     var todayTokensShort: String { t("오늘 토큰", "Today's tokens", "本日のトークン", "Tokens de hoy") }
     var todayCost: String { t("오늘 비용 ($)", "Today's cost ($)", "本日のコスト ($)", "Coste de hoy ($)") }
     var trainerCard: String { t("트레이너 카드", "Trainer card", "トレーナーカード", "Ficha de entrenador") }
+    var estimatedCost: String { t("예상 비용", "Estimated cost", "推定コスト", "Coste estimado") }
+    var providerLabel: String { t("제공업체", "Provider", "プロバイダ", "Proveedor") }
+    var copyCount: String { t("토큰 수 복사", "Copy token count", "トークン数をコピー", "Copiar número de tokens") }
     var apiEstimate: String { t("API 예상 비용", "Estimated API costs", "API の推定コスト", "Costes estimados de API") }
     var costEstimateNote: String { t(
         "API 정가 기준 추정치입니다. ChatGPT/Codex 구독 청구액은 다를 수 있습니다.",
@@ -511,6 +514,10 @@ struct L {
 
     // MARK: 가방 / 아이템
     var bag: String { t("가방", "Bag", "バッグ", "Bolsa") }
+    func bagTotal(_ count: Int) -> String {
+        t("도구 \(count)개", count == 1 ? "1 item" : "\(count) items",
+          "どうぐ \(count)個", count == 1 ? "1 objeto" : "\(count) objetos")
+    }
     var bagEmptyTitle: String { t("가방이 비어있어요", "Your bag is empty", "バッグは空です", "Tu bolsa está vacía") }
     var useItem: String { t("사용하기", "Use", "つかう", "Usar") }
     var use: String { t("사용", "Use", "つかう", "Usar") }

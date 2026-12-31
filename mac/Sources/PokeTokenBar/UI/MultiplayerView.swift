@@ -32,13 +32,36 @@ struct MultiplayerView: View {
             items: trade.peerSupportsItems ? selectedItemOffer : PortableInventory())
     }
 
+    private var inTrade: Bool { connected || trade.committed }
+    private var errorText: String? {
+        switch loadError ?? trade.errorMessage ?? multiplayer.errorMessage {
+        case "Cloudflare has temporarily limited new connections. Wait before generating another code.":
+            l.session("Cloudflare has temporarily limited new connections. Try again later or use Local only on the same Wi-Fi.",
+                      "Cloudflare ha limitado temporalmente las conexiones nuevas. Inténtalo más tarde o usa «Solo red local» si compartís wifi.")
+        case "The public connection is not ready. Generate a new code.":
+            l.session("Couldn’t create a code. Check your Internet connection and try again in a few minutes.",
+                      "No se pudo crear el código. Comprueba tu conexión a Internet y vuelve a intentarlo en unos minutos.")
+        case "The connection timed out. Start a new session.":
+            l.session("The connection timed out. Use a new code to reconnect.",
+                      "Se agotó el tiempo de conexión. Usad un código nuevo para volver a conectar.")
+        case "The one-time trade code expired.":
+            l.session("Your code expired. Generate a new one.", "Tu código ha caducado. Genera uno nuevo.")
+        case "The other device disconnected. Start a new session to reconnect.":
+            l.session("The other person disconnected. Use a new code to reconnect.",
+                      "La otra persona se ha desconectado. Usad un código nuevo para volver a conectar.")
+        case let message: message
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            if inTrade {
+                header
+                Divider()
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if let message = loadError ?? trade.errorMessage ?? multiplayer.errorMessage {
+                    if let message = errorText {
                         Label(message, systemImage: "exclamationmark.triangle.fill")
                             .font(.callout).foregroundStyle(.red).textSelection(.enabled)
                     }
@@ -59,7 +82,7 @@ struct MultiplayerView: View {
                         }
                         if locked {
                             Label(l.session("Review both offers before confirming", "Revisa las dos ofertas antes de confirmar"),
-                                  systemImage: "lock.fill")
+                                  systemImage: "checkmark.circle.fill")
                                 .font(.headline)
                         }
                         summary
@@ -67,12 +90,15 @@ struct MultiplayerView: View {
                         lobby
                     }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: inTrade ? .infinity : 580, alignment: .leading)
+                .padding(.horizontal, inTrade ? 16 : 22).padding(.vertical, inTrade ? 12 : 20)
+                .frame(maxWidth: .infinity)
             }
             .id(trade.committed ? "done" : locked ? "review" : connected ? "edit" : "lobby")
-            Divider()
-            actions
+            if inTrade {
+                Divider()
+                actions
+            }
         }
         .frame(minWidth: 560, idealWidth: 620, minHeight: 300, idealHeight: 360)
         .environment(\.locale, companion.language.displayLocale)
@@ -119,14 +145,8 @@ struct MultiplayerView: View {
             SessionControls(kind: .trade, active: trade.isActive, invite: trade.inviteCode,
                             hostLAN: trade.hostLAN, hostInternet: trade.hostInternet,
                             join: trade.join, cancel: trade.cancel)
-            if !trade.isActive {
-                Text(l.session("Both trainers can see collections, items and balances. Both must confirm the trade.",
-                               "Ambos veréis las colecciones, los objetos y los saldos. El intercambio requiere dos confirmaciones."))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            if !trade.isActive { history }
         }
-        history
     }
 
     @ViewBuilder private var history: some View {
@@ -148,10 +168,6 @@ struct MultiplayerView: View {
                     }
                 }.font(.callout)
             }.font(.callout)
-        } else if !trade.isActive && !trade.committed {
-            Divider()
-            Label(l.session("No trades yet", "Todavía no hay intercambios"), systemImage: "clock.arrow.circlepath")
-                .font(.callout).foregroundStyle(.secondary)
         }
     }
 
@@ -188,7 +204,7 @@ struct MultiplayerView: View {
                             .buttonStyle(.plain)
                             .disabled(!editing)
                         } else {
-                            pokemonRow(pokemon, selected: selected)
+                            pokemonRow(pokemon, selected: selected, selectable: false)
                         }
                     }
                 }
@@ -202,7 +218,7 @@ struct MultiplayerView: View {
         }
     }
 
-    private func pokemonRow(_ pokemon: TradePokemon, selected: Bool) -> some View {
+    private func pokemonRow(_ pokemon: TradePokemon, selected: Bool, selectable: Bool = true) -> some View {
         HStack(spacing: 8) {
             SpriteView(speciesID: pokemon.currentSpeciesID, size: 30, shiny: pokemon.isShiny)
             VStack(alignment: .leading, spacing: 2) {
@@ -211,8 +227,10 @@ struct MultiplayerView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.lineLimit(1)
             Spacer()
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+            if selectable || selected {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+            }
         }
         .padding(.horizontal, 4).padding(.vertical, 3)
         .background(selected ? Color.accentColor.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
@@ -233,7 +251,7 @@ struct MultiplayerView: View {
                     Text(l.session("Enter a whole number from 0 to", "Escribe un número entero entre 0 y")
                          + " " + TokenFormatter.grouped(spendable)).foregroundStyle(.red).font(.callout)
                 } else {
-                    Text(l.session("Changes unlock both offers.", "Cualquier cambio desbloquea las dos ofertas."))
+                    Text(l.session("After a change, both players must be ready again.", "Si algo cambia, ambos debéis volver a marcar «Estoy listo»."))
                         .foregroundStyle(.secondary).font(.callout)
                 }
             }
@@ -279,8 +297,8 @@ struct MultiplayerView: View {
                     Label(l.session("Confirmed", "Confirmada"), systemImage: "checkmark.seal.fill")
                         .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                 } else if !trade.committed {
-                    Label(isLocked ? l.session("Locked", "Bloqueada") : l.session("Editing", "En edición"),
-                          systemImage: isLocked ? "lock.fill" : "pencil")
+                    Label(isLocked ? l.session("Ready", "Lista") : l.session("Editing", "En edición"),
+                          systemImage: isLocked ? "checkmark.circle.fill" : "pencil")
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
             }
@@ -310,32 +328,35 @@ struct MultiplayerView: View {
                     if trade.selfConfirmed {
                         Label(l.session("Waiting for confirmation…", "Esperando confirmación…"), systemImage: "hourglass")
                     } else {
-                        Button(l.session("Unlock", "Desbloquear")) { trade.unlockOffer() }
+                        Button(l.session("Edit offer", "Cambiar oferta")) { trade.unlockOffer() }
                         Button(l.session("Confirm trade", "Confirmar intercambio")) { trade.confirm() }
                             .buttonStyle(.borderedProminent)
                     }
                 } else if trade.selfLocked {
-                    Text(l.session("Waiting for the other trainer to lock", "Esperando el bloqueo del otro entrenador"))
+                    Text(l.session("Waiting for the other person to be ready…", "Esperando a que la otra persona esté lista…"))
                         .foregroundStyle(.secondary)
-                    Button(l.session("Unlock", "Desbloquear")) { trade.unlockOffer() }
+                    Button(l.session("Edit offer", "Cambiar oferta")) { trade.unlockOffer() }
                 } else {
-                    Text(trade.peerLocked ? l.session("Their offer is locked", "Su oferta está bloqueada")
-                         : l.session("Both must lock before confirming.", "Ambos debéis bloquear antes de confirmar."))
+                    Text(readyHint)
                         .font(.callout).foregroundStyle(.secondary)
-                    Button(l.session("Lock offer", "Bloquear oferta")) {
+                    Button(l.session("I’m ready", "Estoy listo")) {
                         guard let draft, !draft.isEmpty else { return }
                         trade.lockOffer(pokemon: draft.pokemon, tokens: draft.tokens, items: draft.items)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(draft?.isEmpty != false || loadError != nil)
                 }
-            } else {
-                Label(l.session("Game tokens are separate from API usage and billing.",
-                                "Las fichas del juego son independientes del consumo y la facturación de API."),
-                      systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
-                Spacer()
             }
         }.padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    private var readyHint: String {
+        if draft?.isEmpty != false {
+            return l.session("Choose Pokémon, items or tokens to offer.", "Elige Pokémon, objetos o fichas para ofrecer.")
+        }
+        return trade.peerLocked
+            ? l.session("They’re ready. Review both offers next.", "La otra persona está lista. Ahora podréis revisar las ofertas.")
+            : l.session("Once you’re both ready, review and confirm.", "Cuando estéis listos, podréis revisar y confirmar.")
     }
 
     private func resetDraft() {

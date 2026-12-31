@@ -16,28 +16,39 @@ struct ShopView: View {
 
     var body: some View {
         let entries = store.shopEntries
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(l.gameBalance).font(.callout).foregroundStyle(.secondary)
-                    Text(TokenFormatter.compact(store.availableTokens))
-                        .font(.system(size: 24, weight: .semibold)).monospacedDigit()
-                        .help(TokenFormatter.grouped(store.availableTokens))
-                    Text(l.shopHint).font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
+        VStack(spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Label(l.gameBalance, systemImage: "circle.hexagongrid.fill").foregroundStyle(.secondary, Color.accentColor)
+                Spacer(minLength: 0)
+                Text(TokenFormatter.compact(store.availableTokens))
+                    .font(.title2.weight(.semibold)).monospacedDigit()
+                    .contentTransition(.numericText())
+                    .help(TokenFormatter.grouped(store.availableTokens))
+                    .accessibilityLabel(TokenFormatter.grouped(store.availableTokens))
+            }
+            .accessibilityElement(children: .combine)
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
 
-                VStack(spacing: 0) {
+            ScrollView {
+                InventoryList {
                     ForEach(entries, id: \.self) { entry in
-                        if entry != entries.first { Divider().padding(.leading, 50) }
-                        InventoryRow(entry: entry, l: l, count: quantity(entry), showOwnership: true) {
-                            controls(entry).disabled(busy)
+                        if entry != entries.first { Divider().padding(.leading, 56) }
+                        InventoryRow(entry: entry, l: l, count: quantity(entry)) {
+                            offer(entry)
+                        } confirmation: {
+                            if selection == entry && canBuy(entry) {
+                                confirmation(entry)
+                            }
                         }
                     }
                 }
-                .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            if store.availableTokens == 0 {
+                Text(l.shopHint).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
             }
         }
         .frame(maxHeight: 480)
@@ -61,42 +72,59 @@ struct ShopView: View {
     private func prompt(_ entry: ShopEntry) -> String {
         switch entry {
         case .item(let kind): l.buyConfirm(l.itemName(kind))
-        case .egg(let tier): shinyWarning ? l.freshEggShinyWarning : l.eggConfirm(store.displayName, l.eggName(tier))
+        case .egg(let tier):
+            selection == entry && shinyWarning ? l.freshEggShinyWarning : l.eggConfirm(store.displayName, l.eggName(tier))
         }
     }
 
     @ViewBuilder
-    private func controls(_ entry: ShopEntry) -> some View {
+    private func offer(_ entry: ShopEntry) -> some View {
         if case .item(let kind) = entry, kind.isPassive, store.itemCount(kind) > 0 {
-            Label(l.ownedAlready, systemImage: "checkmark.circle.fill")
-                .font(.caption).foregroundStyle(.secondary)
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .help(l.ownedAlready).accessibilityLabel(l.ownedAlready)
         } else {
-            let confirming = selection == entry && canBuy(entry)
-            if confirming {
-                Text(prompt(entry)).font(.callout.weight(.medium))
-                    .foregroundStyle(shinyWarning ? Color.orange : Color.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 8) {
-                Text("\(l.shopPriceLabel) \(TokenFormatter.compact(entry.price))")
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            let available = canBuy(entry)
+            VStack(spacing: 5) {
+                Text(TokenFormatter.compact(entry.price))
+                    .font(.callout.weight(.medium)).monospacedDigit()
                     .accessibilityLabel(l.shopPriceLabel + " " + TokenFormatter.grouped(entry.price))
                     .help(TokenFormatter.grouped(entry.price))
-                Spacer(minLength: 0)
-                if confirming {
-                    Button(l.cancel) { reset() }
-                    if shinyWarning {
-                        Button(l.freshEggDiscardShiny, role: .destructive) { commit(entry) }
-                    } else {
-                        Button(l.buy) { commit(entry) }.buttonStyle(.borderedProminent)
-                    }
-                } else if canBuy(entry) {
-                    Button(l.buy) {
+                if selection != entry || !available {
+                    Button {
                         shinyWarning = false
                         selection = entry
+                    } label: {
+                        Text(l.buy)
+                            .fontWeight(.medium)
+                            .foregroundStyle(available && !busy ? Color.accentColor : Color.secondary)
+                            .frame(minWidth: 48)
                     }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .tint(available && !busy ? Color.accentColor : Color.secondary)
+                    .buttonBorderShape(.capsule)
+                    .disabled(busy || !available)
+                }
+            }
+            .help(busy ? l.sessionBusy : (available ? prompt(entry) : l.notEnoughTokens))
+        }
+    }
+
+    private func confirmation(_ entry: ShopEntry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(prompt(entry)).font(.callout.weight(.medium))
+                .foregroundStyle(shinyWarning ? Color.orange : Color.primary)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button(l.cancel) { reset() }
+                if shinyWarning {
+                    Button(l.freshEggDiscardShiny, role: .destructive) { commit(entry) }
+                        .disabled(busy)
                 } else {
-                    Text(l.notEnoughTokens).font(.caption).foregroundStyle(.secondary)
+                    Button(l.buy) { commit(entry) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy)
                 }
             }
             .controlSize(.small)

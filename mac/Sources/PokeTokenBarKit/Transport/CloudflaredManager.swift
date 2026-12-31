@@ -14,6 +14,7 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         case cannotExecute
         case installFailed(String)
         case launchFailed(String)
+        case rateLimited
         case urlTimeout
         case cancelled
     }
@@ -21,6 +22,7 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
     public static let managedVersion = "2026.8.2"
     private let executableOverride: URL?
     private let lock = NSLock()
+    private var generation = 0
     private var process: Process?
     private var outputPipe: Pipe?
     public private(set) var tunnelURL: URL?
@@ -33,7 +35,26 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         lock.withLock { process?.isRunning == true }
     }
 
+    /// Retry an unpropagated hostname once, before a code exists. Never
+    /// replay any handshake, offer or confirmation through a second tunnel.
+    public func openBridge(_ host: PTBHTTPDuplexHost, port: UInt16) async throws -> URL {
+        let first = try await start(localPort: port)
+        let endpoint: URL
+        do {
+            endpoint = try await host.readyEndpoint(publicURL: first)
+        } catch PTBTransportError.connectionFailed {
+            try Task.checkCancellation()
+            let replacement = try await start(localPort: port)
+            endpoint = try await host.readyEndpoint(publicURL: replacement)
+        }
+        try Task.checkCancellation()
+        guard isRunning else { throw ManagerError.urlTimeout }
+        return endpoint
+    }
+
     public func start(localPort: UInt16, timeout: TimeInterval = 30) async throws -> URL {
+        try Task.checkCancellation()
+        let token = resetProcess()
         let executable: URL
         if let found = Self.findExecutable(override: executableOverride) {
             let valid = await Task.detached { Self.version(executable: found) != nil }.value
@@ -47,14 +68,14 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         } else {
             executable = try await PTBManagedCloudflaredInstaller.shared.install()
         }
+        try Task.checkCancellation()
         return try await Task.detached(priority: .userInitiated) { [self] in
-            try startBlocking(executable: executable, localPort: localPort, timeout: timeout)
+            try startBlocking(executable: executable, localPort: localPort, timeout: timeout, token: token)
         }.value
     }
 
     private func startBlocking(executable: URL, localPort: UInt16,
-                               timeout: TimeInterval) throws -> URL {
-        stop()
+                               timeout: TimeInterval, token: Int) throws -> URL {
         guard Self.version(executable: executable) != nil else {
             throw ManagerError.cannotExecute
         }
@@ -69,17 +90,28 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         let output = CloudflaredOutput()
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if data.isEmpty { output.signal.signal(); return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                output.eof.signal()
+                output.signal.signal()
+                return
+            }
             output.append(data)
         }
         child.terminationHandler = { _ in output.signal.signal() }
 
-        do { try child.run() }
-        catch {
-            pipe.fileHandleForReading.readabilityHandler = nil
-            throw ManagerError.launchFailed(error.localizedDescription)
-        }
-        lock.withLock {
+        // A cancellation during installation or the version check must not
+        // leave a new process running after the session has been dismissed.
+        try lock.withLock {
+            guard generation == token else {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                throw ManagerError.cancelled
+            }
+            do { try child.run() }
+            catch {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                throw ManagerError.launchFailed(error.localizedDescription)
+            }
             process = child
             outputPipe = pipe
             tunnelURL = nil
@@ -87,6 +119,11 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
+            if output.rateLimited {
+                clearIfOwned(child)
+                terminate(child)
+                throw ManagerError.rateLimited
+            }
             if let url = output.url {
                 let owned = lock.withLock { () -> Bool in
                     guard process === child else { return false }
@@ -103,7 +140,10 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
                 throw ManagerError.cancelled
             }
             if !child.isRunning {
+                // The termination callback can run before the last stderr chunk.
+                _ = output.eof.wait(timeout: .now() + 0.3)
                 clearIfOwned(child)
+                if output.rateLimited { throw ManagerError.rateLimited }
                 throw ManagerError.launchFailed("cloudflared exited before creating a tunnel")
             }
             _ = output.signal.wait(timeout: .now() + 0.1)
@@ -113,9 +153,12 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         throw ManagerError.urlTimeout
     }
 
-    public func stop() {
-        let owned: (Process?, Pipe?) = lock.withLock {
-            let result = (process, outputPipe)
+    public func stop() { _ = resetProcess() }
+
+    private func resetProcess() -> Int {
+        let owned: (Process?, Pipe?, Int) = lock.withLock {
+            generation += 1
+            let result = (process, outputPipe, generation)
             process = nil
             outputPipe = nil
             tunnelURL = nil
@@ -123,6 +166,7 @@ public final class PTBCloudflaredManager: @unchecked Sendable {
         }
         terminate(owned.0)
         owned.1?.fileHandleForReading.readabilityHandler = nil
+        return owned.2
     }
 
     private func clearIfOwned(_ child: Process) {
@@ -281,9 +325,12 @@ private actor PTBManagedCloudflaredInstaller {
 
 private final class CloudflaredOutput: @unchecked Sendable {
     let signal = DispatchSemaphore(value: 0)
+    let eof = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var buffer = Data()
     private var found: URL?
+    private var throttled = false
+    var rateLimited: Bool { lock.withLock { throttled } }
 
     var url: URL? { lock.withLock { found } }
 
@@ -292,9 +339,13 @@ private final class CloudflaredOutput: @unchecked Sendable {
             buffer.append(data)
             // Bound diagnostic text even if a noisy child never returns a URL.
             if buffer.count > 256 * 1024 { buffer.removeFirst(buffer.count - 128 * 1024) }
-            if found == nil, let text = String(data: buffer, encoding: .utf8),
-               let range = text.range(
-                of: #"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com"#,
+            guard found == nil else { return }
+            let text = String(decoding: buffer, as: UTF8.self)
+            if text.localizedCaseInsensitiveContains("too many requests") ||
+               text.range(of: #"(?i)(status|error|code)[ :=]+429\b"#, options: .regularExpression) != nil {
+                throttled = true
+            } else if let range = text.range(
+                of: #"https://(?!api\.)[a-z0-9][a-z0-9-]*\.trycloudflare\.com"#,
                 options: [.regularExpression, .caseInsensitive]),
                let candidate = URL(string: String(text[range])) {
                 found = candidate
@@ -313,6 +364,8 @@ extension PTBCloudflaredManager.ManagerError: LocalizedError {
             return "cloudflared could not be installed automatically: \(detail)"
         case .launchFailed(let detail):
             return "cloudflared failed: \(detail)"
+        case .rateLimited:
+            return "Cloudflare has temporarily limited new connections. Wait before generating another code."
         case .urlTimeout:
             return "cloudflared did not create a Quick Tunnel in time."
         case .cancelled:

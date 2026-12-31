@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 import tkinter as tk
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ from poketokenbar import app as core
 from poketokenbar.app import _draw_item_icon
 from poketokenbar.desktop_theme import ACCENT, ACTIVE, INVALID
 from poketokenbar.i18n import STRINGS, default_language, lang, set_lang
+from poketokenbar.interop import invite
 from poketokenbar.interop.model import TradePokemon
 from poketokenbar.ui import FloatingPet, MainWindow, action_button_options
 from poketokenbar.usage import Entry, UsageReader, parse_week_anchor
@@ -112,6 +114,209 @@ def test_navigation_raises_exactly_one_panel_and_marks_one_destination(window):
     assert window.sync_devices.get_children()
 
 
+def test_scope_navigation_keeps_buttons_and_updates_the_budget_context(window):
+    snap = window.app.snapshot
+    snap.providers = [("claude", "Claude Code"), ("codex", "Codex")]
+    snap.scopes["codex"] = core.ScopeStats(official=True, priced=False)
+    window.render([])
+    window.update()
+    initial = window._scope_buttons.copy()
+    assert window._cycle_scope(-1) == "break"
+    window.update()
+    assert window._scope == "codex"
+    assert window._scope_buttons == initial
+    assert window.meter_note["text"] == "Límites oficiales"
+    assert not window.cost_note.winfo_manager()
+    assert [key for key, btn in initial.items() if "Active" in btn["style"]] == ["codex"]
+    window._cycle_scope(1)
+    window.update()
+    assert window._scope == core.ALL
+    assert window.meter_note["text"] == "Presupuesto personal"
+    assert window.cost_note.winfo_manager() == "pack"
+    window._set_scope("codex")
+    snap.providers.pop()
+    window.render([])
+    assert window._scope == core.ALL
+    assert "codex" not in window._scope_buttons
+
+
+def test_chart_empty_days_have_no_fake_bars_and_can_be_inspected(window):
+    chart = window.chart
+    chart._clear(None)
+    chart.show([0, 0, 0, 1_000_000, 0, 0, 15], 3)
+    assert len(chart.find_withtag("daily_bar")) == 2
+    chart._shift(1)
+    assert "0 tokens" in chart.itemcget("exact", "text")
+    chart.show([0] * 7, 3)
+    assert not chart.find_withtag("daily_bar")
+
+
+def _demo_code(kind=invite.KIND_TRADE, expired=False):
+    return invite.encode(invite.InvitePayload(
+        kind=kind, protocol_version=invite.PROTOCOL_VERSION, session_id=str(uuid4()),
+        host_public_key=bytes([1]) * 32, invite_secret=bytes([2]) * 16,
+        expires_at=1 if expired else invite.default_expiry(), endpoint="tcp://127.0.0.1:8800",
+        profile_id=str(uuid4()) if kind == invite.KIND_SYNC else None))
+
+
+def test_trade_join_pastes_without_connecting_and_rejects_bad_codes(window, monkeypatch):
+    window.geometry("535x435")
+    window._select_tab(4)
+    window.update()
+    panel = window.trade_panel
+    join = Mock()
+    monkeypatch.setattr(window.app.trade, "join", join)
+    assert panel.entry.winfo_ismapped() and panel.generate.winfo_ismapped()
+    assert not window.trade_wallet.winfo_ismapped()
+    assert panel.submit.instate(["disabled"])
+    for code, hint in [("", "portapapeles"), ("PTB1-bad", "completo"),
+                       (_demo_code(invite.KIND_SYNC), "sincronización"),
+                       (_demo_code(expired=True), "caducado"), ("a" * 1025, "completo")]:
+        monkeypatch.setattr(panel, "clipboard_get", lambda: code)
+        panel.paste.invoke()
+        panel.submit.invoke()
+        assert hint in panel.input_error["text"] and panel.input_error.winfo_manager()
+        join.assert_not_called()
+    full_code = _demo_code()
+    monkeypatch.setattr(panel, "clipboard_get", lambda: "  " + full_code + "\n")
+    panel.paste.invoke()
+    join.assert_not_called()
+    assert panel.code.get() == full_code
+    assert not panel.input_error.winfo_manager()
+    assert not panel.submit.instate(["disabled"])
+    panel.submit.invoke()
+    join.assert_called_once_with(full_code)
+    assert panel.code.get() == ""
+
+
+def test_trade_generates_online_in_one_click_unless_local_selected(window, monkeypatch):
+    lan, remote = Mock(), Mock()
+    monkeypatch.setattr(window.app.trade, "host_lan", lan)
+    monkeypatch.setattr(window.app.trade, "host_remote_async", remote)
+    window._select_tab(4)
+    panel = window.trade_panel
+    window.update()
+    assert panel.network.get() == "remote"
+    remote.assert_not_called()
+    lan.assert_not_called()
+    panel.generate.invoke()
+    remote.assert_called_once_with()
+    lan.assert_not_called()
+    panel.network.set("lan")
+    lan.assert_not_called()
+    panel.generate.invoke()
+    lan.assert_called_once_with()
+
+
+def test_trade_shows_rate_limit_without_issuing_a_code(window, monkeypatch):
+    window._select_tab(4)
+    panel = window.trade_panel
+    trade = window.app.trade
+    snap = replace(trade.snapshot(), status="Failed", code="",
+                   error="Cloudflare has temporarily limited new connections. Wait before generating another code.")
+    monkeypatch.setattr(trade, "snapshot", lambda: snap)
+    panel.render()
+    window.update()
+    assert "Cloudflare ha limitado" in panel.status["text"]
+    assert panel.lobby.winfo_ismapped() and not panel.copy.winfo_ismapped()
+
+
+def test_trade_host_copies_only_the_full_current_invitation(window, monkeypatch):
+    window._select_tab(4)
+    panel = window.trade_panel
+    trade = window.app.trade
+    code = _demo_code()
+    snap = replace(trade.snapshot(), code=code, status="Waiting for the other trainer")
+    monkeypatch.setattr(trade, "snapshot", lambda: snap)
+    monkeypatch.setattr(trade, "is_active", lambda: True)
+    clear, copy = Mock(), Mock()
+    monkeypatch.setattr(panel, "clipboard_clear", clear)
+    monkeypatch.setattr(panel, "clipboard_append", copy)
+    panel.render()
+    window.update()
+    assert panel.copy.winfo_ismapped() and not panel.submit.winfo_ismapped()
+    assert "Caduca" in panel.timer["text"]
+    assert code not in panel.preview["text"] and not panel.code.get()
+    panel.copy.invoke()
+    assert panel.copy["text"] == "Copiado"
+    snap = replace(snap, code="", status="Authenticating")
+    panel.copy.invoke()  # A connection arrives between polls.
+    clear.assert_called_once_with()
+    copy.assert_called_once_with(code)
+    window.update()
+    assert not panel.copy.winfo_ismapped() and not panel._issued_code
+    snap = replace(snap, code=_demo_code(expired=True))
+    panel.render()
+    assert panel.copy.instate(["disabled"])
+    snap = replace(snap, code="", status="Failed", error="The one-time trade code expired.")
+    monkeypatch.setattr(trade, "is_active", lambda: False)
+    panel.render()
+    window.update()
+    assert "Genera uno nuevo" in panel.status["text"]
+    assert panel.generate.winfo_ismapped()
+
+
+def test_trade_through_both_windows_on_loopback(window, tmp_path, monkeypatch):
+    """Use the real buttons, stores and connection without the system clipboard."""
+    monkeypatch.setattr("poketokenbar.session_transport._lan_address", lambda: "127.0.0.1")
+    other = core.App(directory=tmp_path / "second")
+    other.reader = UsageReader([])
+    monkeypatch.setattr(other.sync, "start_local_service", lambda: None)
+    other.config.language = "es"
+    set_lang("es")
+    other.refresh()
+    for app in (window.app, other):
+        app.snapshot.combined.lifetime_tokens = 100
+        app.multiplayer.capture_refresh(100)
+    peer = MainWindow(window.master, other)
+    peer.deiconify()
+    clipboard = []
+    monkeypatch.setattr(window.trade_panel, "clipboard_clear", clipboard.clear)
+    monkeypatch.setattr(window.trade_panel, "clipboard_append", clipboard.append)
+    monkeypatch.setattr(peer.trade_panel, "clipboard_get", lambda: clipboard[0])
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            # Give both clients a bounded turn in the shared event loop.
+            window.after(50, window.quit)
+            window.mainloop()
+            if predicate():
+                return
+        statuses = [w.app.trade.snapshot().status for w in (window, peer)]
+        pytest.fail(f"Trade did not progress, both clients reported {statuses!r}")
+
+    try:
+        for host in (window, peer):
+            host._select_tab(4)
+        window.trade_panel.network.set("lan")
+        window.trade_panel.generate.invoke()
+        window.trade_panel.copy.invoke()
+        peer.trade_panel.paste.invoke()
+        peer.trade_panel.submit.invoke()
+        wait_for(lambda: all(w.trade_editor.winfo_ismapped() for w in (window, peer)))
+        window.trade_tokens.set("25")
+        peer.trade_tokens.set("10")
+        wait_for(lambda: window.app.trade.snapshot().peer_offer_tokens == 10
+                 and other.trade.snapshot().peer_offer_tokens == 25)
+        for host in (window, peer):
+            host.trade_lock_button.invoke()
+        wait_for(lambda: all(w.trade_confirm_button.winfo_ismapped() for w in (window, peer)))
+        window.trade_confirm_button.invoke()
+        assert not window.app.multiplayer.trade_history and not other.multiplayer.trade_history
+        peer.trade_confirm_button.invoke()
+        wait_for(lambda: all(w.trade_panel.again.winfo_ismapped() for w in (window, peer)))
+        for host, balance in ((window, 85), (peer, 115)):
+            assert host.app.game.currency(100) == balance
+            assert len(host.app.multiplayer.trade_history) == 1
+            host.trade_panel.again.invoke()
+            wait_for(host.trade_panel.lobby.winfo_ismapped)
+            assert not host.trade_panel.code.get()
+    finally:
+        other.stop()
+        peer.destroy()
+
+
 def test_live_offer_lock_validates_exact_amount_and_visible_summary(window, monkeypatch):
     app = window.app
     app.game.mints = 5
@@ -130,6 +335,7 @@ def test_live_offer_lock_validates_exact_amount_and_visible_summary(window, monk
     assert window.trade_editor.winfo_ismapped()
     assert window.trade_selected_label.winfo_width() > 100
     assert window.trade_lock_button.winfo_ismapped()
+    assert not window.trade_confirm_button.winfo_ismapped()
     assert "1,234,567" in window.trade_summaries[1]["text"]
     assert window.trade_page.viewport.yview()[1] < 1
     assert not window._can_transfer(importing=True)
@@ -146,8 +352,21 @@ def test_live_offer_lock_validates_exact_amount_and_visible_summary(window, monk
     assert window._trade_live_job is None
     snap = replace(snap, self_locked=True, peer_locked=True)
     window._render_trade()
+    window.update()
     assert not window.trade_confirm_button.instate(["disabled"])
+    assert window.trade_confirm_button.winfo_ismapped()
     assert window.trade_amount["state"] == "disabled"
+    assert not window.trade_selection.winfo_ismapped()
+    assert window.trade_summaries[0].winfo_ismapped()
+    assert all(state["text"] == "✓ Oferta lista" for state in window.trade_offer_states)
+    snap = replace(snap, peer_confirmed=True)
+    window._render_trade()
+    assert window.trade_offer_states[1]["text"] == "✓ Intercambio confirmado"
+    assert window.trade_confirm_button.winfo_ismapped()
+    snap = replace(snap, self_locked=False, peer_locked=False, peer_confirmed=False)
+    window._render_trade()
+    window.update()
+    assert window.trade_selection.winfo_ismapped() and not window.trade_confirm_button.winfo_ismapped()
     snap = replace(snap, connected=False, committed=True, status="Trade committed")
     window._render_trade()
     window.update()

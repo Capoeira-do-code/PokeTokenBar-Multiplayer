@@ -12,7 +12,7 @@ class _FakeProcess:
     def __init__(self, command):
         self.command = command
         self.stdout = iter([
-            "2026-01-01 INF starting connector\n",
+            "2026-01-01 INF contacting https://api.trycloudflare.com/tunnel\n",
             "│ https://random-layout.trycloudflare.com │\n",
         ])
         self.stopped = False
@@ -55,6 +55,20 @@ def test_manager_parses_url_owns_child_and_stops_it(monkeypatch, tmp_path):
 
     manager.stop()
     assert processes[0].stopped
+    assert manager.tunnel is None
+
+
+def test_rate_limit_on_exit_does_not_publish_an_api_url(monkeypatch, tmp_path):
+    process = _FakeProcess([])
+    process.stdout = iter(["contacting https://api.trycloudflare.com/tunnel\n",
+                           "HTTP status: 429 Too Many Requests\n"])
+    process.stopped = True
+    monkeypatch.setattr(cloudflared, "find_executable", lambda _: tmp_path / "cloudflared")
+    monkeypatch.setattr(cloudflared, "version", lambda _: "test")
+    monkeypatch.setattr(cloudflared.subprocess, "Popen", lambda *args, **kwargs: process)
+    manager = cloudflared.CloudflaredManager()
+    with pytest.raises(cloudflared.CloudflaredError, match="temporarily limited"):
+        manager.start(43123, timeout=1)
     assert manager.tunnel is None
 
 
@@ -113,7 +127,7 @@ def test_managed_install_rejects_hash_mismatch_without_leaving_binary(
 def test_tampered_managed_binary_is_replaced_before_use(monkeypatch, tmp_path):
     monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", True)
     payload = b"verified cloudflared executable"
-    target = tmp_path / f"cloudflared-{cloudflared.MANAGED_VERSION}.exe"
+    target = tmp_path / cloudflared.managed_executable().name
     target.write_bytes(b"tampered")
     monkeypatch.setattr(cloudflared, "managed_directory", lambda: tmp_path)
     monkeypatch.setattr(cloudflared, "_COMMON_LOCATIONS", [])
@@ -128,7 +142,7 @@ def test_tampered_managed_binary_is_replaced_before_use(monkeypatch, tmp_path):
     assert target.read_bytes() == payload
 
 
-def test_linux_requires_system_binary_and_never_fetches_windows_build(monkeypatch):
+def test_unsupported_platform_requires_system_binary_without_downloading(monkeypatch):
     monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", False)
     monkeypatch.setattr(cloudflared, "_COMMON_LOCATIONS", [])
     monkeypatch.setattr(cloudflared.shutil, "which", lambda _: None)
@@ -180,3 +194,14 @@ def test_output_reader_drains_after_first_tunnel_url(monkeypatch, tmp_path):
     with cloudflared.CloudflaredManager() as manager:
         assert manager.start(43123).url == "https://first.trycloudflare.com"
         assert drained.wait(timeout=2)
+
+@pytest.mark.parametrize("system,machine,asset", [
+    ("win32", "AMD64", "cloudflared-windows-amd64.exe"),
+    ("linux", "x86_64", "cloudflared-linux-amd64"),
+    ("linux", "aarch64", "cloudflared-linux-arm64"),
+    ("linux", "armv7l", ""),
+])
+def test_installer_picks_native_asset(system, machine, asset):
+    name, digest = cloudflared._asset(system, machine)
+    assert name == asset
+    assert len(digest) == (64 if name else 0)

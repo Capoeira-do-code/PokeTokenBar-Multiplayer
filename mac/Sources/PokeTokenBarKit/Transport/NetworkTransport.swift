@@ -313,11 +313,49 @@ public final class PTBHTTPDuplexHost: @unchecked Sendable {
         publicURL.appending(path: String(route.dropFirst()))
     }
 
+    /// The public name appears in cloudflared's output before DNS and the
+    /// upstream route are ready. Probe a separate path so even a delayed GET
+    /// cannot take the first frame from the other trainer's queue.
+    public func readyEndpoint(publicURL: URL) async throws -> URL {
+        let endpoint = try PTBHTTPDuplexClient.validated(endpoint(publicURL: publicURL))
+        let remote = endpoint.scheme == "https"
+        if remote {
+            // An early NXDOMAIN can stay cached longer than tunnel startup.
+            // Some new names still returned negative answers after 8 s.
+            try await Task.sleep(for: .seconds(12))
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: endpoint.appending(path: "ready"),
+                                 cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 4)
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(36))
+        repeat {
+            try Task.checkCancellation()
+            if let (bytes, response) = try? await session.data(for: request),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               response.url == request.url, bytes == Data("PTB1".utf8) {
+                try Task.checkCancellation()
+                return endpoint
+            }
+            try Task.checkCancellation()
+            guard remote, ContinuousClock.now < deadline else {
+                throw PTBTransportError.connectionFailed("The public connection is not ready. Generate a new code.")
+            }
+            try await Task.sleep(for: .seconds(2))
+        } while true
+    }
+
     private func handleHTTP(_ raw: NWConnection) async {
         let connection = PTBTCPConnection(connection: raw)
         do {
             try await connection.start()
             let request = try await readRequest(from: connection)
+            if request.method == "GET", request.path == route + "/ready" {
+                try await respond(200, body: Data("PTB1".utf8), to: connection)
+                connection.close()
+                return
+            }
             guard request.path == route else {
                 try await respond(404, to: connection); connection.close(); return
             }

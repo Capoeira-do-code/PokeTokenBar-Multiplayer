@@ -2,3 +2,4 @@ requests>=2.31
 pystray>=0.19; sys_platform == "win32"
 Pillow>=10.0
 cryptography>=42.0
+certifi>=2023.7.22

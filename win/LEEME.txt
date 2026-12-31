@@ -23,8 +23,26 @@ Primeros pasos
   En Partidas puedes importar o exportar archivos .ptbsave. Guarda una
   copia antes de reemplazar una partida. Para usar la misma en dos equipos,
   sincronízalos desde Ajustes. Para jugar con otra persona usa Intercambio.
-  Comparte cada código solo con la persona que quieras conectar.
 
   Si la partida ya tenía progreso, se conserva en tu perfil del sistema.
   Windows usa %LOCALAPPDATA%\PokeTokenBarWin. Linux usa la carpeta
   poketokenbar de XDG_DATA_HOME o ~/.local/share/poketokenbar.
+
+Intercambiar con otra persona
+  Abrid Intercambio en los dos equipos. Solo necesitáis un código.
+
+  Si te han enviado uno, cópialo entero, incluido PTB1-. Pulsa Pegar y Unirme.
+
+  Si no tenéis código, pulsa Generar código. Internet ya está seleccionado.
+  Espera a que se compruebe la conexión y pulsa Copiar código. Envíalo en
+  privado y deja la ventana abierta. Dura diez minutos y sirve una sola vez.
+
+  No necesitas abrir puertos ni crear una cuenta. La aplicación descarga
+  y verifica cloudflared si hace falta en Windows x64 y Linux x64 o ARM64.
+  Si compartís wifi y preferís usarla, selecciona Solo red local antes
+  de generar el código. Si Cloudflare limita las conexiones nuevas,
+  espera antes de volver a intentarlo.
+
+  Selecciona lo que ofreces y pulsa Estoy listo. Cuando los dos estéis
+  listos, revisa Entregas y Recibes. El intercambio solo se guarda cuando
+  ambos pulsáis Confirmar intercambio.

@@ -21,9 +21,13 @@ Si tienes **PokeTokenBar-Windows-Linux.zip**, extrae la carpeta completa. Este p
 
 En **Inicio** encontrarás el progreso del huevo o del compañero, el consumo y los límites. Si acabas de empezar, usa Codex o Claude Code en ese equipo y pulsa **Actualizar**. La aplicación lee registros locales de estas herramientas. Las conversaciones de la web de ChatGPT no se importan automáticamente.
 
-En Mac, pulsa el huevo o el compañero para abrir tu **ficha de entrenador**. Verás el progreso exacto, tu saldo de fichas y los accesos a la colección, la tienda y los intercambios. Puedes cambiar el nombre con el lápiz. La interfaz sigue el modo claro u oscuro de macOS. El botón de información junto al coste explica cómo se calcula.
+En Mac, el anillo alrededor del compañero muestra su progreso. Púlsalo para ver tu **ficha de entrenador**, el progreso exacto, tu saldo de fichas y los accesos a la colección, la tienda y los intercambios. Puedes cambiar el nombre con el lápiz.
 
-En Windows y Linux, usa los filtros junto a **Tokens de hoy** para ver la actividad de cada herramienta. Pasa el puntero por las barras de los últimos siete días para consultar las cifras exactas.
+- Haz clic derecho en el total de hoy, de la semana o del mes para copiar el número exacto de tokens.
+- Elige un proveedor para consultar su desglose y sus límites. Los totales superiores incluyen todos los proveedores. El botón de información junto al coste explica cómo se calcula.
+- Usa **⌘R** en Inicio para actualizar. Desde las pestañas principales, **⌘,** abre Ajustes y **⌘T** abre Intercambio.
+
+En Windows y Linux, usa los filtros junto a **Tokens de hoy** para ver la actividad de cada herramienta. Con el foco en una pestaña o un filtro, usa las flechas para cambiar de opción. Pasa el puntero por las barras de los últimos siete días para consultar las cifras exactas.
 
 El coste es una estimación con tarifas de API. Las fichas de la tienda y los intercambios forman parte de la partida. Gastarlas no modifica tu cuenta ni tu factura.
 
@@ -39,15 +43,29 @@ La sincronización v1 conserva el progreso local de incubación si ambos equipos
 
 ## Intercambiar con otro entrenador
 
-En **Intercambio**, un entrenador crea una sesión LAN o por Internet y comparte en privado el código `PTB1`. El otro lo pega y se conecta. Los códigos duran diez minutos y sirven una sola vez. Ambos veréis las colecciones disponibles, los objetos y los saldos del juego.
+Abrid **Intercambio** en los dos equipos. Solo necesitáis **un código para los dos**.
 
-Seleccionad lo que queráis ofrecer. Cada cambio desbloquea las dos ofertas. Cuando ambas estén bloqueadas, revisad lo que entregáis y recibís antes de confirmar. El historial aparece en la pantalla de intercambio.
+- **Si te han enviado un código**, cópialo entero, incluido el prefijo `PTB1-`. En **Tengo un código**, pulsa **Pegar** y después **Unirme**.
+- **Si no tenéis código**, pulsa **Generar código**. La opción **Internet** ya está seleccionada. Cuando termine la comprobación de la conexión, pulsa **Copiar código**, envíaselo en privado a la otra persona y deja la ventana abierta mientras se une.
+
+No hace falta abrir puertos ni crear una cuenta. La primera conexión puede tardar un poco más. Si preferís quedaros dentro de la misma red wifi o del mismo router, elige **Solo red local** antes de generar el código.
+
+El botón copia el código completo aunque solo veas una parte en pantalla. El código dura diez minutos y sirve una sola vez. Si caduca, genera otro. Los códigos de sincronización `PTBSYNC1` solo sirven para vincular dispositivos.
+
+[Ver cómo crear el código](screenshots/trade-create.png) · [Ver cómo compartirlo](screenshots/trade-share.png)
+
+Una vez conectados, ambos veréis las colecciones, los objetos y los saldos del juego.
+
+1. Elige los Pokémon, objetos o fichas que quieras entregar. Los cambios se ven en directo.
+2. Pulsa **Estoy listo**. Cuando los dos estéis listos, revisa **Entregas** y **Recibes**. Si quieres modificar algo, pulsa **Cambiar oferta**. Cada cambio requiere que volváis a marcar **Estoy listo**.
+3. Pulsa **Confirmar intercambio** si estás de acuerdo. Solo se guarda cuando ambos confirmáis. Podrás consultarlo en el historial de **Intercambio**.
 
 ## Si no se conecta
 
 - Comprueba que has usado el tipo de código correcto y que sigue vigente. Si se ha interrumpido la conexión, crea una sesión nueva.
 - Para sincronizar, ambos dispositivos deben tener la misma partida. Para un intercambio, usa dos entrenadores distintos.
 - En una red de invitados, dos equipos pueden tener acceso a Internet sin poder conectarse entre ellos. Usa otra red de confianza o crea una sesión por Internet.
-- Para alojar una sesión por Internet en Linux, instala `cloudflared` en el PATH. En Mac y Windows la aplicación puede descargar una versión verificada. Unirse a una sesión o usar LAN funciona sin esa descarga.
+- Si Cloudflare limita temporalmente las conexiones nuevas, espera antes de generar otro código. Si los dos estáis en la misma red, puedes elegir **Solo red local**.
+- Al generar un código por Internet se abre una conexión temporal a través de Cloudflare. Si la red la bloquea, prueba otra conexión. En Mac, Windows x64 y Linux x64 o ARM64, la app descarga y verifica `cloudflared` si hace falta. En otras arquitecturas puede ser necesario instalarlo en el PATH para crear el código. Para unirte o usar la red local no necesitas esa descarga.
 
 Las [instrucciones de compilación](../README.md#run-from-source) explican cómo generar cada aplicación a partir del código fuente.

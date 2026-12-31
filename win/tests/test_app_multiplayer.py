@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 import json
 
+from poketokenbar.interop.http_duplex import HTTPDuplexError, HTTPDuplexHost
 from poketokenbar.interop.identity import Identity, WINDOWS
 from poketokenbar.interop.model import Inventory, TradePokemon
 from poketokenbar.interop.trade_ledger import AppliedTrade, TradeLedger
@@ -162,6 +163,48 @@ def test_real_lan_controller_commits_item_offers_in_both_directions():
     finally:
         host.close()
         join.close()
+
+
+def test_cancel_before_publication_does_not_restart_the_tunnel(monkeypatch):
+    manager = _LoopbackTunnelManager()
+    store = _Store("A", _mon("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 25))
+    host = TradeController(store, lambda: 10_000, tunnel_manager=manager)
+    attempts = []
+
+    def cancel(bridge, public_url):
+        attempts.append(manager.tunnel)
+        host.close()
+        raise HTTPDuplexError("Cancelled")
+
+    monkeypatch.setattr(HTTPDuplexHost, "ready_endpoint", cancel)
+    assert host.host_remote() == ""
+    assert len(attempts) == 1
+    assert manager.tunnel is None
+    assert not host.is_active() and not host.snapshot().code
+
+
+def test_remote_trade_only_publishes_after_successful_retry(monkeypatch):
+    manager = _LoopbackTunnelManager()
+    store = _Store("A", _mon("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 25))
+    host = TradeController(store, lambda: 10_000, tunnel_manager=manager)
+    probe = HTTPDuplexHost.ready_endpoint
+    attempts = []
+
+    def delayed(bridge, public_url):
+        assert not host.snapshot().code
+        attempts.append(manager.tunnel)
+        if len(attempts) == 1:
+            raise HTTPDuplexError("Not reachable yet")
+        return probe(bridge, public_url)
+
+    monkeypatch.setattr(HTTPDuplexHost, "ready_endpoint", delayed)
+    try:
+        code = host.host_remote()
+        assert len(attempts) == 2 and attempts[0] is not attempts[1]
+        assert code.startswith("PTB1-") and host.snapshot().code == code
+    finally:
+        host.close()
+    assert manager.tunnel is None
 
 
 def test_remote_trade_uses_http_bridge_and_removes_one_time_endpoint():

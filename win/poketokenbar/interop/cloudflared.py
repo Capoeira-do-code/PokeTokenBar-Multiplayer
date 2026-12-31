@@ -5,7 +5,7 @@ account, it is torn down the moment the session it was opened for ends, and its
 URL is never shown to the user or written to disk - the invite code carries it
 inside a checksummed payload instead.
 
-On Windows, if no system installation exists, the app downloads a pinned build
+On supported platforms, if no system installation exists, the app downloads a pinned build
 into its private data directory. The SHA-256 digest is checked before the file
 is published or executed. This needs neither an administrator account nor a
 package manager, and replacing the app cannot strand a public tunnel process.
@@ -17,36 +17,55 @@ The Swift counterpart is `Sources/PokeTokenBarKit/Transport/CloudflaredManager.s
 
 from __future__ import annotations
 
-import os
 import hashlib
+import os
+import platform
 import queue
 import re
 import shutil
+import ssl
 import subprocess
-import threading
+import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import urlopen
 
+import certifi
+
 # The hostname Quick Tunnels are always issued under.
 QUICK_TUNNEL_HOST = "trycloudflare.com"
 
 MANAGED_VERSION = "2026.8.2"
-MANAGED_URL = (
-    "https://github.com/cloudflare/cloudflared/releases/download/"
-    f"{MANAGED_VERSION}/cloudflared-windows-amd64.exe"
-)
-MANAGED_SHA256 = "c29eee2b121f5436a642eed69fd9767da7e7b8c510fa50aaa130337f931357b5"
+
+
+def _asset(system: str, machine: str):
+    machine = machine.lower()
+    if system == "win32" and machine in ("amd64", "x86_64", "arm64", "aarch64"):
+        return ("cloudflared-windows-amd64.exe",
+                "c29eee2b121f5436a642eed69fd9767da7e7b8c510fa50aaa130337f931357b5")
+    if system.startswith("linux"):
+        if machine in ("amd64", "x86_64"):
+            return ("cloudflared-linux-amd64",
+                    "fcfb02b575a52ca1af2e3267af4e1517bcdeb30ac48c834c69abaed3c0576ad2")
+        if machine in ("arm64", "aarch64"):
+            return ("cloudflared-linux-arm64",
+                    "7747d94570fb390cf47dcb4f9555c193c6355cda9793f0d878d9049e5d6a7790")
+    return ("", "")
+
+
+MANAGED_NAME, MANAGED_SHA256 = _asset(sys.platform, platform.machine())
+MANAGED_URL = f"https://github.com/cloudflare/cloudflared/releases/download/{MANAGED_VERSION}/{MANAGED_NAME}"
 _MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 _INSTALL_LOCK = threading.Lock()
-_MANAGED_SUPPORTED = os.name == "nt"
+_MANAGED_SUPPORTED = bool(MANAGED_NAME)
 
 # Matched against cloudflared's own log lines, which it writes to stderr and
 # decorates with a box drawing. Anchored on the scheme and the fixed hostname so
 # a URL mentioned in unrelated output cannot be mistaken for the tunnel.
-_URL = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.IGNORECASE)
+_URL = re.compile(r"https://(?!api\.)[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.IGNORECASE)
 
 # Where package managers put it. PATH is checked first; these
 # are the fallbacks for a machine where the installer did not update PATH for
@@ -56,7 +75,7 @@ _COMMON_LOCATIONS = [
     r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
     r"C:\Program Files\cloudflared\cloudflared.exe",
     r"C:\ProgramData\chocolatey\bin\cloudflared.exe",
-] if _MANAGED_SUPPORTED else [
+] if os.name == "nt" else [
     "/opt/homebrew/bin/cloudflared",
     "/usr/local/bin/cloudflared",
     "/usr/bin/cloudflared",
@@ -67,7 +86,10 @@ class CloudflaredError(Exception):
 
 
 def managed_directory() -> Path:
-    """Private, non-admin location owned by this Windows user."""
+    """User-local path for the verified executable. No system-wide install."""
+    if sys.platform.startswith("linux"):
+        data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+        return Path(data) / "poketokenbar" / "bin"
     base = os.environ.get("LOCALAPPDATA")
     if base:
         return Path(base) / "PokeTokenBar" / "bin"
@@ -75,7 +97,8 @@ def managed_directory() -> Path:
 
 
 def managed_executable() -> Path:
-    return managed_directory() / f"cloudflared-{MANAGED_VERSION}.exe"
+    suffix = "-" + MANAGED_NAME if sys.platform.startswith("linux") else ".exe"
+    return managed_directory() / f"cloudflared-{MANAGED_VERSION}{suffix}"
 
 
 def _has_managed_hash(path: Path) -> bool:
@@ -109,7 +132,10 @@ def install_managed() -> Path:
                 temporary = Path(output.name)
                 digest = hashlib.sha256()
                 total = 0
-                with urlopen(MANAGED_URL, timeout=60) as response:
+                # Standalone Python runtimes may ship without a CA store.
+                context = ssl.create_default_context()
+                context.load_verify_locations(cafile=certifi.where())
+                with urlopen(MANAGED_URL, timeout=60, context=context) as response:
                     while chunk := response.read(1024 * 1024):
                         total += len(chunk)
                         if total > _MAX_DOWNLOAD_BYTES:
@@ -262,26 +288,24 @@ class CloudflaredManager:
                 bufsize=1, creationflags=_no_window_flags())
             self._starting_process = process
 
-        url = self._await_url(process, timeout)
+        result = self._await_url(process, timeout)
         with self._lock:
             still_owned = self._starting_process is process
             if still_owned:
                 self._starting_process = None
-                if url is not None:
+                if isinstance(result, str) and process.poll() is None:
                     self._tunnel = Tunnel(
-                        url=url, process=process, local_port=local_port)
+                        url=result, process=process, local_port=local_port)
                     return self._tunnel
         if not still_owned:
             self._terminate(process)
             raise CloudflaredError("Quick Tunnel startup was cancelled.")
-        if url is None:
-            self._terminate(process)
-            raise CloudflaredError(
-                "cloudflared started but did not report a tunnel URL within "
-                f"{timeout:.0f}s. Check your internet connection and try again.")
-        raise AssertionError("unreachable")
+        self._terminate(process)
+        if isinstance(result, CloudflaredError):
+            raise result
+        raise CloudflaredError("The public connection is not ready. Generate a new code.")
 
-    def _await_url(self, process: subprocess.Popen, timeout: float) -> str | None:
+    def _await_url(self, process: subprocess.Popen, timeout: float) -> str | CloudflaredError | None:
         """Read cloudflared's output until it prints the assigned hostname.
 
         Matched with a regex against the whole line rather than by position:
@@ -289,7 +313,7 @@ class CloudflaredManager:
         releases, and depending on that layout is how this breaks silently on an
         upgrade.
         """
-        result: queue.Queue[str | None] = queue.Queue(maxsize=1)
+        result: queue.Queue[str | CloudflaredError | None] = queue.Queue(maxsize=1)
 
         def read_output() -> None:
             reported = False
@@ -298,7 +322,13 @@ class CloudflaredManager:
                     for line in process.stdout:
                         # Continue draining the pipe after startup without
                         # retaining every subsequent log line in memory.
-                        if not reported and (match := _URL.search(line)):
+                        if reported:
+                            continue
+                        if re.search(r"too many requests|(?:status|error|code)[ :=]+429\b", line, re.I):
+                            result.put(CloudflaredError(
+                                "Cloudflare has temporarily limited new connections. Wait before generating another code."))
+                            reported = True
+                        elif match := _URL.search(line):
                             result.put(match.group(0))
                             reported = True
             except (OSError, ValueError):
@@ -314,8 +344,8 @@ class CloudflaredManager:
                          daemon=True).start()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if process.poll() is not None:
-                return None
+            # Read to EOF even if the child has just exited. Its final line
+            # can distinguish a rate limit from a network failure.
             with self._lock:
                 if self._starting_process is not process:
                     return None

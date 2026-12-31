@@ -93,6 +93,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         LoginItem.migrateFromLegacyLoginItemIfNeeded()   // 로그인아이템 → KeepAlive 에이전트(크래시 자동 재실행)
         store = UsageStore()
         companion = CompanionStore()
+        // Prepare the local image before the first popover opens. A missing
+        // asset is still requested only when the view is actually shown.
+        if companion.isEgg { Task { _ = await SpriteLoader.eggImage(cacheOnly: true) } }
         updater = UpdateChecker()
         multiplayer = MultiplayerStore(companion: companion, usage: store)
         let tradeController = MacTradeController(store: multiplayer)

@@ -144,15 +144,33 @@ struct PopoverView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
-            Divider()
-            header
+            InsetSection(title: nil) {
+                header.padding(.horizontal, 12).padding(.vertical, 11)
+            }
             if let snap = selectedSnapshot {
-                VStack(alignment: .leading, spacing: 9) {
-                    if store.snapshots.count > 1 { providerTabBar }
-                    if let today = snap.today, today.date == LocalUsageReader.todayKey() {
-                        providerRow(snapshot: snap, today: today)
+                VStack(alignment: .leading, spacing: 10) {
+                    let today = snap.today.flatMap { $0.date == LocalUsageReader.todayKey() ? $0 : nil }
+                    HStack(alignment: .center, spacing: 8) {
+                        if store.snapshots.count > 1 {
+                            providerTabBar
+                            Spacer(minLength: 0)
+                            if let today {
+                                Text(TokenFormatter.compact(today.totalTokens))
+                                    .font(.callout.weight(.medium)).monospacedDigit()
+                                    .help(TokenFormatter.grouped(today.totalTokens))
+                                if snap.reportsCost {
+                                    Text(TokenFormatter.cost(today.totalCost))
+                                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            Text(snap.displayName).font(.headline)
+                        }
+                    }
+                    .lineLimit(1)
+                    if let today {
+                        TokenMix(daily: today, l: l)
                     } else {
-                        Text(snap.displayName).font(.headline)
                         Text(l.tokensTodayEmpty).font(.callout).foregroundStyle(.secondary)
                     }
                     providerStatusBanner
@@ -180,13 +198,15 @@ struct PopoverView: View {
         let goal = companion.isEgg ? PokemonBalance.eggHatchThreshold : companion.threshold
         return VStack(spacing: 8) {
             HStack {
-                Label(multiplayer.displayName, systemImage: "person.crop.circle")
-                    .font(.headline).lineLimit(1)
                 Button { nav.openSettings(.devices) } label: {
-                    Image(systemName: "pencil")
+                    HStack(spacing: 5) {
+                        Label(multiplayer.displayName, systemImage: "person.crop.circle")
+                            .font(.headline).lineLimit(1)
+                        Image(systemName: "pencil").foregroundStyle(Color.accentColor)
+                    }.contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
-                .help(l.devices).accessibilityLabel(l.devices)
+                .buttonStyle(.plain)
+                .help(l.devices).accessibilityHint(l.devices)
                 Spacer(minLength: 4)
                 Text(TokenFormatter.grouped(earned) + " / " + TokenFormatter.grouped(goal))
                     .monospacedDigit().foregroundStyle(.secondary)
@@ -199,55 +219,78 @@ struct PopoverView: View {
                 Spacer()
                 Button { nav.tab = .shop } label: {
                     Label(TokenFormatter.compact(companion.availableTokens), systemImage: "bag")
-                }.help(l.gameBalance)
+                }.help(l.gameBalance).accessibilityLabel(l.gameBalance + " " + TokenFormatter.grouped(companion.availableTokens))
                 Spacer()
                 Button { tradeWindow.openTrade() } label: {
                     Label(String(multiplayer.tradeHistory.count), systemImage: "arrow.left.arrow.right")
-                }.help(l.trade)
+                }.help(l.trade).accessibilityLabel(l.trade + " " + String(multiplayer.tradeHistory.count))
             }
+            .foregroundStyle(Color.accentColor)
             .buttonStyle(.borderless)
         }
         .font(.callout)
-        .padding(.top, 2)
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(l.todayTokens).font(.callout).foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                let total = store.todayTotalTokens
-                Text(TokenFormatter.compact(total))
-                    .font(.system(size: 28, weight: .semibold)).monospacedDigit()
-                if total >= 1000 {
+        let total = store.todayTotalTokens
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(l.todayTokens, systemImage: "chart.bar.fill")
+                        .labelStyle(.titleAndIcon).font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary, Color.accentColor)
                     Text(TokenFormatter.grouped(total))
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .monospacedDigit().contentTransition(.numericText())
+                        .lineLimit(1).minimumScaleFactor(0.65)
+                        .help(TokenFormatter.compact(total))
                 }
+                .contentShape(Rectangle())
+                .contextMenu { copyCount(total) }
                 Spacer(minLength: 0)
-                if store.showsCost {
-                    Text(TokenFormatter.cost(store.todayCostTotal)).monospacedDigit()
-                        .help(l.costEstimateNote)
-                }
                 if store.showsPeriodCost {
-                    Button { showsPricing.toggle() } label: {
-                        Image(systemName: showsPricing ? "info.circle.fill" : "info.circle")
-                            .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        Button { showsPricing.toggle() } label: {
+                            HStack(spacing: 4) {
+                                Text(l.estimatedCost).foregroundStyle(.secondary)
+                                Image(systemName: showsPricing ? "info.circle.fill" : "info.circle")
+                                    .foregroundStyle(Color.accentColor)
+                            }.font(.callout)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(l.apiEstimate)
+                        .accessibilityValue(showsPricing ? l.costEstimateNote : "")
+                        .help(l.costEstimateNote)
+                        Text(store.showsCost ? TokenFormatter.cost(store.todayCostTotal) : "—")
+                            .font(.system(size: 22, weight: .medium, design: .rounded)).monospacedDigit()
+                            .help(l.costEstimateNote)
                     }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(l.apiEstimate)
-                    .accessibilityValue(showsPricing ? l.costEstimateNote : "")
-                    .help(l.costEstimateNote)
                 }
             }
             .lineLimit(1).minimumScaleFactor(0.75)
-            HStack(spacing: 12) {
-                periodLabel(l.thisWeek, tokens: store.weekTotalTokens, cost: store.weekCostTotal)
-                periodLabel(l.thisMonth, tokens: store.monthTotalTokens, cost: store.monthCostTotal)
-            }
             if showsPricing && store.showsPeriodCost {
                 Text(l.costEstimateNote).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 3)
             }
+            if total > 0 || store.weekTotalTokens > 0 || store.monthTotalTokens > 0 {
+                Divider()
+                HStack(spacing: 12) {
+                    periodLabel(l.thisWeek, tokens: store.weekTotalTokens, cost: store.weekCostTotal)
+                    Divider().frame(height: 27)
+                    periodLabel(l.thisMonth, tokens: store.monthTotalTokens, cost: store.monthCostTotal)
+                }
+            }
+        }
+    }
+
+    private func copyCount(_ tokens: Int) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(String(tokens), forType: .string)
+        } label: {
+            Label(l.copyCount, systemImage: "doc.on.doc")
         }
     }
 
@@ -257,41 +300,27 @@ struct PopoverView: View {
 
     private var providerTabBar: some View {
         ProviderTabBar(
-            snapshots: store.snapshots,
-            selectedID: selectedSnapshot?.providerID,
-            onSelect: { nav.providerID = $0 })
+            snapshots: store.snapshots, selectedID: selectedSnapshot?.providerID,
+            label: l.providerLabel, onSelect: { nav.providerID = $0 })
     }
 
     private func periodLabel(_ name: String, tokens: Int, cost: Double) -> some View {
-        HStack(spacing: 5) {
-            Text(name).foregroundStyle(.secondary)
-            Text(TokenFormatter.compact(tokens)).monospacedDigit().fontWeight(.medium)
-            if store.showsPeriodCost {
-                Text(TokenFormatter.cost(cost)).foregroundStyle(.secondary).monospacedDigit()
-            }
-        }
-        .font(.caption).lineLimit(1).minimumScaleFactor(0.8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .help(TokenFormatter.grouped(tokens))
-    }
-
-    private func providerRow(snapshot: ProviderSnapshot, today: DailyUsage) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(snapshot.displayName).font(.headline)
-                Spacer()
-                if store.snapshots.count > 1 {
-                    Text(TokenFormatter.compact(today.totalTokens))
-                        .font(.callout.weight(.medium)).monospacedDigit()
-                    if snapshot.reportsCost {
-                        Text(TokenFormatter.cost(today.totalCost))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
+        VStack(alignment: .leading, spacing: 3) {
+            Text(name).font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(TokenFormatter.compact(tokens)).font(.body.weight(.medium))
+                if store.showsPeriodCost {
+                    Text(TokenFormatter.cost(cost)).font(.callout).foregroundStyle(.secondary)
                 }
             }
-            TokenMix(daily: today, l: l)
+            .monospacedDigit()
         }
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .help(TokenFormatter.grouped(tokens))
+        .contextMenu { copyCount(tokens) }
     }
 
     // MARK: 한도 섹션 — 공식 5h/주간 % + 리셋 카운트다운
@@ -426,24 +455,37 @@ struct PopoverView: View {
     @ViewBuilder
     private func limitRow(name: String, window: LimitWindow?) -> some View {
         if let window, let utilization = window.utilization {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(name)
-                        .font(.callout)
-                    Spacer()
-                    Text(limitPercentText(utilization))
-                        .font(.callout)
-                        .monospacedDigit()
-                        .foregroundStyle(limitColor(utilization))
-                    if let reset = window.resetDate {
-                        Text("· \(reset, style: .relative)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                limitBar(utilization)
-            }
+            usageMeter(name, utilization: utilization, reset: window.resetDate)
         }
+    }
+
+    private func usageMeter(_ name: String, utilization: Double, reset: Date?,
+                            amount: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(name).font(.callout)
+                if let amount {
+                    Text(amount).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if let reset {
+                    Label {
+                        Text(reset, style: .relative)
+                    } icon: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help(l.reset + " · " + reset.formatted(date: .abbreviated, time: .shortened))
+                    .accessibilityLabel(Text(l.reset) + Text(" ") + Text(reset, style: .relative))
+                }
+                Text(limitPercentText(utilization))
+                    .font(.callout.monospacedDigit().weight(.medium))
+                    .foregroundStyle(limitColor(utilization))
+                    .fixedSize()
+            }
+            limitBar(utilization)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
@@ -541,50 +583,15 @@ struct PopoverView: View {
     @ViewBuilder
     private func codexLimitRow(name: String, window: CodexRateLimitWindow?) -> some View {
         if let window {
-            let utilization = Double(window.usedPercent)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(name)
-                        .font(.callout)
-                    Spacer()
-                    Text(limitPercentText(utilization))
-                        .font(.callout)
-                        .monospacedDigit()
-                        .foregroundStyle(limitColor(utilization))
-                    if let reset = window.resetDate {
-                        Text("· \(reset, style: .relative)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                limitBar(utilization)
-            }
+            usageMeter(name, utilization: Double(window.usedPercent), reset: window.resetDate)
         }
     }
 
     @ViewBuilder
     private func codexSpendLimitRow(_ limit: CodexSpendControlLimit?) -> some View {
         if let limit {
-            let utilization = Double(limit.usedPercent)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(l.personalSpendLimit)
-                        .font(.callout)
-                    Spacer()
-                    Text("\(limit.used) / \(limit.limit)")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    Text(limitPercentText(utilization))
-                        .font(.callout)
-                        .monospacedDigit()
-                        .foregroundStyle(limitColor(utilization))
-                    Text("· \(limit.resetDate, style: .relative)")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
-                limitBar(utilization)
-            }
+            usageMeter(l.personalSpendLimit, utilization: Double(limit.usedPercent),
+                       reset: limit.resetDate, amount: "\(limit.used) / \(limit.limit)")
         }
     }
 
@@ -613,11 +620,16 @@ struct PopoverView: View {
     }()
 
     private func limitBar(_ utilization: Double) -> some View {
-        ProgressView(value: min(100, max(0, utilization)), total: 100)
-            .progressViewStyle(.linear)
-            .controlSize(.small)
-            .tint(utilization >= store.warnThreshold ? limitColor(utilization) : .accentColor)
-            .accessibilityHidden(true)
+        let fraction = min(1, max(0, utilization / 100))
+        let color = utilization >= store.warnThreshold ? limitColor(utilization) : Color.accentColor
+        return GeometryReader { frame in
+            Capsule().fill(.quaternary)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(color).frame(width: frame.size.width * fraction)
+                }
+        }
+        .frame(height: 5)
+        .accessibilityHidden(true)
     }
 
     private func limitColor(_ utilization: Double) -> Color {
@@ -628,7 +640,7 @@ struct PopoverView: View {
         if utilization >= store.warnThreshold {
             return scheme == .dark ? .orange : Color(red: 0.64, green: 0.32, blue: 0.01)
         }
-        return scheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.20)
+        return .primary
     }
 
     // MARK: 푸터
@@ -637,27 +649,41 @@ struct PopoverView: View {
         HStack(spacing: 8) {
             if nav.tab == .home {
                 Button { Task { await store.refresh() } } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 18, height: 20)
-                }.help(l.refreshNow).accessibilityLabel(l.refreshNow).disabled(store.isRefreshing)
-                if let updated = store.lastUpdated {
-                    (Text("\(l.updated) ") + Text(updated, style: .relative))
-                        .font(.caption).lineLimit(1).minimumScaleFactor(0.8)
-                } else if store.isRefreshing {
-                    ProgressView().controlSize(.mini)
+                    HStack(spacing: 5) {
+                        if store.isRefreshing {
+                            ProgressView().controlSize(.mini).frame(width: 18, height: 22)
+                        } else {
+                            Image(systemName: "arrow.clockwise").frame(width: 18, height: 22)
+                        }
+                        if let updated = store.lastUpdated {
+                            (Text("\(l.updated) ") + Text(updated, style: .time))
+                                .font(.caption).lineLimit(1).minimumScaleFactor(0.85)
+                        } else {
+                            Text(l.refresh).font(.caption)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
+                .keyboardShortcut("r", modifiers: .command)
+                .help(l.refreshNow)
+                .accessibilityHint(l.refreshNow)
+                .disabled(store.isRefreshing)
                 if let error = store.lastErrorDescription {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange).help(error)
+                        .foregroundStyle(.orange).help(error).accessibilityLabel(error)
                 }
                 Spacer(minLength: 0)
             }
             Button { tradeWindow.openTrade() } label: {
                 Label(l.trade, systemImage: trade.isActive ? "dot.radiowaves.left.and.right" : "arrow.left.arrow.right")
-                    .font(.callout)
-                    .foregroundStyle(trade.isActive ? Color.accentColor : Color.secondary)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 9).frame(height: 25)
+                    .background(Color.accentColor.opacity(trade.isActive ? 0.21 : 0.11), in: Capsule())
                     .fixedSize()
-            }.help(l.trade)
+            }
+            .help(l.trade)
+            .keyboardShortcut("t", modifiers: .command)
             if nav.tab != .home { Spacer() }
             Button { nav.openSettings(.devices) } label: {
                 Image(systemName: sync.isActive ? "arrow.triangle.2.circlepath" : "laptopcomputer.and.iphone")
@@ -666,7 +692,10 @@ struct PopoverView: View {
             }.help(l.devices).accessibilityLabel(l.devices)
             Button { nav.openSettings() } label: {
                 Image(systemName: "gearshape").frame(width: 22, height: 20)
-            }.help(l.settings).accessibilityLabel(l.settings)
+            }
+            .help(l.settings).accessibilityLabel(l.settings)
+            .keyboardShortcut(",", modifiers: .command)
+            Divider().frame(height: 14)
             Button { NSApplication.shared.terminate(nil) } label: {
                 Image(systemName: "power").frame(width: 22, height: 20)
             }.help(l.quit).accessibilityLabel(l.quit)
@@ -674,62 +703,87 @@ struct PopoverView: View {
     }
 }
 
+/// The bar compares this provider's four token categories only. Some providers
+/// also report unclassified usage, so keep the supplied daily total independent.
 struct TokenMix: View {
     let daily: DailyUsage
     let l: L
 
-    var body: some View {
-        HStack(spacing: 8) {
-            amount(l.tokenInput, daily.inputTokens)
-            amount(l.tokenOutput, daily.outputTokens)
-            amount(l.cacheWrite, daily.cacheCreationTokens)
-            amount(l.cacheRead, daily.cacheReadTokens)
-        }
+    struct Part {
+        let label: String
+        let tokens: Int
+        let color: Color
     }
 
-    private func amount(_ label: String, _ tokens: Int) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(TokenFormatter.compact(tokens)).font(.callout.monospacedDigit())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .lineLimit(1).minimumScaleFactor(0.8)
-        .accessibilityElement(children: .combine)
-        .help(TokenFormatter.grouped(tokens))
+    var parts: [Part] {
+        [Part(label: l.tokenInput, tokens: daily.inputTokens, color: .blue),
+         Part(label: l.tokenOutput, tokens: daily.outputTokens, color: .indigo),
+         Part(label: l.cacheWrite, tokens: daily.cacheCreationTokens, color: .orange),
+         Part(label: l.cacheRead, tokens: daily.cacheReadTokens, color: .teal)]
     }
-}
-
-/// 서비스 전환 탭. 프로바이더가 늘면 캡슐 합계 폭이 `PopoverMetrics.contentWidth` 를 넘는다
-/// (6개 기준 439pt vs 332pt). 폭 제한만 있고 줄바꿈을 막지 않으면 SwiftUI 가 캡슐 텍스트를 눌러
-/// "Curso/r"·"Code/x" 처럼 **단어 중간에서** 접고 탭 바가 2~3줄이 된다.
-/// 가로 스크롤 + `lineLimit(1)`/`fixedSize` 로 각 탭이 항상 자연 폭 한 줄을 유지한다.
-/// (`Spacer()` 는 가로 ScrollView 안에서 무한 확장하므로 쓰지 않는다.)
-struct ProviderTabBar: View {
-    let snapshots: [ProviderSnapshot]
-    let selectedID: String?
-    let onSelect: (String) -> Void
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(snapshots) { snap in
-                    let isSelected = snap.providerID == selectedID
-                    Button { onSelect(snap.providerID) } label: {
-                        Text(snap.displayName)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .font(.caption.weight(isSelected ? .semibold : .regular))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08))
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                            .clipShape(Capsule())
+        let values = parts
+        let total = values.reduce(0.0) { $0 + Double(max(0, $1.tokens)) }
+        VStack(spacing: 7) {
+            if total > 0 {
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        ForEach(values.indices, id: \.self) { i in
+                            let part = values[i]
+                            part.color.frame(width: geo.size.width * Double(max(0, part.tokens)) / total)
+                        }
                     }
-                    .buttonStyle(.plain)
+                }
+                .frame(height: 6)
+                .clipShape(Capsule())
+                .accessibilityHidden(true)
+            }
+            HStack(spacing: 6) {
+                ForEach(values.indices, id: \.self) { i in
+                    let part = values[i]
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Circle().fill(part.color).frame(width: 6, height: 6)
+                            Text(part.label).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text(TokenFormatter.compact(part.tokens))
+                            .font(.callout.monospacedDigit().weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .accessibilityElement(children: .combine)
+                    .help(TokenFormatter.grouped(part.tokens))
                 }
             }
         }
-        // 탭이 적으면(대부분의 사용자) 스크롤·바운스가 생기지 않아 기존과 동일하게 보인다.
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    }
+}
+
+/// Keep direct selection for small sets. A native popup exposes all providers
+/// when their names would otherwise need horizontal scrolling.
+struct ProviderTabBar: View {
+    let snapshots: [ProviderSnapshot]
+    let selectedID: String?
+    var label = L(.systemDefault).providerLabel
+    let onSelect: (String) -> Void
+
+    private var picker: some View {
+        Picker(label, selection: Binding(get: { selectedID ?? snapshots.first?.providerID ?? "" },
+                                        set: { onSelect($0) })) {
+            ForEach(snapshots) { snap in
+                Text(snap.displayName).tag(snap.providerID)
+            }
+        }
+        .labelsHidden()
+        .controlSize(.small)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            picker.pickerStyle(.segmented).fixedSize()
+            picker.pickerStyle(.menu).frame(maxWidth: 154, alignment: .leading)
+        }
+        .frame(height: 22)
     }
 }

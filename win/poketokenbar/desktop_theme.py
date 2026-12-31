@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tkinter as tk
+from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -37,10 +38,11 @@ def _prefers_dark():
 
 
 DARK = _prefers_dark()
-PANEL = "#28282a" if DARK else "#fafafa"
-NAV = "#303033" if DARK else "#eeeeef"
+PANEL = "#1f1f21" if DARK else "#f5f5f7"
+GROUP = "#2c2c2e" if DARK else "#ffffff"
+NAV = "#28282a" if DARK else "#eeeeef"
 EDGE = "#464648" if DARK else "#dedee1"
-FIELD = "#353538" if DARK else "#ffffff"
+FIELD = "#363638" if DARK else "#ffffff"
 FG = "#f3f3f4" if DARK else "#1d1d1f"
 MUTED = "#b1b1b5" if DARK else "#626268"
 ACCENT = "#76b7ff" if DARK else "#0062cc"
@@ -65,12 +67,28 @@ def button_theme(root, style):
                                                 fill=color, outline=stroke, width=3)
         return ImageTk.PhotoImage(tile.resize((24, 24), Image.Resampling.LANCZOS))
 
+    inset = surface(GROUP, PANEL, EDGE)
+    root._button_backgrounds["Inset"] = inset
+    style.element_create("Inset.surface", "image", inset, border=9, sticky="nswe")
+    style.layout("Inset.TFrame", [("Inset.surface", {"sticky": "nswe", "children": [
+        ("Frame.padding", {"sticky": "nswe"})]})])
+    style.configure("Network.TMenubutton", foreground=FG, background=ACTIVE, borderwidth=0,
+                    arrowcolor=FG, padding=(9, 4), font=(FONT, 9))
+    style.map("Network.TMenubutton", background=[("active", EDGE)])
+    style.configure("Trade.Horizontal.TProgressbar", troughcolor=TRACK, background=BLUE,
+                    lightcolor=BLUE, darkcolor=BLUE, borderwidth=0, thickness=5)
+
     for role, bg, fg, hover in (
             ("Primary", "#086bd4", INK, "#0058b8"),
             ("Secondary", ACTIVE, FG, EDGE),
             ("Success", "#086bd4", INK, "#0058b8"),
             ("Scope", PANEL, MUTED, EDGE),
-            ("ScopeActive", EDGE, FG, TRACK),
+            ("ScopeActive", ACTIVE, ACCENT, ACTIVE),
+            ("GroupScope", GROUP, MUTED, EDGE),
+            ("GroupScopeActive", ACTIVE, ACCENT, ACTIVE),
+            ("GroupPrimary", "#086bd4", INK, "#0058b8"),
+            ("GroupSecondary", ACTIVE, FG, EDGE),
+            ("GroupSuccess", "#086bd4", INK, "#0058b8"),
             ("Rail", NAV, FG, EDGE),
             ("RailActive", ACTIVE, ACCENT, ACTIVE),
             ("Icon", NAV, FG, EDGE),
@@ -78,12 +96,12 @@ def button_theme(root, style):
         name = role + ".TButton"
         is_nav = role.startswith(("Rail", "Icon"))
         style.configure(name, background=bg, foreground=fg, anchor="center",
-                        font=(FONT, 10 if is_nav else 9), borderwidth=0,
-                        padding=(7, 6) if is_nav else (10, 4), relief="flat",
+                        font=(FONT, 9), borderwidth=0,
+                        padding=(5, 5) if is_nav else (10, 4), relief="flat",
                         focuscolor=BLUE, width=0)
         style.map(name, foreground=[("disabled", MUTED), ("active", fg)])
-        outside = NAV if is_nav else PANEL
-        normal = surface(bg, outside, EDGE if role == "Secondary" and not DARK else bg)
+        outside = NAV if is_nav else GROUP if role.startswith("Group") else PANEL
+        normal = surface(bg, outside, EDGE if role.endswith(("Secondary", "ScopeActive")) and not DARK else bg)
         over = surface(hover, outside, hover)
         disabled = surface(EDGE, outside, EDGE)
         root._button_backgrounds[role] = (normal, over, disabled)
@@ -94,6 +112,74 @@ def button_theme(root, style):
             ("Button.focus", {"sticky": "nswe", "children": [
                 ("Button.padding", {"sticky": "nswe", "children": [
                     ("Button.label", {"sticky": "nswe"})]})]})]})])
+
+
+def inset_group(parent, *, padx=12, pady=10, margin=0):
+    """Themed nine-slice border. The inner frame still uses native layout."""
+    surface = ttk.Frame(parent, style="Inset.TFrame", padding=(padx, pady))
+    surface.pack(fill="x", pady=margin)
+    content = tk.Frame(surface, bg=GROUP)
+    content.pack(fill="x")
+    return content
+
+
+class ProgressRing(tk.Label):
+    """A stable ring around a separate, independently animated sprite."""
+
+    def __init__(self, parent, size=88):
+        super().__init__(parent, bg=parent["bg"], bd=0, highlightthickness=0)
+        self.size = size
+        self.ratio = None
+        self.set(0)
+
+    def set(self, ratio):
+        ratio = max(0, min(1, ratio))
+        if self.ratio == ratio:
+            return
+        self.ratio = ratio
+        scale = 4
+        side = self.size * scale
+        width = 4 * scale
+        bounds = (3, 3, side - 4, side - 4)
+        image = Image.new("RGB", (side, side), self["bg"])
+        draw = ImageDraw.Draw(image)
+        draw.ellipse(bounds, outline=TRACK, width=width)
+        if ratio > 0:
+            draw.arc(bounds, -90, ratio * 360 - 90, fill=BLUE, width=width)
+        self.artwork = ImageTk.PhotoImage(image.resize((self.size, self.size), Image.Resampling.LANCZOS))
+        self.configure(image=self.artwork)
+
+
+def action_button_options(enabled: bool) -> dict:
+    """Return the shared action-button styling without constraining its text.
+
+    The old helper forced every action to five characters wide.  That happened
+    to suit the pager arrows, but clipped labels such as "Export portable save"
+    and "Approve preview".  Internal padding gives both short and translated
+    labels a proper hit target while letting Tk request the width they need.
+    """
+    return {
+        "padding": (11, 5),
+        "cursor": "hand2" if enabled else "arrow",
+        "state": "normal" if enabled else "disabled",
+        "takefocus": True,
+    }
+
+
+def action_button(parent, text, command, enabled=True, *, secondary=False):
+    group = "Group" if parent.cget("bg") == GROUP else ""
+    role = "Secondary" if secondary else "Primary"
+    return ttk.Button(parent, text=text, command=command,
+                      style=group + role + ".TButton",
+                      **action_button_options(enabled))
+
+
+def enable_button(button, enabled, *, secondary=False, color=ACCENT):
+    style = "Secondary" if secondary else ("Success" if color == GOOD else "Primary")
+    if button.master.cget("bg") == GROUP:
+        style = "Group" + style
+    button.configure(state="normal" if enabled else "disabled",
+                     cursor="hand2" if enabled else "arrow", style=style + ".TButton")
 
 
 def text_block(parent, text="", *, color=MUTED, size=9, bold=False, **kw):
@@ -127,6 +213,11 @@ class DailyChart(tk.Canvas):
         self.bind("<Escape>", self._clear)
         self.bind("<Right>", lambda _: self._shift(1))
         self.bind("<Left>", lambda _: self._shift(-1))
+        self.bind("<Button-1>", self._focus_day)
+
+    def _focus_day(self, event):
+        self.focus_set()
+        self._inspect(event)
 
     def show(self, tokens, weekday):
         data = (tuple(tokens), weekday, t("home.weekdays"))
@@ -161,38 +252,40 @@ class DailyChart(tk.Canvas):
         ceiling = max(1, max(amounts))
         step = self.winfo_width() / 7
         floor = self.winfo_height() - 24
-        for line in range(4):
-            y = floor - round((floor - 30) * line/3)
+        self.create_line(0, floor, self.winfo_width(), floor, fill=EDGE)
+        for line in (1, 2):
+            y = floor - round((floor - 30) * line/2)
             self.create_line(0, y, self.winfo_width(), y, fill=EDGE, dash=(3, 5))
         for i, amount in enumerate(amounts):
             x = (i + 0.5) * step
             inspect_day = self._selected == i
-            width = max(4, min(18, round(step * 0.45)))
-            height = round((floor - 37) * amount / ceiling)
-            top = floor - max(4, height)
-            if not amount:
-                tint = EDGE
-            elif inspect_day:
-                tint = ACCENT
-            else:
-                tint = BLUE if i == 6 else ("#818189" if DARK else "#b1b2b8")
-            left = round(x - width/2)
-            self.create_rectangle(left, top, left+width, floor, width=0, fill=tint)
+            width = max(4, min(22, round(step * 0.38)))
+            if amount:
+                top = floor - max(1, round((floor - 30) * amount / ceiling))
+                highlighted = inspect_day if self._selected is not None else i == 6
+                tint = BLUE if highlighted else ("#6886a9" if DARK else "#9ebadd")
+                left = round(x - width/2)
+                right = left + width
+                r = min(4, (floor - top) / 2)
+                self.create_polygon(left, floor, left, floor, left, top + r, left, top,
+                                    left + r, top, right - r, top, right, top, right, top + r,
+                                    right, floor, right, floor, smooth=True, width=0,
+                                    fill=tint, tags="daily_bar")
             if amount and self._selected is None:
                 label = self.create_text(x, top - 12, text=compact(amount),
-                                         font=(FONT, 8), fill=FG)
+                                         font=(FONT, 9), fill=FG)
                 # Keep the horizontal grid from running through the labels.
                 x1, y1, x2, y2 = self.bbox(label)
                 self.create_rectangle(x1-2, y1, x2+2, y2, width=0, fill=self["bg"])
                 self.tag_raise(label)
             self.create_text(x, floor + 15, text=weekdays[(today + i - 6) % 7],
-                             font=(FONT, 8),
+                             font=(FONT, 9),
                              fill=ACCENT if inspect_day or i == 6 else MUTED)
         if self._selected is not None:
             i = self._selected
             day = weekdays[(today + i - 6) % 7]
             self.create_text(self.winfo_width() / 2, 13, anchor="center",
-                             text=f"{day}   ·   {amounts[i]:,} tokens", fill=ACCENT,
+                             text=t("home.day_detail", day=day, amount=f"{amounts[i]:,}"), fill=ACCENT,
                              font=(FONT, 10, "bold"), tags="exact")
 
 
@@ -251,8 +344,10 @@ def glyph(key, color, size=19):
         line(8, 20, 11, 20)
         line(16, 20, 19, 20)
     elif key == "tab.trade":
-        line(3, 7, 21, 7, 16, 2)
-        line(21, 17, 3, 17, 8, 22)
+        line(3, 7, 21, 7)
+        line(16, 2, 21, 7, 16, 12)
+        line(21, 17, 3, 17)
+        line(8, 12, 3, 17, 8, 22)
     elif key == "tab.transfer":
         box(4, 3, 20, 21)
         line(8, 4, 8, 10, 16, 10, 16, 4)

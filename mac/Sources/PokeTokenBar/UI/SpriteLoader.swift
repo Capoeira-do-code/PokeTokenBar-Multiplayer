@@ -61,11 +61,12 @@ actor SpriteStore {
     }
 
     /// 알 스프라이트(정적, pokemon/egg.png) — 애니메이션 알은 없음. 포켓몬/아이템과 같은 메모리·디스크 캐시(키 "egg").
-    func eggData() async -> Data? {
+    func eggData(cacheOnly: Bool = false) async -> Data? {
         let key = "egg"
         if let d = mem[key] { touch(key); return d }
         let file = dir.appendingPathComponent("egg.png")
         if let d = try? Data(contentsOf: file) { remember(key, d); return d }
+        guard !cacheOnly else { return nil }
         guard let url = URL(string: "\(base)/egg.png"),
               let (d, resp) = try? await URLSession.shared.data(from: url),
               (resp as? HTTPURLResponse)?.statusCode == 200, !d.isEmpty else { return nil }
@@ -146,9 +147,9 @@ enum SpriteLoader {
     static func cachedEggImage() -> NSImage? { croppedEgg }
 
     /// 알 스프라이트 — 런타임 로드 + 콘텐츠 크롭(최초 1회 메모이즈). 오프라인/실패면 nil(뷰가 🥚 폴백).
-    static func eggImage() async -> NSImage? {
+    static func eggImage(cacheOnly: Bool = false) async -> NSImage? {
         if let c = croppedEgg { return c }
-        guard let d = await SpriteStore.shared.eggData(), let img = NSImage(data: d) else { return nil }
+        guard let d = await SpriteStore.shared.eggData(cacheOnly: cacheOnly), let img = NSImage(data: d) else { return nil }
         croppedEgg = cropToContent(img)
         return croppedEgg
     }

@@ -16,10 +16,12 @@ from PIL import ImageTk
 from .app import ALL
 from .config_store import ConfigWriteFailed, validate_settings
 from .desktop_theme import (ACCENT, ACTIVE, BLUE, DANGER, DARK, EDGE, FG, FIELD, FONT, GOOD,
-                            INK, INVALID, MONO, MUTED, NAV, PANEL, DailyChart, UsageMeter,
-                            button_theme, glyph, text_block)
+                            INK, INVALID, MONO, MUTED, NAV, PANEL, GROUP, DailyChart, ProgressRing, UsageMeter,
+                            action_button as _action, action_button_options, button_theme,
+                            enable_button as _enable, glyph, inset_group, text_block)
 from .game import EGG_FLOORS, RARITY_ORDER, SHOP_PRICES
 from .i18n import lang, nature as tr_nature, rarity as tr_rarity, set_lang, t
+from .trade_ui import TradePanel
 from .usage import compact, parse_anchor, parse_week_anchor
 
 BG = NAV
@@ -141,76 +143,46 @@ class SpriteView(tk.Label):
             self._job = None
 
 
-def action_button_options(enabled: bool) -> dict:
-    """Return the shared action-button styling without constraining its text.
-
-    The old helper forced every action to five characters wide.  That happened
-    to suit the pager arrows, but clipped labels such as "Export portable save"
-    and "Approve preview".  Internal padding gives both short and translated
-    labels a proper hit target while letting Tk request the width they need.
-    """
-    return {
-        "padding": (11, 5),
-        "cursor": "hand2" if enabled else "arrow",
-        "state": "normal" if enabled else "disabled",
-        "takefocus": True,
-    }
-
-
-def _action(parent, text, command, enabled=True, *, secondary=False):
-    return ttk.Button(parent, text=text, command=command,
-                      style="Secondary.TButton" if secondary else "Primary.TButton",
-                      **action_button_options(enabled))
-
-
-def _enable(button, enabled, *, secondary=False, color=ACCENT):
-    style = "Secondary" if secondary else ("Success" if color == GOOD else "Primary")
-    button.configure(state="normal" if enabled else "disabled",
-                     cursor="hand2" if enabled else "arrow", style=style + ".TButton")
-
-
 def _meter(parent, label):
     row = tk.Frame(parent, bg=PANEL)
     head = tk.Frame(row, bg=PANEL)
     head.pack(fill="x")
-    caption = tk.Label(head, text=label, bg=PANEL, fg=FG, font=(FONT, 10))
+    caption = tk.Label(head, text=label, bg=PANEL, fg=FG, font=(FONT, 10), bd=0, padx=0)
     caption.pack(side="left")
-    value = tk.Label(head, text="—", bg=PANEL, fg=FG, font=(FONT, 9))
-    value.pack(side="right")
+    value = text_block(head, "—")
+    value.configure(anchor="e", justify="right")
+    value.pack(side="right", fill="x", expand=True, padx=(8, 0))
     bar = UsageMeter(row, BLUE)
     bar.pack(fill="x", pady=(6, 0))
     return row, bar, value, caption
 
 
-class SessionPanel(tk.Frame):
-    """Use the same connection controls for Trade and Devices & Sync."""
+class SyncPanel(tk.Frame):
 
-    def __init__(self, parent, app, purpose, cancel):
+    def __init__(self, parent, app, cancel):
         super().__init__(parent, bg=PANEL)
-        self.app, self.purpose = app, purpose
-        self.controller = getattr(app, purpose)
+        self.app = app
+        self.controller = app.sync
         self.code = tk.StringVar()
         self.error = ""
         self._issued_code = ""
         self.lobby = tk.Frame(self, bg=PANEL)
         self.lobby.pack(fill="x")
         body = self.lobby
-        if purpose == "sync":
-            text_block(body, t("sync.title"), color=FG, size=13, bold=True).pack(fill="x")
-        text_block(body, t(purpose + ".help")).pack(fill="x", pady=(5, 14))
+        text_block(body, t("sync.title"), color=FG, size=13, bold=True).pack(fill="x")
+        text_block(body, t("sync.help")).pack(fill="x", pady=(5, 14))
         hosts = tk.Frame(body, bg=PANEL)
         hosts.pack(fill="x")
-        self.lan = _action(hosts, t(purpose + ".host"), lambda: self.start("lan"))
+        self.lan = _action(hosts, t("sync.host"), lambda: self.start("lan"))
         self.lan.pack(side="left")
-        self.remote = _action(hosts, t(purpose + ".host_remote"),
+        self.remote = _action(hosts, t("sync.host_remote"),
                               lambda: self.start("remote"), secondary=True)
         self.remote.pack(side="left", padx=8)
         row = tk.Frame(body, bg=PANEL)
         row.pack(fill="x", pady=(12, 0))
-        self.submit = _action(row, t(purpose + ".join"), self._submit, secondary=True)
+        self.submit = _action(row, t("sync.join"), self._submit, secondary=True)
         self.submit.pack(side="right", padx=(8, 0))
-        label = "PTB1" if purpose == "trade" else "PTBSYNC1"
-        tk.Label(row, text=label, bg=PANEL, fg=BLUE,
+        tk.Label(row, text="PTBSYNC1", bg=PANEL, fg=BLUE,
                  font=(MONO, 9, "bold")).pack(side="left", padx=(0, 7))
         self.entry = tk.Entry(row, textvariable=self.code, bg=FIELD, fg=FG,
                               insertbackground=FG, font=(MONO, 10), relief="flat",
@@ -221,7 +193,7 @@ class SessionPanel(tk.Frame):
         self.entry.bind("<KeyRelease>", lambda _: self.render())
         footer = tk.Frame(self, bg=PANEL)
         footer.pack(fill="x", pady=(6, 4))
-        self.cancel = _action(footer, t(purpose + ".cancel"), cancel, secondary=True)
+        self.cancel = _action(footer, t("sync.cancel"), cancel, secondary=True)
         self.status = text_block(footer, color=GOOD, bold=True)
         self.status.pack(side="left", fill="x", expand=True)
         self.render()
@@ -262,7 +234,7 @@ class SessionPanel(tk.Frame):
         if snap.code != self._issued_code:
             self._issued_code = snap.code
             self.code.set(snap.code)
-            self.submit.configure(text=t(self.purpose + (".copy" if snap.code else ".join")))
+            self.submit.configure(text=t("sync.copy" if snap.code else "sync.join"))
         self.entry.configure(state="readonly" if active else "normal")
         _enable(self.lan, not active)
         _enable(self.remote, not active, secondary=True)
@@ -280,7 +252,7 @@ class SessionPanel(tk.Frame):
         if snap.peer_name:
             status += "   ·   " + snap.peer_name
         if snap.committed:
-            status = t("trade.committed" if self.purpose == "trade" else "sync.done")
+            status = t("sync.done")
         error = self.error or snap.error
         self.status.configure(text=error or status, fg=DANGER if error else GOOD)
 
@@ -309,11 +281,11 @@ class MainWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.hide)
         self._style()
         self.nav = tk.Frame(self, bg=NAV)
-        self.nav.pack(fill="x", padx=10, pady=9)
+        self.nav.pack(fill="x", padx=9, pady=7)
         self.content = tk.Frame(self, bg=PANEL)
         self.content.pack(fill="both", expand=True)
         status = tk.Frame(self.content, bg=PANEL)
-        status.pack(side="bottom", fill="x", padx=16, pady=(0, 9))
+        status.pack(side="bottom", fill="x", padx=18, pady=(0, 9))
         tk.Frame(status, bg=EDGE, height=1).pack(fill="x", pady=(0, 7))
         self.refresh_button = _action(status, t("tray.refresh"), self._refresh, secondary=True)
         self.refresh_button.icon = glyph("header.refresh", ACCENT, 14)
@@ -322,7 +294,7 @@ class MainWindow(tk.Toplevel):
         self.updated_label = tk.Label(status, bg=PANEL, fg=MUTED, font=(FONT, 9))
         self.updated_label.pack(side="right", padx=9)
         self.wallet_label = tk.Label(status, bg=PANEL, fg=MUTED, font=(FONT, 9),
-                                     text=t("home.wallet"))
+                                     text=t("home.wallet"), padx=0, bd=0)
         self.wallet_label.pack(side="left")
         self.balance = tk.Label(status, text="—", bg=PANEL, fg=FG, font=(FONT, 9))
         self.balance.pack(side="left")
@@ -341,13 +313,15 @@ class MainWindow(tk.Toplevel):
         self._nav_buttons = []
         for index, (frame, key) in enumerate(self._tabs):
             button = ttk.Button(self.nav, command=lambda i=index: self._select_tab(i),
-                                compound="left", cursor="hand2", takefocus=True)
-            button.icons = (glyph(key, MUTED, 16), glyph(key, ACCENT, 16))
+                                compound="top", cursor="hand2", takefocus=True)
+            button.icons = (glyph(key, MUTED, 19), glyph(key, ACCENT, 19))
             self.nav.columnconfigure(index, weight=1)
             button.grid(row=0, column=index, sticky="ew", padx=1)
             self._nav_buttons.append(button)
-            self.bind(f"<Control-Key-{index+1}>", lambda _e, i=index: self._select_tab(i))
-        self._nav_font = tkfont.Font(self, family=FONT, size=10)
+            self.bind(f"<Control-Key-{index+1}>", lambda _e, i=index: self._focus_tab(i))
+            button.bind("<Left>", lambda _e, i=index: self._focus_tab(i - 1))
+            button.bind("<Right>", lambda _e, i=index: self._focus_tab(i + 1))
+        self._nav_font = tkfont.Font(self, family=FONT, size=9)
 
         self._build_home()
         self._build_transfer()
@@ -381,18 +355,21 @@ class MainWindow(tk.Toplevel):
 
     def _nav_labels(self):
         names = [t(key) for _, key in self._tabs]
-        self._nav_width = 28 + sum(self._nav_font.measure(name) + 22 for name in names)
+        self._nav_width = 28 + sum(self._nav_font.measure(name) + 16 for name in names)
         self._compact = self.winfo_width() < self._nav_width
         for idx, (button, label) in enumerate(zip(self._nav_buttons, names)):
             selected = idx == self._active_tab
             icon = self._compact and not selected
             button.configure(text="" if icon else label,
-                             image=button.icons[selected] if icon else "",
+                             image=button.icons[selected],
                              style=("Icon" if icon else "Rail")
                              + ("Active" if selected else "") + ".TButton")
 
     def _cycle_tab(self, step):
-        destination = (self._active_tab + step) % len(self._tabs)
+        return self._focus_tab(self._active_tab + step)
+
+    def _focus_tab(self, index):
+        destination = index % len(self._tabs)
         self._select_tab(destination)
         self._nav_buttons[destination].focus_set()
         return "break"
@@ -416,18 +393,18 @@ class MainWindow(tk.Toplevel):
 
     def _build_transfer(self):
         wrap = self._page(self.transfer_tab)
-        body = wrap
-        text_block(body, t("transfer.title"), color=FG, size=13, bold=True).pack(
-            fill="x", pady=(6, 4))
+        text_block(wrap, t("transfer.title"), color=FG, size=14, bold=True).pack(
+            fill="x", pady=(6, 12))
+        body = inset_group(wrap, padx=15, pady=14)
         text_block(body, t("transfer.help"), size=10).pack(fill="x")
-        buttons = tk.Frame(body, bg=PANEL)
-        buttons.pack(fill="x", pady=(18, 2))
+        buttons = tk.Frame(body, bg=GROUP)
+        buttons.pack(fill="x", pady=(14, 0))
         _action(buttons, t("transfer.export"), self._export_save).pack(side="left")
         _action(buttons, t("transfer.import"), self._import_save,
                 secondary=True).pack(side="left", padx=8)
+        text_block(wrap, t("transfer.privacy")).pack(fill="x", padx=5, pady=(12, 0))
         self.transfer_msg = text_block(wrap, color=GOOD, bold=True)
         self.transfer_msg.pack(fill="x", pady=12)
-        text_block(wrap, t("transfer.privacy")).pack(fill="x")
 
     def _can_transfer(self, *, importing=False):
         if not self.app._multiplayer_initialized:
@@ -515,27 +492,16 @@ class MainWindow(tk.Toplevel):
         self.trade_footer = tk.Frame(self.trade_tab, bg=PANEL)
         self.trade_page = self._page(self.trade_tab)
         wrap = self.trade_page
-        self.trade_banner = text_block(wrap, t("trade.title"), color=FG, size=13, bold=True)
-        self.trade_banner.pack(fill="x", pady=(0, 12))
-        self.trade_panel = SessionPanel(wrap, self.app, "trade", self._cancel_trade)
+        self.trade_panel = TradePanel(wrap, self.app, self._cancel_trade)
         self.trade_panel.pack(fill="x")
         self.trade_wallet = text_block(wrap, color=FG)
-        self.trade_wallet.pack(fill="x", pady=(2, 8))
-        self.trade_steps = tk.Frame(wrap, bg=PANEL)
-        self.trade_steps.pack(fill="x", pady=8)
-        tk.Frame(self.trade_steps, bg=EDGE, height=1).pack(fill="x", pady=(0, 9))
-        for i, stage in enumerate(("choose", "lock", "confirm"), 1):
-            row = tk.Frame(self.trade_steps, bg=PANEL)
-            row.pack(fill="x", pady=5)
-            tk.Label(row, text=f"{i}.  {t('trade.' + stage)}", bg=PANEL, fg=FG, anchor="w",
-                     font=(FONT, 10), width=15).pack(side="left")
-            text_block(row, t(f"trade.{stage}_detail")).pack(side="left", fill="x", expand=True)
-        text_block(self.trade_steps, t("trade.privacy"), size=8).pack(fill="x", pady=(14, 0))
         self.trade_editor = tk.Frame(wrap, bg=PANEL)
         self.trade_history = text_block(wrap)
         self.trade_history.pack(fill="x", pady=(8, 0))
 
-        columns = tk.Frame(self.trade_editor, bg=PANEL)
+        self.trade_selection = tk.Frame(self.trade_editor, bg=PANEL)
+        self.trade_selection.pack(fill="x")
+        columns = tk.Frame(self.trade_selection, bg=PANEL)
         columns.pack(fill="x")
         for idx in range(2):
             columns.columnconfigure(idx, weight=1, uniform="offers")
@@ -563,7 +529,7 @@ class MainWindow(tk.Toplevel):
         self.trade_peer_items = text_block(right, size=8)
         self.trade_peer_items.pack(fill="x", pady=(4, 0))
 
-        items = tk.Frame(self.trade_editor, bg=PANEL, padx=10, pady=10)
+        items = tk.Frame(self.trade_selection, bg=PANEL, padx=10, pady=10)
         items.pack(fill="x", pady=9)
         self._trade_item_vars = {}
         self._trade_item_controls = {}
@@ -594,32 +560,32 @@ class MainWindow(tk.Toplevel):
                                      bg=FIELD, fg=FG, insertbackground=FG, relief="flat",
                                      disabledforeground=MUTED, disabledbackground=FIELD)
         self.trade_amount.pack(side="left", padx=10, ipady=4)
-        self.trade_offer_button = _action(offer, t("trade.offer"), self._send_offer,
-                                           secondary=True)
-        self.trade_offer_button.pack(side="right")
+        text_block(offer, t("trade.live_change"), size=8).pack(side="right", fill="x", expand=True)
+        buttons = tk.Frame(self.trade_footer, bg=PANEL)
+        buttons.pack(side="right")
         self.trade_feedback = text_block(self.trade_footer, color=DANGER, bold=True)
-        self.trade_confirm_button = _action(self.trade_footer, t("trade.confirm"),
-                                             self._confirm_trade, False)
-        self.trade_confirm_button.pack(side="right")
-        self.trade_lock_button = _action(self.trade_footer, t("trade.lock"), self._lock_trade)
-        self.trade_lock_button.pack(side="right", padx=6)
-        self.trade_unlock_button = _action(self.trade_footer, t("trade.unlock"),
-                                            self._unlock_trade, secondary=True)
-        self.trade_unlock_button.pack(side="right")
+        self.trade_confirm_button = _action(buttons, t("trade.confirm"), self._confirm_trade, False)
+        self.trade_lock_button = _action(buttons, t("trade.ready"), self._lock_trade)
+        self.trade_unlock_button = _action(buttons, t("trade.edit"),
+                                           self._unlock_trade, secondary=True)
         self.trade_feedback.pack(side="left", fill="x", expand=True, padx=(0, 5))
-        summary = tk.Frame(self.trade_editor, bg=PANEL)
-        summary.pack(fill="x")
-        self.trade_summaries = []
-        for idx, key in enumerate(("trade.you_give", "trade.you_receive")):
-            summary.columnconfigure(idx, weight=1, uniform="offers")
-            card = tk.Frame(summary, bg=PANEL, padx=11, pady=11)
-            card.grid(row=0, column=idx, sticky="nsew", padx=(0, 5) if not idx else (5, 0))
-            text_block(card, t(key), color=GOOD if idx else ACCENT, bold=True).pack(fill="x")
-            label = text_block(card, color=FG)
-            label.pack(fill="x", pady=(5, 0))
-            self.trade_summaries.append(label)
-        self.trade_final = text_block(self.trade_editor, color=GOOD, bold=True)
+        self.trade_final = text_block(self.trade_editor, color=FG, size=11, bold=True)
         self.trade_final.pack(fill="x", pady=(8, 0))
+        summary = inset_group(self.trade_editor, pady=14, margin=(10, 0))
+        self.trade_summaries = []
+        self.trade_offer_states = []
+        tk.Frame(summary, bg=EDGE, width=1).grid(row=0, column=1, sticky="ns")
+        for idx, key in enumerate(("trade.you_give", "trade.you_receive")):
+            summary.columnconfigure(idx * 2, weight=1, uniform="offers")
+            card = tk.Frame(summary, bg=GROUP)
+            card.grid(row=0, column=idx * 2, sticky="nsew", padx=(12, 4) if idx else (4, 12))
+            text_block(card, t(key), color=GOOD if idx else ACCENT, size=12, bold=True).pack(fill="x")
+            state = text_block(card)
+            state.pack(side="bottom", fill="x", pady=(10, 0))
+            label = text_block(card, color=FG, size=10)
+            label.pack(fill="x", pady=(8, 0))
+            self.trade_summaries.append(label)
+            self.trade_offer_states.append(state)
         self._trade_owned_signature = self._trade_peer_signature = None
         self._trade_mon_cache = {}
         self.trade_tokens.trace_add("write", self._schedule_trade_offer)
@@ -666,9 +632,9 @@ class MainWindow(tk.Toplevel):
     def _schedule_trade_offer(self, *_args):
         if self._trade_live_job is not None:
             self.after_cancel(self._trade_live_job)
-        self._trade_live_job = self.after(180, lambda: self._send_offer(live=True))
+        self._trade_live_job = self.after(180, self._send_offer)
 
-    def _send_offer(self, live=False, *, lock=False):
+    def _send_offer(self, *, lock=False):
         if self._trade_live_job is not None:
             self.after_cancel(self._trade_live_job)
             self._trade_live_job = None
@@ -697,11 +663,11 @@ class MainWindow(tk.Toplevel):
             if lock:
                 # Validation and publishing the exact draft must both succeed.
                 # Never fall through to locking an older or queued offer.
+                if not (ids or tokens or any(items.values())):
+                    raise ValueError(t("trade.empty_offer"))
                 self.app.trade.lock_offer(ids, tokens, items)
-            elif live:
-                self.app.trade.queue_offer(ids, tokens, items)
             else:
-                self.app.trade.set_offer(ids, tokens, items)
+                self.app.trade.queue_offer(ids, tokens, items)
             self._trade_error = ""
         except Exception as exc:
             self._trade_error = str(exc)
@@ -730,18 +696,17 @@ class MainWindow(tk.Toplevel):
             self.trade_panel.render()
             return
         snap = self.app.trade.snapshot()
-        self.trade_panel.render(snap)
         editing = snap.connected and snap.status == "Connected" and not snap.committed
         if editing and not self._trade_connected_seen:
             self._trade_connected_seen = True
-            self.trade_steps.pack_forget()
-            self.trade_banner.pack_forget()
+            self.trade_wallet.pack(fill="x", pady=(2, 8), before=self.trade_history)
             self.trade_editor.pack(fill="x", before=self.trade_history)
             self.trade_footer.pack(side="bottom", fill="x", padx=20, pady=(0, 12),
                                    before=self.trade_page.viewport.master)
             self.trade_page.viewport.yview_moveto(0)
         elif not editing and self._trade_connected_seen:
             self._clear_trade_draft()
+        self.trade_panel.render(snap)
         store = self.app.multiplayer
         wallet = store.game.currency(self.app.snapshot.lifetime_tokens)
         net = snap.peer_offer_tokens - snap.self_offer_tokens if editing else 0
@@ -754,12 +719,10 @@ class MainWindow(tk.Toplevel):
             items_sent=self._trade_items_text(r.items_sent),
             items_received=self._trade_items_text(r.items_received),
             tokens_sent=f"{r.tokens_sent:,}", tokens_received=f"{r.tokens_received:,}") for r in recent)
-        self.trade_history.configure(text=(t("trade.history") + "\n" + history) if history else "")
+        self.trade_history.configure(text=(t("trade.history") + "\n" + history)
+                                     if history and not self.app.trade.is_active() else "")
         if not editing:
-            if not self.trade_banner.winfo_manager():
-                self.trade_banner.pack(fill="x", pady=(0, 12), before=self.trade_panel)
-            if not self.trade_steps.winfo_manager():
-                self.trade_steps.pack(fill="x", pady=8, before=self.trade_history)
+            self.trade_wallet.pack_forget()
             self.trade_editor.pack_forget()
             self.trade_footer.pack_forget()
             return
@@ -791,27 +754,45 @@ class MainWindow(tk.Toplevel):
 
         gives = names(snap.self_offer_pokemon, self._trade_mon_cache)
         receives = names(snap.peer_offer_pokemon, {mon.id: mon for mon in snap.peer_collection})
-        for label, who, mons in zip(self.trade_summaries, ("self", "peer"), (gives, receives)):
-            label.configure(text=t(
+        for idx, (who, mons) in enumerate((("self", gives), ("peer", receives))):
+            self.trade_summaries[idx].configure(text=t(
                 "trade.offer_card", pokemon=mons,
                 items=self._trade_items_text(getattr(snap, who + "_offer_items")),
-                tokens=f"{getattr(snap, who + '_offer_tokens'):,}",
-                locked="✓" if getattr(snap, who + "_locked") else "—",
-                confirmed="✓" if getattr(snap, who + "_confirmed") else "—"))
+                tokens=f"{getattr(snap, who + '_offer_tokens'):,}"))
+            confirmed = getattr(snap, who + "_confirmed")
+            locked = getattr(snap, who + "_locked")
+            stage = "confirmed" if confirmed else "locked" if locked else "editing"
+            self.trade_offer_states[idx].configure(
+                text=t("trade.offer_" + stage), fg=GOOD if confirmed else MUTED)
         both_locked = snap.self_locked and snap.peer_locked
-        _enable(self.trade_offer_button, not snap.self_locked, secondary=True)
-        _enable(self.trade_lock_button, not snap.self_locked)
-        _enable(self.trade_unlock_button, snap.self_locked and not snap.self_confirmed, secondary=True)
+        if both_locked and self.trade_selection.winfo_manager():
+            self.trade_selection.pack_forget()
+            self.trade_page.viewport.yview_moveto(0)
+        elif not both_locked and not self.trade_selection.winfo_manager():
+            self.trade_selection.pack(fill="x", before=self.trade_final)
+            self.trade_page.viewport.yview_moveto(0)
+        self.trade_final.configure(text=t("trade.review") if both_locked else "")
+        # Keep the confirmation action out of the editor until both offers are fixed.
+        for button, visible in (
+                (self.trade_lock_button, not snap.self_locked),
+                (self.trade_confirm_button, both_locked and not snap.self_confirmed),
+                (self.trade_unlock_button, snap.self_locked and not snap.self_confirmed)):
+            if visible:
+                button.pack(side="right", padx=(6, 0))
+            else:
+                button.pack_forget()
+        has_offer = bool(self._trade_selected_ids or any(
+            v.get().strip().lstrip("0") for v in [self.trade_tokens, *self._trade_item_vars.values()]))
+        _enable(self.trade_lock_button, has_offer and not snap.self_locked)
         _enable(self.trade_confirm_button, both_locked and not snap.self_confirmed, color=GOOD)
-        self.trade_feedback.configure(text=self._trade_error or snap.error)
-        if both_locked:
-            self.trade_final.configure(fg=GOOD, text=t(
-                "trade.final", gives=gives, sent=f"{snap.self_offer_tokens:,}",
-                sent_items=self._trade_items_text(snap.self_offer_items),
-                receives=receives, received=f"{snap.peer_offer_tokens:,}",
-                received_items=self._trade_items_text(snap.peer_offer_items)))
+        if snap.self_confirmed:
+            tip = t("trade.confirm_wait")
+        elif snap.self_locked:
+            tip = "" if both_locked else t("trade.ready_wait")
         else:
-            self.trade_final.configure(text=t("trade.final_waiting"), fg=MUTED)
+            tip = t("trade.final_waiting" if has_offer else "trade.empty_offer")
+        error = self._trade_error or snap.error
+        self.trade_feedback.configure(text=error or tip, fg=DANGER if error else MUTED)
 
     def _render_trade_owned_cards(self, owned, locked: bool) -> None:
         signature = (
@@ -914,7 +895,7 @@ class MainWindow(tk.Toplevel):
 
     def _build_sync(self) -> None:
         wrap = self._page(self.settings_sync)
-        self.sync_panel = SessionPanel(wrap, self.app, "sync", self._cancel_sync)
+        self.sync_panel = SyncPanel(wrap, self.app, self._cancel_sync)
         self.sync_panel.pack(fill="x")
         text_block(wrap, t("sync.steps"), color=ACCENT, bold=True).pack(fill="x", pady=(2, 10))
         preview = tk.Frame(wrap, bg=PANEL, padx=12, pady=12)
@@ -1105,71 +1086,76 @@ class MainWindow(tk.Toplevel):
         wrap = self._page(self.home)
         companion = tk.Frame(wrap, bg=PANEL)
         companion.pack(fill="x")
-        self.sprite = SpriteView(companion, self.app, size=93)
-        self.sprite.pack(side="left", padx=(0, 19))
+        self.companion_meter = ProgressRing(companion)
+        self.companion_meter.pack(side="left", padx=(0, 15))
+        self.sprite = SpriteView(self.companion_meter, self.app, size=54)
+        self.sprite.place(relx=.5, rely=.5, anchor="center")
         description = tk.Frame(companion, bg=PANEL)
         description.pack(side="left", fill="x", expand=True)
         self.companion_name = text_block(description, color=FG, size=15, bold=True)
         self.companion_name.pack(fill="x")
-        self.companion_detail = text_block(description, size=10)
-        self.companion_detail.pack(fill="x", pady=(3, 10))
-        self.companion_meter = UsageMeter(description, BLUE)
-        self.companion_meter.pack(fill="x")
-        progress = tk.Frame(description, bg=PANEL)
-        progress.pack(fill="x", pady=(4, 0))
-        self.percent = tk.Label(progress, bg=PANEL, fg=FG, font=(FONT, 9))
+        detail = tk.Frame(description, bg=PANEL)
+        detail.pack(fill="x", pady=(3, 5))
+        self.percent = tk.Label(detail, bg=PANEL, fg=ACCENT, font=(FONT, 10, "bold"), bd=0, padx=0)
         self.percent.pack(side="right")
-        self.progress = text_block(progress)
-        self.progress.pack(side="left", fill="x", expand=True)
+        self.companion_detail = text_block(detail, size=10)
+        self.companion_detail.pack(side="left", fill="x", expand=True)
+        self.progress = text_block(description, color=FG, size=10)
+        self.progress.pack(fill="x")
         self.line = text_block(wrap, size=9)
         self.event_lbl = text_block(wrap, color=GOOD)
 
         self.usage = tk.Frame(wrap, bg=PANEL)
-        self.usage.pack(fill="x", pady=(13, 0))
-        tk.Frame(self.usage, height=1, bg=EDGE).pack(fill="x", pady=(0, 10))
-        tabs = tk.Frame(self.usage, bg=PANEL)
+        self.usage.pack(fill="x", pady=(12, 0))
+        overview = inset_group(self.usage)
+        tabs = tk.Frame(overview, bg=GROUP)
         tabs.pack(fill="x")
-        tk.Label(tabs, text=t("home.today_tokens"), bg=PANEL, fg=MUTED,
-                 anchor="w", font=(FONT, 10)).pack(side="left")
-        self.scope_row = tk.Frame(tabs, bg=PANEL)
+        self.scope_row = tk.Frame(tabs, bg=GROUP)
         self.scope_row.pack(side="right")
+        text_block(tabs, t("home.today_tokens"), color=FG, size=10, bold=True).pack(
+            side="left", fill="x", expand=True)
         self._scope_signature = None
-        total = tk.Frame(self.usage, bg=PANEL)
+        total = tk.Frame(overview, bg=GROUP)
         total.pack(fill="x", pady=(1, 7))
-        self.today = tk.Label(total, text="—", font=(FONT, 26, "bold"), fg=FG, bg=PANEL)
+        self.today = tk.Label(total, text="—", font=(FONT, 25, "bold"), fg=FG, bg=GROUP,
+                              bd=0, padx=0)
         self.today.pack(side="left")
-        self.exact = tk.Label(total, text="", font=(FONT, 10), fg=MUTED, bg=PANEL)
-        self.exact.pack(side="left", padx=9, pady=(12, 0))
-        self.today_cost = tk.Label(total, text="", font=(FONT, 13), fg=FG, bg=PANEL)
-        self.today_cost.pack(side="right")
-        summary = tk.Frame(wrap, bg=PANEL)
+        self.today_cost = tk.Label(total, text="", font=(FONT, 15, "bold"), fg=FG, bg=GROUP,
+                                   bd=0, padx=0)
+        self.today_cost.pack(side="right", pady=(5, 0))
+        tk.Frame(overview, height=1, bg=EDGE).pack(fill="x", pady=(1, 5))
+        summary = tk.Frame(overview, bg=GROUP)
         summary.pack(fill="x", pady=(3, 0))
         self.figures = []
         for i, key in enumerate(("meter.week", "home.month", "home.lifetime")):
             summary.columnconfigure(i, weight=1, uniform="stats")
-            metric = tk.Frame(summary, bg=PANEL)
+            metric = tk.Frame(summary, bg=GROUP)
             metric.grid(row=0, column=i, sticky="nsew", padx=(0, 8))
             caption = text_block(metric, t(key))
             caption.pack(fill="x")
-            number = tk.Label(metric, bg=PANEL, fg=FG, text="—", font=(FONT, 11, "bold"))
+            number = tk.Label(metric, bg=GROUP, fg=FG, text="—", font=(FONT, 11, "bold"),
+                              bd=0, padx=0)
             number.pack(side="left", pady=(2, 0))
-            cost = tk.Label(metric, bg=PANEL, fg=MUTED, text="", font=(FONT, 9))
-            cost.pack(side="left", padx=5, pady=(3, 0))
+            cost = tk.Label(metric, bg=GROUP, fg=MUTED, text="", font=(FONT, 9), bd=0, padx=0)
+            cost.pack(side="left", padx=(6, 0), pady=(4, 0))
             self.figures.append((caption, number, cost))
 
         self.chart = DailyChart(wrap)
         self.chart.pack(fill="x", pady=(5, 6))
-        tk.Frame(wrap, height=1, bg=EDGE).pack(fill="x", pady=(4, 7))
+        tk.Frame(wrap, height=1, bg=EDGE).pack(fill="x", pady=(4, 12))
+        limits = tk.Frame(wrap, bg=PANEL)
+        limits.pack(fill="x", pady=(0, 7))
+        self.meter_note = tk.Label(limits, bg=PANEL, fg=FG, font=(FONT, 10, "bold"),
+                                   bd=0, padx=0)
+        self.meter_note.pack(side="left")
+        self.burn_lbl = text_block(limits)
+        self.burn_lbl.configure(anchor="e", justify="right")
+        self.burn_lbl.pack(side="right", fill="x", expand=True, padx=(10, 0))
         row1, self.block_bar, self.block_val, _ = _meter(wrap, t("meter.block"))
         row1.pack(fill="x", pady=(2, 10))
         row2, self.week_bar, self.week_val, self.week_cap = _meter(wrap, t("meter.week"))
         row2.pack(fill="x")
-        self.burn_lbl = text_block(wrap, color=FG)
-        self.burn_lbl.pack(fill="x", pady=(11, 4))
-        self.meter_note = text_block(wrap, size=8)
-        self.meter_note.pack(fill="x")
-        self.cost_note = text_block(wrap, t("home.cost_note"), size=8)
-        self.cost_note.pack(fill="x", pady=(3, 0))
+        self.cost_note = text_block(wrap, t("home.cost_note"))
 
     # ---- settings --------------------------------------------------
 
@@ -1247,7 +1233,7 @@ class MainWindow(tk.Toplevel):
         identity.pack(fill="x")
         self.trainer_id = tk.StringVar(value=self.app.multiplayer.identity.trainer_id
                                        if self.app.multiplayer is not None else "—")
-        _action(identity, t("trade.copy"), lambda: self._copy_value(self.trainer_id.get()),
+        _action(identity, t("set.copy_id"), lambda: self._copy_value(self.trainer_id.get()),
                 secondary=True).pack(side="right", padx=(6, 0))
         tk.Entry(identity, readonlybackground=PANEL, highlightthickness=0, fg=MUTED,
                  relief="flat", state="readonly",
@@ -1291,8 +1277,8 @@ class MainWindow(tk.Toplevel):
         visible.place(x=0, y=0, relwidth=1, relheight=1)
         if sync:
             self.after_idle(self._render_sync)
-        _enable(self.settings_general_button, True, secondary=sync)
-        _enable(self.settings_sync_button, True, secondary=not sync)
+        self.settings_general_button.configure(style="Scope.TButton" if sync else "ScopeActive.TButton")
+        self.settings_sync_button.configure(style="ScopeActive.TButton" if sync else "Scope.TButton")
 
     def _save_settings(self) -> None:
         """Validate every field, apply what is valid, and prove the write landed.
@@ -1369,6 +1355,7 @@ class MainWindow(tk.Toplevel):
         self.title(t("app.title"))
         self.wallet_label.configure(text=t("home.wallet"))
         trade_code, sync_code = self.trade_panel.code.get(), self.sync_panel.code.get()
+        network = self.trade_panel.network.get()
         search, amount = self.trade_search.get(), self.trade_tokens.get()
         items = {k: var.get() for k, var in self._trade_item_vars.items()}
         had_pending_offer = self._trade_live_job is not None
@@ -1381,6 +1368,7 @@ class MainWindow(tk.Toplevel):
         self._build_trade()
         self._build_settings()
         self._build_sync()
+        self.trade_panel.network.set(network)
         self.trade_panel.code.set(trade_code)
         self.sync_panel.code.set(sync_code)
         self.trade_search.set(search)
@@ -1465,8 +1453,9 @@ class MainWindow(tk.Toplevel):
         self._render_scope_chips(snap)
         st = snap.scope(self._scope)
 
-        self.today.configure(text=compact(st.today_tokens))
-        self.exact.configure(text=f"{st.today_tokens:,}" if st.today_tokens >= 1000 else "")
+        exact = f"{st.today_tokens:,}"
+        self.today.configure(text=exact.replace(",", ".") if lang == "es" else exact,
+                             font=(FONT, 24 if len(exact) <= 12 else 18, "bold"))
         self.today_cost.configure(text="$" + f"{st.today_cost:,.2f}" if st.priced else t("home.no_estimate"))
         self.figures[0][0].configure(text=t("meter.week.anchored" if st.week_anchored else "meter.week"))
         for (_, number, cost), period in zip(self.figures, ("week", "month", "lifetime")):
@@ -1479,8 +1468,11 @@ class MainWindow(tk.Toplevel):
         self.week_bar.set(st.week_percent)
         self._paint_meters(st)
         # Say plainly whether the percentages are the agent's own numbers.
-        self.meter_note.configure(
-            text=t("meter.official") if st.official else t("meter.budget"))
+        self.meter_note.configure(text=t("meter.official" if st.official else "meter.budget"))
+        if st.priced:
+            self.cost_note.pack(fill="x", pady=(14, 0))
+        else:
+            self.cost_note.pack_forget()
 
         self.burn_lbl.configure(text=t(
             "home.burn", rate=compact(int(st.burn_per_hour)), eta=st.eta()))
@@ -1535,19 +1527,31 @@ class MainWindow(tk.Toplevel):
         """
         if self._scope != ALL and self._scope not in dict(snap.providers):
             self._scope = ALL
-        signature = (tuple(snap.providers), self._scope, lang())
-        if self._scope_signature == signature:
-            return
-        self._scope_signature = signature
-        self._clear(self.scope_row)
-        if not snap.providers:
-            return
-        options = [(ALL, t("scope.all"))] + list(snap.providers)
-        for name, label in options:
-            selected = self._scope == name
-            ttk.Button(self.scope_row, text=label, command=lambda n=name: self._set_scope(n),
-                       style="ScopeActive.TButton" if selected else "Scope.TButton",
-                       cursor="hand2").pack(side="left", padx=2)
+        # Replacing a button on selection used to discard keyboard focus.
+        signature = (tuple(snap.providers), lang())
+        if self._scope_signature != signature:
+            self._scope_signature = signature
+            self._clear(self.scope_row)
+            self._scope_buttons = {}
+            options = [(ALL, t("scope.all")), *snap.providers] if snap.providers else []
+            for name, label in options:
+                button = ttk.Button(self.scope_row, text=label,
+                                    command=lambda n=name: self._set_scope(n), cursor="hand2")
+                button.pack(side="left", padx=(3, 0))
+                button.bind("<Left>", lambda _e: self._cycle_scope(-1))
+                button.bind("<Right>", lambda _e: self._cycle_scope(1))
+                self._scope_buttons[name] = button
+        for name, button in self._scope_buttons.items():
+            active = self._scope == name
+            button.configure(style="GroupScopeActive.TButton" if active else "GroupScope.TButton",
+                             takefocus=active)
+
+    def _cycle_scope(self, step):
+        names = list(self._scope_buttons)
+        target = names[(names.index(self._scope) + step) % len(names)]
+        self._set_scope(target)
+        self._scope_buttons[target].focus_set()
+        return "break"
 
     def _set_scope(self, name: str) -> None:
         self._scope = name
@@ -1659,8 +1663,9 @@ class MainWindow(tk.Toplevel):
         switch.pack(fill="x")
         for view, key in (("dex", "dex.tab.dex"), ("log", "dex.tab.log")):
             selected = self._dex_view == view
-            _action(switch, t(key), lambda v=view: self._set_dex_view(v),
-                    secondary=not selected).pack(side="left", padx=(0, 6))
+            button = _action(switch, t(key), lambda v=view: self._set_dex_view(v))
+            button.configure(style="ScopeActive.TButton" if selected else "Scope.TButton")
+            button.pack(side="left", padx=(0, 5))
 
         body = tk.Frame(wrap, bg=PANEL)
         body.pack(fill="both", expand=True, pady=(10, 0))
@@ -1705,8 +1710,11 @@ class MainWindow(tk.Toplevel):
         if not owned:
             empty = tk.Frame(parent, bg=PANEL)
             empty.pack(expand=True)
-            sprite = SpriteView(empty, app, size=72)
-            sprite.pack(pady=(0, 12))
+            ring = ProgressRing(empty)
+            ring.set(game.progress(app.snapshot.lifetime_tokens) / max(1, game.goal()))
+            ring.pack(pady=(0, 12))
+            sprite = SpriteView(ring, app, size=54)
+            sprite.place(relx=.5, rely=.5, anchor="center")
             sprite.show(game.companion.species_id if game.companion.hatched else None,
                         game.companion.shiny)
             tk.Label(empty, text=t("dex.first"), font=(FONT, 12, "bold"), bg=PANEL, fg=FG).pack()
@@ -1885,36 +1893,45 @@ class MainWindow(tk.Toplevel):
         else:
             heading = t("bag.count", n=sum(stock.values()))
             hint = t("bag.charms", n=game.shiny_charms, odds=f"{game.shiny_odds():.0f}")
-        text_block(wrap, heading, size=13, color=FG, bold=True).pack(fill="x")
-        text_block(wrap, hint).pack(fill="x", pady=(4, 14))
+        titlebar = tk.Frame(wrap, bg=PANEL)
+        titlebar.pack(fill="x", pady=(3, 14))
+        destination = 2 if shopping else 3
+        _action(titlebar, t("tab.bag" if shopping else "tab.shop"),
+                lambda: self._select_tab(destination), secondary=True).pack(side="right")
+        text_block(titlebar, heading, size=14, color=FG, bold=True).pack(fill="x")
+        text_block(titlebar, hint).pack(fill="x", pady=(4, 0))
+        items = inset_group(wrap, pady=12)
         for idx, key in enumerate(SHOP_PRICES if shopping else stock):
             if idx:
-                tk.Frame(wrap, height=1, bg=EDGE).pack(
-                    fill="x", padx=(60, 0), pady=9)
-            row = tk.Frame(wrap, bg=PANEL)
+                tk.Frame(items, height=1, bg=EDGE).pack(
+                    fill="x", padx=(60, 0), pady=11)
+            row = tk.Frame(items, bg=GROUP)
             row.pack(fill="x")
-            self._icon_label(row, key, 37, PANEL).pack(side="left", padx=(0, 14))
+            self._icon_label(row, key, 37, GROUP).pack(side="left", padx=(0, 14))
             if shopping:
                 price = SHOP_PRICES[key]
                 _action(row, t("shop.buy"), lambda item=key: self._item_action(item, "shop"),
                         enabled=balance >= price).pack(side="right")
                 cost = tk.Label(row, text="  " + compact(price), compound="left",
-                                fg=ACCENT if balance >= price else MUTED, bg=PANEL,
+                                fg=ACCENT if balance >= price else MUTED, bg=GROUP,
                                 font=(FONT, 10))
                 cost.pack(side="right", padx=13)
             elif key != "shiny_charm":
                 _action(row, t("bag.use"), lambda item=key: self._item_action(item, "bag"),
-                        enabled=bool(stock[key])).pack(side="right")
-            detail = tk.Frame(row, bg=PANEL)
+                        enabled=game.companion.hatched and stock[key] > game.reserved_items[key]).pack(side="right")
+            detail = tk.Frame(row, bg=GROUP)
             detail.pack(side="left", fill="x", expand=True, padx=(0, 8))
-            title = tk.Frame(detail, bg=PANEL)
+            title = tk.Frame(detail, bg=GROUP)
             title.pack(fill="x")
             tk.Label(title, text=t("item." + key), font=(FONT, 10, "bold"),
-                     bg=PANEL, fg=FG).pack(side="left")
+                     bg=GROUP, fg=FG).pack(side="left")
             if key in stock:
                 tk.Label(title, text=f"×{stock[key]}", font=(FONT, 9, "bold"),
-                         padx=5, bg=PANEL, fg=MUTED).pack(side="left", padx=8)
+                         padx=5, bg=GROUP, fg=MUTED).pack(side="left", padx=8)
             text_block(detail, t("item." + key + ".desc")).pack(fill="x", pady=(3, 0))
+
+        if not shopping and not game.companion.hatched:
+            text_block(wrap, t("bag.hatch")).pack(fill="x", padx=5, pady=(12, 0))
 
     def _item_action(self, item, mode):
         game = self.app.game

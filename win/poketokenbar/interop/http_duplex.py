@@ -19,6 +19,7 @@ import queue
 import secrets
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, urlunsplit
 
@@ -107,6 +108,7 @@ class HTTPDuplexHost:
         self._outgoing: queue.Queue[bytes | None] = queue.Queue()
         self._route = "/ptb-v1/" + secrets.token_urlsafe(24)
         self._closed = False
+        self._stopped = threading.Event()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -131,6 +133,13 @@ class HTTPDuplexHost:
                 self._empty(204)
 
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+                if self.path == owner._route + "/ready" and not owner._closed:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "4")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(b"PTB1")
+                    return
                 if self.path != owner._route or owner._closed:
                     self._empty(404)
                     return
@@ -176,12 +185,31 @@ class HTTPDuplexHost:
     def endpoint(self, public_url: str) -> str:
         return public_url.rstrip("/") + self._route
 
+    def ready_endpoint(self, public_url: str) -> str:
+        """Wait for actual public reachability without consuming session data."""
+        endpoint = validate_remote_endpoint(self.endpoint(public_url))
+        remote = endpoint.startswith("https://")
+        # Querying a new hostname too early can cache a negative DNS answer.
+        if remote and self._stopped.wait(12):
+            raise HTTPDuplexError("Cancelled")
+        deadline = time.monotonic() + 36
+        while not self._stopped.is_set():
+            try:
+                with requests.get(endpoint + "/ready", allow_redirects=False, timeout=4,
+                                  headers={"Cache-Control": "no-store", "User-Agent": USER_AGENT}) as reply:
+                    if reply.status_code == 200 and reply.content == b"PTB1":
+                        return endpoint
+            except requests.RequestException:
+                pass
+            if not remote or time.monotonic() >= deadline:
+                raise HTTPDuplexError("The public connection is not ready. Generate a new code.")
+            self._stopped.wait(2)
+        raise HTTPDuplexError("Cancelled")
+
     def wait_until_drained(self, timeout: float = 5.0) -> bool:
         """Wait until the peer has fetched all final protocol messages."""
         # Queue.unfinished_tasks cannot help because HTTP GET owns task_done;
         # polling emptiness is enough here and bounded by the caller's timeout.
-        import time
-
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self._outgoing.empty():
@@ -193,6 +221,7 @@ class HTTPDuplexHost:
         if self._closed:
             return
         self._closed = True
+        self._stopped.set()
         self.connection.close()
         self._outgoing.put(None)
         self._server.shutdown()
@@ -223,7 +252,7 @@ class HTTPDuplexClient:
             response = self._send_session.post(
                 self.endpoint, data=data,
                 headers={"Content-Type": "application/octet-stream"},
-                timeout=(10, self._timeout),
+                timeout=(10, self._timeout), allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise HTTPDuplexError("Could not send through the Quick Tunnel.") from exc
@@ -236,7 +265,7 @@ class HTTPDuplexClient:
             return b""
         try:
             response = self._receive_session.get(
-                self.endpoint, timeout=(10, self._timeout))
+                self.endpoint, timeout=(10, self._timeout), allow_redirects=False)
         except requests.Timeout as exc:
             raise socket.timeout() from exc
         except requests.RequestException as exc:

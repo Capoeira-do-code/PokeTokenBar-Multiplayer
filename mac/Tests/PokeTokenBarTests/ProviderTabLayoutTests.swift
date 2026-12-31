@@ -43,17 +43,14 @@ final class ProviderTabLayoutTests: XCTestCase {
         NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: proposing, height: 600))
     }
 
-    /// 트리거 재현: 스크롤 없이 나열하면 등록된 탭 전부는 팝오버 콘텐츠 폭을 넘는다(= 버그 조건).
-    /// 넘치지 않으면 아래 단일 행 검증이 무의미해지므로 이 테스트가 먼저 실패해야 한다.
+    /// Reproduce the intrinsic width of the same native segmented picker.
     func testAllProviderTabsExceedPopoverContentWidthWhenLaidOutInOneRow() {
-        let natural = HStack(spacing: 6) {
+        let natural = Picker("", selection: .constant("codex")) {
             ForEach(allProviders) { snap in
-                Text(snap.displayName)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .fixedSize(horizontal: true, vertical: false)
+                Text(snap.displayName).tag(snap.providerID)
             }
         }
+        .labelsHidden().pickerStyle(.segmented).controlSize(.small).fixedSize()
         let w = rendered(natural, proposing: .greatestFiniteMagnitude).width
         XCTAssertGreaterThan(w, PopoverMetrics.contentWidth,
                              "\(allProviders.count)개 탭은 한 줄로 펼치면 콘텐츠 폭을 넘어야 한다 — 안 넘으면 이 가드가 무의미하다")
@@ -73,6 +70,14 @@ final class ProviderTabLayoutTests: XCTestCase {
     func testProviderTabBarFitsPopoverContentWidth() {
         let w = rendered(bar(allProviders), proposing: PopoverMetrics.contentWidth).width
         XCTAssertLessThanOrEqual(w, PopoverMetrics.contentWidth)
+    }
+
+    func testProviderPickerLeavesRoomForDailyAmountAndCost() {
+        let available: CGFloat = 172
+        let picker = ProviderTabBar(snapshots: allProviders, selectedID: "hermes", onSelect: { _ in })
+        let size = rendered(picker, proposing: available)
+        XCTAssertLessThanOrEqual(size.width, available)
+        XCTAssertGreaterThan(size.height, 16)
     }
 
     /// 탭 하나가 단독으로 콘텐츠 폭을 넘으면 스크롤로도 못 구한다 — 새 프로바이더 이름 길이 가드.

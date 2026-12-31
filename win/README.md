@@ -124,15 +124,12 @@ the source, collection, current Pokemon, wallet and conversion notes before it
 changes anything. The existing save is copied to a timestamped
 `pre-import-*.json` backup, and the replacement is atomic.
 
-Open **Trade** on two machines. One trainer selects **Host LAN trade**, or
-**Host Internet trade** to launch a Cloudflare Quick Tunnel, and sends only the
-displayed `PTB1` code to the other; the other pastes it and selects **Join**.
-Choose Pokemon, an optional amount of PokeTokenBar game tokens, and quantities
-of Rare Candy, Mints or Shiny Charms; update the offer, then both trainers lock
-and confirm. Editing an
-offer clears both locks and confirmations. Codes expire after ten minutes and
-are burned when a connection is accepted. All post-handshake messages are
-encrypted and authenticated end to end.
+Open **Trade** on both machines. You only need one code.
+
+1. If you have the code, copy it and select **Paste** under **I have a code**, then **Join**.
+2. If neither of you has a code, one trainer clicks **Generate code**, then **Copy code**. Internet is the default. Choose **Local only** before generating the code to use the same local network instead. Send the full `PTB1` code privately and keep this window open while the other trainer joins. Codes expire in ten minutes and work once.
+3. Choose Pokémon, game tokens or items and click **I’m ready**. Once both trainers are ready, review what you give and receive. Select **Edit offer** to make changes. Both trainers must mark themselves ready again after any changes.
+4. Both trainers must click **Confirm trade** to finish. All post-handshake messages are encrypted and authenticated end to end.
 
 Pokemon ownership uses immutable UUIDs. A committed trade is journaled before
 the live save changes; after a crash it either releases an uncommitted
@@ -156,11 +153,11 @@ default and runs no more often than every five minutes. Revocation requires a
 new pairing code. Internet sync deliberately never becomes trusted and always
 requires a fresh code.
 
-On Linux, Internet hosting requires a working `cloudflared` on `PATH`. Joining a
-session and hosting on LAN work without it. On Windows, Internet hosting
-automatically downloads a pinned official `cloudflared` build
-to the current user's local app-data directory when no system installation is
-available. It verifies SHA-256 before execution and needs neither Winget nor
+An Internet host checks the temporary Cloudflare connection before displaying
+the invitation. This can take several seconds. Joining and hosting on LAN work
+without a local helper. On Windows x64 and Linux x64 or ARM64, the app downloads
+a pinned official `cloudflared` build into the current user's data directory
+if needed. Other CPUs may need a compatible build on `PATH` to host online. It verifies SHA-256 before execution and needs neither Winget nor
 administrator access. No Cloudflare account is required. The app binds the bridge to loopback,
 validates Quick Tunnel endpoints, encrypts payloads end to end, and terminates
 the child process on completion, cancellation, expiry or exit.

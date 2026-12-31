@@ -16,34 +16,76 @@ struct BagView: View {
         ScrollView {
             if items.isEmpty {
                 VStack(spacing: 8) {
+                    Image(systemName: "bag")
+                        .font(.largeTitle).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text(l.bagEmptyTitle).font(.headline)
-                    Text(l.shopHint).foregroundStyle(.secondary).font(.callout)
+                    Text(l.shopHint).font(.callout).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    Button(l.shop) { nav.tab = .shop }
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(l.shop) { nav.tab = .shop }.padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, minHeight: 208)
             } else {
                 VStack(spacing: 10) {
-                    VStack(spacing: 0) {
+                    HStack {
+                        Label(l.bag, systemImage: "bag.fill").foregroundStyle(.secondary, Color.accentColor)
+                        Spacer()
+                        Text(l.bagTotal(items.reduce(0) { $0 + $1.count }))
+                            .font(.callout.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                    }.padding(.horizontal, 4)
+                    InventoryList {
                         ForEach(items, id: \.kind) { item in
-                            if item.kind != items.first?.kind { Divider().padding(.leading, 50) }
+                            if item.kind != items.first?.kind { Divider().padding(.leading, 56) }
                             InventoryRow(entry: .item(item.kind), l: l, count: item.count) {
-                                controls(item.kind).disabled(busy)
+                                if item.kind.isPassive {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                        .help(l.shinyCharmEffectHint)
+                                        .accessibilityLabel(l.shinyCharmEffectHint)
+                                } else if store.hasActive && selection != item.kind {
+                                    Button(l.useItem) { selection = item.kind }
+                                        .controlSize(.small)
+                                        .disabled(busy || !canUse(item.kind))
+                                        .help(item.kind == .rareCandy
+                                              ? "+\(TokenFormatter.compact(RareCandy.xp)) XP"
+                                              : l.mintEffectHint)
+                                }
+                            } confirmation: {
+                                if selection == item.kind && canUse(item.kind) {
+                                    Text(l.useOnCurrent(store.displayName))
+                                        .font(.callout.weight(.medium))
+                                    HStack {
+                                        Spacer()
+                                        Button(l.cancel) { selection = nil }
+                                        Button(l.use) { use(item.kind) }
+                                            .buttonStyle(.borderedProminent)
+                                            .disabled(busy)
+                                    }
+                                    .controlSize(.small)
+                                }
                             }
                         }
                     }
-                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
 
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         if !store.hasActive && items.contains(where: { !$0.kind.isPassive }) {
                             Text(store.isEgg ? l.useAfterHatch : l.useNeedsPokemon)
-                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
-                        Button(l.shop) { nav.tab = .shop }.buttonStyle(.borderless)
+                        Button { nav.tab = .shop } label: {
+                            HStack(spacing: 3) {
+                                Text(l.shop)
+                                Image(systemName: "chevron.forward").font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.callout)
                     }
-                    .font(.callout)
                     .padding(.horizontal, 4)
                 }
             }
@@ -62,83 +104,85 @@ struct BagView: View {
         }
     }
 
-    @ViewBuilder
-    private func controls(_ kind: ItemKind) -> some View {
-        if kind.isPassive {
-            Label(l.shinyCharmEffectHint, systemImage: "checkmark.circle.fill")
-                .font(.caption).foregroundStyle(.secondary)
-        } else if canUse(kind) {
-            HStack(spacing: 8) {
-                if selection == kind {
-                    Text(l.useOnCurrent(store.displayName))
-                        .font(.callout).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button(l.cancel) { selection = nil }
-                    Button(l.use) {
-                        guard !busy, canUse(kind) else { return }
-                        selection = nil
-                        multiplayer.use(kind)
-                        nav.tab = .home
-                    }.buttonStyle(.borderedProminent)
-                } else {
-                    Text(kind == .rareCandy ? "+\(TokenFormatter.compact(RareCandy.xp)) XP" : l.mintEffectHint)
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    Button(l.useItem) { selection = kind }
-                }
-            }
-            .controlSize(.small)
-        } else if store.hasActive {
-            Text(l.useNeedsPokemon).font(.caption).foregroundStyle(.secondary)
-        }
+    private func use(_ kind: ItemKind) {
+        guard !busy, canUse(kind) else { return }
+        selection = nil
+        multiplayer.use(kind)
+        nav.tab = .home
     }
 }
 
-/// Keep item artwork, names and quantities aligned in both inventory lists.
-struct InventoryRow<Controls: View>: View {
+struct InventoryList<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) { content() }
+            .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+/// Keep artwork and actions aligned, but give inline confirmations the full text column.
+struct InventoryRow<Action: View, Confirmation: View>: View {
     let entry: ShopEntry
     let l: L
     let count: Int
-    var showOwnership = false
-    @ViewBuilder let controls: () -> Controls
+    @ViewBuilder let action: () -> Action
+    @ViewBuilder let confirmation: () -> Confirmation
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .top, spacing: 10) {
-                switch entry {
-                case .item(let kind):
-                    ItemIconView(kind: kind, size: 30).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(l.itemName(kind)).font(.body.weight(.semibold))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                artwork.frame(width: 36, height: 36)
+                    .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        switch entry {
+                        case .item(let kind):
+                            Text(l.itemName(kind)).font(.headline)
                             if count > 0 && !kind.isPassive {
-                                Text(showOwnership ? l.ownedCount(count) : "×\(count)")
-                                    .font(.caption.weight(.medium)).monospacedDigit()
-                                    .foregroundStyle(.secondary)
+                                Text("×\(count)")
+                                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                                     .accessibilityLabel(l.ownedCount(count))
                             }
-                        }
-                        Text(l.itemDescription(kind)).font(.callout).foregroundStyle(.secondary)
-                    }
-                case .egg(let tier):
-                    SpriteView(speciesID: nil, size: 26).frame(width: 30, height: 30)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(l.eggName(tier)).font(.body.weight(.semibold))
+                        case .egg(let tier):
+                            Text(l.eggName(tier)).font(.headline)
                             if let tier {
                                 Circle().fill(rarityColor(tier)).frame(width: 7, height: 7)
                                     .help(l.rarityLabel(tier))
                             }
                         }
-                        Text(l.eggDescription(tier)).font(.callout).foregroundStyle(.secondary)
                     }
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                action().fixedSize()
             }
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            controls()
+            confirmation()
+                .padding(.leading, 46)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder private var artwork: some View {
+        switch entry {
+        case .item(let kind): ItemIconView(kind: kind, size: 30)
+        case .egg: SpriteView(speciesID: nil, size: 26)
+        }
+    }
+
+    private var detail: String {
+        switch entry {
+        case .item(let kind): l.itemDescription(kind)
+        case .egg(let tier): l.eggDescription(tier)
+        }
     }
 }

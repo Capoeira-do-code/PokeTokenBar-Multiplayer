@@ -39,35 +39,36 @@ struct SyncSettingsView: View {
                                 join: sync.join, cancel: sync.cancel)
                 if !sync.isActive {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(l.session("Use the same save on both devices. Connect with a LAN code first to pair them.",
-                                       "Usa la misma partida en ambos dispositivos. Para vincularlos, conecta primero con un código LAN."))
+                        Text(l.session("Both devices need the same save. Use a LAN code for the first pairing.",
+                                       "Usa la misma partida en ambos equipos. Vincúlalos primero con un código LAN."))
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button(l.transferSectionTitle) { nav.openSettings(.saves) }
                             .buttonStyle(.link)
                     }.font(.caption).padding(.horizontal, 4)
                 }
             }
-            InsetSection(title: l.session("Paired devices", "Dispositivos vinculados")) {
+            InsetSection(title: l.session("Paired devices", "Dispositivos vinculados"), symbol: "laptopcomputer.and.iphone") {
                 let others = multiplayer.deviceRecords.filter { $0.deviceID != multiplayer.identity.deviceID }
                 if others.isEmpty {
-                    Text(l.session("No other devices yet.", "Todavía no hay otros dispositivos."))
+                    Label(l.session("No other devices yet.", "Ningún dispositivo vinculado"), systemImage: "display.2")
                         .font(.callout).foregroundStyle(.secondary)
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                    Divider()
+                    InsetDivider()
                 }
                 ForEach(others, id: \.deviceID) { device in
                     deviceRow(device).disabled(busy)
                         .padding(.horizontal, 12).padding(.vertical, 8)
-                    Divider()
+                    InsetDivider()
                 }
-                Toggle(l.session("Auto-sync on LAN", "Sincronizar automáticamente en LAN"),
-                       isOn: $sync.autoLocalSync)
-                    .toggleStyle(.switch).controlSize(.small)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                SettingsToggle(title: l.session("Auto-sync on LAN", "Sincronización automática en LAN"),
+                               isOn: $sync.autoLocalSync)
             }
             Text(l.session("Only trusted devices can sync automatically. Conflicts require review.",
-                           "Solo se sincronizan automáticamente los dispositivos de confianza. Los conflictos requieren revisión."))
-                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
+                           "Solo se automatiza entre equipos de confianza. Si hay conflictos, tendrás que revisarlos."))
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
             InsetSection(title: l.session("Trainer", "Entrenador")) {
                 identity.padding(.horizontal, 12).padding(.vertical, 9)
             }
@@ -135,18 +136,28 @@ struct SyncSettingsView: View {
             HStack {
                 TextField(l.session("Trainer name", "Nombre"), text: $trainerName)
                     .textFieldStyle(.roundedBorder)
-                Button(l.session("Save", "Guardar")) {
-                    perform {
-                        try multiplayer.renameThisDevice(trainerName)
-                        trainerName = multiplayer.displayName
-                    }
-                }
-                .disabled(busy || trainerName == multiplayer.displayName || trainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel(l.session("Trainer name", "Nombre de entrenador"))
+                    .onSubmit(saveTrainerName)
+                Button(l.session("Save", "Guardar"), action: saveTrainerName)
+                    .disabled(!canSaveTrainerName)
             }
             DisclosureGroup(l.session("Trainer & profile IDs", "ID del entrenador y de la partida")) {
                 idRow(l.session("Trainer", "Entrenador"), multiplayer.identity.trainerID)
                 idRow(l.session("Profile", "Partida"), multiplayer.identity.profileID)
             }.font(.callout)
+        }
+    }
+
+    private var canSaveTrainerName: Bool {
+        !busy && trainerName != multiplayer.displayName
+            && !trainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func saveTrainerName() {
+        guard canSaveTrainerName else { return }
+        perform {
+            try multiplayer.renameThisDevice(trainerName)
+            trainerName = multiplayer.displayName
         }
     }
 
@@ -158,6 +169,7 @@ struct SyncSettingsView: View {
                 CopyButton(value: id.uuidString).controlSize(.small)
             }
             Text(id.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -176,31 +188,41 @@ struct SyncSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !device.revoked {
-                HStack {
-                    Button(l.session("Sync", "Sincronizar")) { sync.syncTrusted(deviceID: id) }
-                        .disabled(!reachable || !device.trustedLocal)
-                    Spacer()
-                    if revoking == id {
+                if revoking == id {
+                    HStack {
+                        Spacer(minLength: 0)
                         Button(l.cancel) { revoking = nil }
                         Button(l.session("Confirm revoke", "Confirmar revocación"), role: .destructive) {
                             perform { try multiplayer.revoke(id) }
                             revoking = nil
                         }
-                    } else {
+                    }
+                } else {
+                    HStack {
+                        Button(l.session("Sync", "Sincronizar")) { sync.syncTrusted(deviceID: id) }
+                            .disabled(!reachable || !device.trustedLocal)
+                        Spacer()
                         Button(l.session("Revoke", "Revocar")) { revoking = id }
                     }
                 }
                 HStack {
                     TextField(l.session("Nickname", "Alias"), text: name).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel(l.session("Nickname for \(device.displayName)", "Alias de \(device.displayName)"))
+                        .onSubmit { renamePeer(id, name: name.wrappedValue, original: device.displayName) }
                     Button(l.session("Rename", "Renombrar")) {
-                        perform {
-                            try multiplayer.renamePeer(id, to: name.wrappedValue)
-                            peerNames[id] = nil
-                        }
+                        renamePeer(id, name: name.wrappedValue, original: device.displayName)
                     }.disabled(name.wrappedValue == device.displayName)
                 }
             }
         }.controlSize(.small)
+    }
+
+    private func renamePeer(_ id: UUID, name: String, original: String) {
+        guard !busy, name != original else { return }
+        perform {
+            try multiplayer.renamePeer(id, to: name)
+            peerNames[id] = nil
+        }
     }
 
     private func perform(_ action: () throws -> Void) {

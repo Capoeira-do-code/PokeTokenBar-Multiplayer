@@ -29,6 +29,8 @@ enum TransportChecks {
         check.equal("HTTP client → host", try await httpHost.connection.receive(),
                     Data("http-client".utf8))
         try await httpHost.connection.send(Data("http-host".utf8))
+        check.equal("Readiness check leaves queued frames intact",
+                    try await httpHost.readyEndpoint(publicURL: publicURL), httpClient.endpoint)
         check.equal("HTTP host → client", try await httpClient.receive(),
                     Data("http-host".utf8))
         httpClient.close(); httpHost.close()
@@ -60,6 +62,11 @@ enum TransportChecks {
           echo "cloudflared version test"
           exit 0
         fi
+        if [ "$3" = "http://127.0.0.1:0" ]; then
+          echo "HTTP status: 429 Too Many Requests" >&2
+          exit 1
+        fi
+        echo "Contacting https://api.trycloudflare.com/tunnel"
         echo "https://kit-check.trycloudflare.com"
         exec /bin/sleep 30
         """.utf8).write(to: fake, options: .atomic)
@@ -72,5 +79,13 @@ enum TransportChecks {
         check.expect("cloudflared child is owned while the tunnel is active", manager.isRunning)
         manager.stop()
         check.expect("cloudflared child is terminated on stop", !manager.isRunning)
+        var throttled = false
+        do {
+            _ = try await manager.start(localPort: 0, timeout: 3)
+        } catch PTBCloudflaredManager.ManagerError.rateLimited {
+            throttled = true
+        }
+        check.expect("Cloudflare rate limit stops startup without publishing a code",
+                     throttled && !manager.isRunning)
     }
 }

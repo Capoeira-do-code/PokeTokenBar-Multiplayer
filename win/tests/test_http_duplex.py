@@ -17,6 +17,7 @@ def test_http_duplex_carries_bytes_in_both_directions_on_loopback():
         assert host.connection.recv(1024) == b"client frame"
 
         host.connection.sendall(b"host frame")
+        assert host.ready_endpoint(f"http://127.0.0.1:{host.local_port}") == client.endpoint
         assert client.recv(1024) == b"host frame"
     finally:
         client.close()

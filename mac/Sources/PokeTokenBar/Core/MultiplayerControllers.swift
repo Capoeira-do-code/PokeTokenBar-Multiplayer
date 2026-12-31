@@ -128,10 +128,9 @@ final class MacTradeController {
                 let port = try await host.start()
                 try self.ensureCurrent(token)
                 self.status = "Starting Cloudflare Quick Tunnel…"
-                let publicURL = try await self.tunnel.start(localPort: port)
+                let endpoint = try await self.tunnel.openBridge(host, port: port)
                 try self.ensureCurrent(token)
-                let context = try self.makeHost(
-                    endpoint: host.endpoint(publicURL: publicURL).absoluteString)
+                let context = try self.makeHost(endpoint: endpoint.absoluteString)
                 self.connection = host.connection
                 self.publishInvite(context.code, expiry: context.expiry, token: token)
                 self.status = "Waiting through encrypted Quick Tunnel"
@@ -630,9 +629,8 @@ final class MacSyncController {
                     let port = try await host.start()
                     try self.ensureCurrent(token)
                     self.status = "Starting Cloudflare Quick Tunnel…"
-                    let url = try await self.tunnel.start(localPort: port)
+                    endpoint = try await self.tunnel.openBridge(host, port: port).absoluteString
                     try self.ensureCurrent(token)
-                    endpoint = host.endpoint(publicURL: url).absoluteString
                     connection = host.connection
                     self.connection = connection
                 } else {
@@ -1083,6 +1081,9 @@ private func sessionErrorMessage(_ error: Error) -> String {
          let Wire.WireError.malformed(reason),
          let PTBTransportError.connectionFailed(reason):
         return reason
+    case PTBCloudflaredManager.ManagerError.urlTimeout,
+         PTBCloudflaredManager.ManagerError.launchFailed:
+        return "The public connection is not ready. Generate a new code."
     case PTBTransportError.closed:
         return "The other device disconnected. Start a new session to reconnect."
     case InviteCode.InviteError.expired:

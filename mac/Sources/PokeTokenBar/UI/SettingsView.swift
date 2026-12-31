@@ -52,10 +52,11 @@ struct SettingsView: View {
                     Label(l.back, systemImage: "chevron.backward")
                 }
                 .buttonStyle(.borderless)
+                .foregroundStyle(Color.accentColor)
                 .keyboardShortcut(.cancelAction)
                 Spacer()
             }
-            .overlay { Text(l.settings).font(.headline) }
+            .overlay { Text(l.settings).font(.headline).accessibilityAddTraits(.isHeader) }
             .padding(.horizontal, PopoverMetrics.padding)
             .padding(.top, PopoverMetrics.padding)
             .padding(.bottom, 10)
@@ -105,22 +106,20 @@ struct SettingsView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(PopoverMetrics.padding)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var footer: some View {
-        HStack(spacing: 5) {
-            Text(isBundledApp ? "v\(Self.appVersion)" : "PokeTokenBar")
-            Text("·")
+        HStack(spacing: 12) {
+            Text(isBundledApp ? "PokeTokenBar \(Self.appVersion)" : "PokeTokenBar")
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
             footerLink("GitHub", "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer")
-            Text("·")
-            footerLink("Issues", "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/issues")
-            Spacer()
+            footerLink(l.session("Issues", "Incidencias"), "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/issues")
         }
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 16)
+        .font(.caption)
+        .padding(.horizontal, PopoverMetrics.padding)
         .padding(.vertical, 10)
     }
 
@@ -129,18 +128,18 @@ struct SettingsView: View {
     @ViewBuilder
     private func generalGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        InsetSection(title: l.generalSectionTitle) {
+        InsetSection(title: nil) {
             groupRow {
                 Text(l.language)
                 Spacer()
-                Picker("", selection: Binding(
+                Picker(l.language, selection: Binding(
                     get: { companion.language },
                     set: { companion.setLanguage($0); store.localizationLanguage = $0 })) {
                     ForEach(AppLanguage.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .labelsHidden().pickerStyle(.menu).fixedSize()
             }
-            Divider()
+            InsetDivider()
             groupRow {
                 Text(l.representativePokemonLabel)
                     .lineLimit(1).minimumScaleFactor(0.75)
@@ -160,41 +159,43 @@ struct SettingsView: View {
                     Text(representativeSelectionText).lineLimit(1).truncationMode(.tail)
                 }
                 .controlSize(.small)
+                .accessibilityLabel(l.representativePokemonLabel)
+                .accessibilityValue(representativeSelectionText)
                 .frame(width: 150, alignment: .trailing)
                 .layoutPriority(1)
             }
-            Divider()
+            InsetDivider()
             groupRow {
                 Text(l.refreshInterval)
                 Spacer()
-                Picker("", selection: $store.refreshInterval) {
+                Picker(l.refreshInterval, selection: $store.refreshInterval) {
                     ForEach(UsageStore.intervalPresets, id: \.value) { Text(l.intervalLabel($0.value)).tag($0.value) }
                 }
                 .labelsHidden().pickerStyle(.menu).fixedSize()
             }
-            Divider()
+            InsetDivider()
             groupRow {
                 Text(l.limitDisplayModeLabel)
                 Spacer()
-                Picker("", selection: $store.limitDisplayMode) {
+                Picker(l.limitDisplayModeLabel, selection: $store.limitDisplayMode) {
                     Text(l.limitDisplayUsed).tag(UsageStore.LimitDisplayMode.used)
                     Text(l.limitDisplayRemaining).tag(UsageStore.LimitDisplayMode.remaining)
                 }
                 .labelsHidden().pickerStyle(.segmented).fixedSize()
             }
-            Divider()
+            InsetDivider()
             groupRow {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(l.launchAtLogin)
                     if !isBundledApp {
-                        Text(l.bundledOnly).font(.caption2).foregroundStyle(.secondary)
+                        Text(l.bundledOnly).font(.caption).foregroundStyle(.secondary)
                     }
                     if let launchAtLoginError {
-                        Text(launchAtLoginError).font(.caption2).foregroundStyle(.red)
+                        Text(launchAtLoginError).font(.caption).foregroundStyle(.red)
                     }
                 }
                 Spacer()
-                Toggle("", isOn: $launchAtLogin)
+                Toggle(l.launchAtLogin, isOn: $launchAtLogin)
                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
                     .disabled(!isBundledApp)
                     .onChange(of: launchAtLogin) { _, newValue in
@@ -214,43 +215,34 @@ struct SettingsView: View {
     private func menuBarGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
         VStack(alignment: .leading, spacing: 6) {
-            InsetSection(title: l.menuBarSectionTitle) {
-                toggleRow(l.todayTokensShort, $store.showTokensInMenu)
-                Divider()
-                toggleRow(l.todayCost, $store.showCostInMenu)
-                Text(l.costEstimateNote)
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                Divider()
-                toggleRow(l.limitPercent, $store.showLimitInMenu)
+            InsetSection(title: l.menuBarSectionTitle, symbol: "menubar.rectangle") {
+                SettingsToggle(title: l.todayTokensShort, isOn: $store.showTokensInMenu)
+                InsetDivider()
+                SettingsToggle(title: l.todayCost, hint: l.costEstimateNote, isOn: $store.showCostInMenu)
+                InsetDivider()
+                SettingsToggle(title: l.limitPercent, isOn: $store.showLimitInMenu)
             }
-            Text(l.allOffHint).font(.caption2).foregroundStyle(.secondary).padding(.leading, 4)
+            Text(l.allOffHint).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
         }
     }
 
     @ViewBuilder
     private func floatingPetGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        InsetSection(title: l.floatingPetSectionTitle) {
-            groupRow {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(l.floatingPetEnableLabel)
-                    Text(l.floatingPetHint).font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Toggle("", isOn: $store.floatingPetEnabled)
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-            }
+        InsetSection(title: l.floatingPetSectionTitle, symbol: "pawprint.fill") {
+            SettingsToggle(title: l.floatingPetEnableLabel, hint: l.floatingPetHint,
+                           isOn: $store.floatingPetEnabled)
             if store.floatingPetEnabled {
-                Divider()
+                InsetDivider()
                 groupRow {
                     Text(l.floatingPetSizeLabel).font(.callout)
                     Slider(value: $store.floatingPetSize, in: 48...192, step: 8)
+                        .accessibilityLabel(l.floatingPetSizeLabel)
                     Text("\(Int(store.floatingPetSize))px")
                         .font(.caption).monospacedDigit().frame(width: 44, alignment: .trailing)
                 }
-                Divider()
-                toggleRow(l.floatingPetBubbleAlertsLabel, $store.floatingPetBubbleAlerts)
+                InsetDivider()
+                SettingsToggle(title: l.floatingPetBubbleAlertsLabel, isOn: $store.floatingPetBubbleAlerts)
             }
         }
     }
@@ -258,45 +250,40 @@ struct SettingsView: View {
     @ViewBuilder
     private func notificationsGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        InsetSection(title: l.notificationsSection) {
-            toggleRow(l.limitNotificationsLabel, $store.limitNotifications)
+        InsetSection(title: l.notificationsSection, symbol: "bell.fill") {
+            SettingsToggle(title: l.limitNotificationsLabel, isOn: $store.limitNotifications)
             if store.limitNotifications {
-                Divider()
+                InsetDivider()
                 groupRow {
                     Text(l.warning).font(.callout)
                     Slider(value: $store.warnThreshold, in: 50...95, step: 5)
+                        .accessibilityLabel(l.warning)
                     Text(TokenFormatter.percent(store.warnThreshold))
                         .font(.caption).monospacedDigit().frame(width: 38, alignment: .trailing)
                 }
-                Divider()
+                InsetDivider()
                 groupRow {
                     Text(l.critical).font(.callout)
                     Slider(value: $store.critThreshold, in: 80...100, step: 5)
+                        .accessibilityLabel(l.critical)
                     Text(TokenFormatter.percent(store.critThreshold))
                         .font(.caption).monospacedDigit().frame(width: 38, alignment: .trailing)
                 }
             }
-            Divider()
-            toggleRow(l.companionNotificationsLabel, $store.companionNotifications)
-            Divider()
-            groupRow {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(l.statusChecksLabel)
-                    Text(l.statusChecksHint).font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Toggle("", isOn: $store.statusChecksEnabled)
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-            }
+            InsetDivider()
+            SettingsToggle(title: l.companionNotificationsLabel, isOn: $store.companionNotifications)
+            InsetDivider()
+            SettingsToggle(title: l.statusChecksLabel, hint: l.statusChecksHint,
+                           isOn: $store.statusChecksEnabled)
         }
     }
 
     @ViewBuilder
     private func updateGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        InsetSection(title: l.updateSectionTitle) {
-            toggleRow(l.updateNotificationsLabel, $store.updateNotificationsEnabled)
-            Divider()
+        InsetSection(title: l.updateSectionTitle, symbol: "arrow.triangle.2.circlepath") {
+            SettingsToggle(title: l.updateNotificationsLabel, isOn: $store.updateNotificationsEnabled)
+            InsetDivider()
             groupRow {
                 Text(l.checkForUpdatesLabel)
                 Spacer()
@@ -318,7 +305,7 @@ struct SettingsView: View {
             }
             // 확인 결과 — 알림을 꺼둔 사용자도 여기서 새 버전을 알고 바로 적용할 수 있게 업데이트 버튼을 함께 노출.
             if didCheckUpdate, !isCheckingUpdate {
-                Divider()
+                InsetDivider()
                 groupRow {
                     if let version = updater.available?.version {
                         Text(l.updateFound(version)).font(.caption).foregroundStyle(.orange)
@@ -338,41 +325,48 @@ struct SettingsView: View {
     /// 파일 선택창으로 고르게 한다.
     @ViewBuilder
     private func transferGroup(_ store: UsageStore) -> some View {
-        InsetSection(title: l.trainerCard) {
+        InsetSection(title: l.trainerCard, symbol: "person.crop.circle") {
             groupRow {
+                Image(systemName: "person.crop.circle")
+                    .font(.title).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(multiplayer.displayName).lineLimit(1)
+                    Text(multiplayer.displayName).font(.headline).lineLimit(1)
                     Text("ID " + multiplayer.identity.profileID.uuidString.prefix(8))
                         .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(l.dexSpeciesTotal(companion.dexSpecies.count))
-                    Label(TokenFormatter.compact(companion.availableTokens), systemImage: "circle.grid.2x2")
+                    Label(TokenFormatter.compact(companion.availableTokens), systemImage: "bag")
+                        .monospacedDigit()
+                        .accessibilityLabel(l.gameBalance)
+                        .accessibilityValue(TokenFormatter.grouped(companion.availableTokens))
                         .help(l.gameBalance)
                 }
                 .font(.caption).foregroundStyle(.secondary)
             }
         }
-        InsetSection(title: l.transferSectionTitle) {
+        InsetSection(title: l.transferSectionTitle, symbol: "externaldrive.fill") {
             groupRow {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(l.exportSaveLabel)
                     Text(l.exportSaveHint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button(l.exportSaveButton) { exportSave() }
+                Button(l.exportSaveButton) { exportSave() }.controlSize(.small)
             }
-            Divider()
+            InsetDivider()
             groupRow {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(l.importSaveLabel)
                     Text(l.importSaveHint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button(l.importSaveButton) { importSave(store) }.disabled(sessionBusy)
+                Button(l.importSaveButton) { importSave(store) }
+                    .controlSize(.small).disabled(sessionBusy)
             }
         }
     }
@@ -380,7 +374,7 @@ struct SettingsView: View {
     @ViewBuilder
     private func advancedGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        InsetSection(title: l.advancedSectionTitle) {
+        InsetSection(title: nil) {
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { advancedExpanded.toggle() }
             } label: {
@@ -397,21 +391,14 @@ struct SettingsView: View {
             .padding(.horizontal, 12).padding(.vertical, 9)
 
             if advancedExpanded {
-                Divider()
+                InsetDivider()
+                SettingsToggle(title: l.disableKeychain, hint: l.disableKeychainHint,
+                               isOn: $store.disableKeychainAccess)
+                InsetDivider()
                 groupRow {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(l.disableKeychain)
-                        Text(l.disableKeychainHint).font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $store.disableKeychainAccess)
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-                Divider()
-                groupRow {
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(l.refreshLimitToken)
-                        Text(l.onlyOnPress).font(.caption2).foregroundStyle(.secondary)
+                        Text(l.onlyOnPress).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button {
@@ -420,35 +407,41 @@ struct SettingsView: View {
                         if store.isRefreshingLimitToken {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text(l.refreshLimitToken)
+                            Text(l.refresh)
                         }
                     }
+                    .accessibilityLabel(l.refreshLimitToken)
                     .disabled(store.disableKeychainAccess || store.isRefreshingLimitToken)
                 }
                 if let limitTokenRefreshError = store.limitTokenRefreshError {
                     Text(limitTokenRefreshError)
-                        .font(.caption2).foregroundStyle(.orange).lineLimit(2)
+                        .font(.caption).foregroundStyle(.orange).lineLimit(2)
                         .padding(.horizontal, 12).padding(.bottom, 6)
                 }
-                Divider()
+                InsetDivider()
                 Text(l.aggregationNote)
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.vertical, 8)
             }
         }
     }
 
     private var aboutSupportGroup: some View {
-        InsetSection(title: l.aboutSupportSectionTitle) {
+        InsetSection(title: l.aboutSupportSectionTitle, symbol: "info.circle") {
             groupRow {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(l.reportProblem)
-                    Text(l.reportAttachHint).font(.caption2).foregroundStyle(.secondary)
+                    Text(l.reportAttachHint).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(l.reportProblem) { reportProblem() }
+                Button {
+                    reportProblem()
+                } label: {
+                    Label(l.reportProblem, systemImage: "envelope").labelStyle(.iconOnly)
+                }
+                .help(l.reportProblem)
             }
-            Divider()
+            InsetDivider()
             // 로그 파일 보기 — 문제 제보 시 바로 첨부할 수 있게 같은 그룹에 둔다(고급 접기 밖).
             groupRow {
                 Text(l.showLogFile)
@@ -459,7 +452,7 @@ struct SettingsView: View {
             }
             if let reportError {
                 Text(reportError)
-                    .font(.caption2).foregroundStyle(.orange).textSelection(.enabled)
+                    .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
                     .padding(.horizontal, 12).padding(.bottom, 6)
             }
         }
@@ -467,30 +460,19 @@ struct SettingsView: View {
 
     // MARK: 공용 빌더
 
-    /// 섹션 = 소문자 회색 타이틀 + 라운드 카드 (macOS inset grouped 룩).
     private func groupRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 10) { content() }
+        HStack(spacing: 8) { content() }
             .padding(.horizontal, 12).padding(.vertical, 8)
-            .frame(minHeight: 38)
+            .frame(minHeight: 36)
     }
 
-    private func toggleRow(_ label: String, _ isOn: Binding<Bool>) -> some View {
-        groupRow {
-            Text(label)
-            Spacer()
-            Toggle("", isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
-        }
-    }
-
-    /// 푸터 링크 — 버전 표기와 동일한 크기·색을 상속하고 밑줄로만 구분.
+    @ViewBuilder
     private func footerLink(_ title: String, _ urlString: String) -> some View {
-        Button {
-            if let url = URL(string: urlString) { NSWorkspace.shared.open(url) }
-        } label: {
-            Text(title).underline()
+        if let url = URL(string: urlString) {
+            Link(title, destination: url)
+                .foregroundStyle(.secondary)
+                .help(urlString)
         }
-        .buttonStyle(.plain)
-        .help(urlString)
     }
 
     // MARK: 동작

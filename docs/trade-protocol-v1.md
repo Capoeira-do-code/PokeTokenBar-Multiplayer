@@ -12,6 +12,14 @@ Internet endpoints are HTTPS URLs under `*.trycloudflare.com` with an
 unguessable `/ptb-v1/<route>` path; the local HTTP bridge binds only to
 `127.0.0.1`. The user sees the Base58Check code, never the endpoint.
 
+Before issuing an Internet invite, the host requests `GET /ptb-v1/<route>/ready`
+through its own public HTTPS address. A ready bridge returns status 200 and
+the four bytes `PTB1` with caching disabled. This request never touches the
+session queues and does not use up the invite. The host can replace an
+unreachable tunnel once before publishing. A Cloudflare rate limit at startup
+ends the attempt. The joiner uses the ordinary session endpoint, so older
+clients do not need to understand the readiness path.
+
 The decoded `PTB1-…` body is big-endian:
 
 | Offset | Value |

@@ -16,7 +16,7 @@ import uuid
 
 from .interop import crypto, invite, wire
 from .interop.cloudflared import CloudflaredManager
-from .interop.http_duplex import (HTTPDuplexClient, HTTPDuplexHost,
+from .interop.http_duplex import (HTTPDuplexClient, HTTPDuplexError, HTTPDuplexHost,
                                   validate_remote_endpoint)
 
 
@@ -130,12 +130,30 @@ class SessionTransport:
                         return ""
                     host = HTTPDuplexHost()
                     self._http_host = host
-                tunnel = self._tunnel_manager.start(host.local_port)
+                # Retry a slow public hostname once. Only a verified endpoint
+                # may be advertised, and we never replace it after publication.
+                for attempt in range(2):
+                    tunnel = self._tunnel_manager.start(host.local_port)
+                    with self._lock:
+                        if generation != self._generation:
+                            self._tunnel_manager.stop()
+                            return ""
+                        self._status = "Checking public connection…"
+                    self._notify()
+                    try:
+                        endpoint = host.ready_endpoint(tunnel.url)
+                        break
+                    except HTTPDuplexError:
+                        with self._lock:
+                            if generation != self._generation:
+                                return ""
+                        if attempt:
+                            raise
                 with self._lock:
                     if generation != self._generation:
-                        self._tunnel_manager.stop()
                         return ""
-                    return self._publish_invite(generation, host.endpoint(tunnel.url))
+                    self._check_tunnel()
+                    return self._publish_invite(generation, endpoint)
             except Exception as exc:
                 self._end(generation, exc)
                 raise
