@@ -188,8 +188,9 @@ def _run(start_in_tray: bool) -> int:
     def quit_app() -> None:
         if state["quitting"]:
             return
-        window.hide()  # Ask before cancelling an active trade.
-        if window.state() != "withdrawn":
+        # Windows can still report "normal" until its next window message.
+        # Only a declined trade cancellation should veto quitting.
+        if not window.hide():
             return
         state["quitting"] = True
         root.quit()

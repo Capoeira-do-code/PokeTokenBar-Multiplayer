@@ -1419,13 +1419,15 @@ class MainWindow(tk.Toplevel):
         self.lift()
         self.focus_force()
 
-    def hide(self) -> None:
+    def hide(self) -> bool:
+        """Return whether the user accepted closing this window."""
         if self._trade_needs_exit_confirmation():
             if not self._confirm_trade_exit():
-                return
+                return False
             self.app.trade.cancel()
             self._clear_trade_draft()
         self.withdraw()
+        return True
 
     def render(self, events: list[str]) -> None:
         app, snap, game = self.app, self.app.snapshot, self.app.game

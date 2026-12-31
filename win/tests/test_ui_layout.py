@@ -80,6 +80,22 @@ def window(offline_app):
         root.destroy()
 
 
+def test_close_result_respects_the_active_trade_decision(window, monkeypatch):
+    trade = window.app.trade
+    cancel = Mock()
+    monkeypatch.setattr(trade, "is_active", lambda: True)
+    monkeypatch.setattr(trade, "cancel", cancel)
+    monkeypatch.setattr(window, "_confirm_trade_exit", lambda: False)
+    assert window.hide() is False
+    assert window.winfo_ismapped()
+    cancel.assert_not_called()
+    monkeypatch.setattr(window, "_confirm_trade_exit", lambda: True)
+    assert window.hide() is True
+    window.update()
+    assert not window.winfo_ismapped()
+    cancel.assert_called_once_with()
+
+
 def test_navigation_raises_exactly_one_panel_and_marks_one_destination(window):
     window.geometry("535x435")
     window.update()

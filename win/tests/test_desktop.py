@@ -213,6 +213,10 @@ def test_real_tk_launch_and_close_without_a_tray(monkeypatch, tmp_path):
             root.after(100, inspect)
 
         def inspect():
+            # A slow first paint on a Windows runner must not consume the
+            # shutdown budget. Keep a separate deadline for each phase.
+            root.after_cancel(startup_timeout)
+            root.after(4000, timeout)
             events.append(window.state())
             window.tk.call(window.protocol("WM_DELETE_WINDOW"))
 
@@ -221,7 +225,7 @@ def test_real_tk_launch_and_close_without_a_tray(monkeypatch, tmp_path):
             root.quit()
 
         window.render = render
-        root.after(4000, timeout)
+        startup_timeout = root.after(20000, timeout)
         return window
 
     def start(self):
