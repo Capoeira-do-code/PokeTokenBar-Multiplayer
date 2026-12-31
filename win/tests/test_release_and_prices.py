@@ -1,6 +1,8 @@
 import hashlib
 import io
 import json
+import os
+import time
 import tarfile
 from datetime import datetime, timedelta, timezone
 
@@ -41,6 +43,9 @@ def test_refresh_and_offline_cache(tmp_path):
     book.refresh(lambda: None, fetch=lambda: DATA)
     assert book.rates and book.date
     old = book.rates
+    assert book.path.read_bytes() == DATA
+    ahead = time.time() + 1
+    os.utime(book.path, (ahead, ahead))
     offline = PriceBook(tmp_path)
     offline.refresh(lambda: None, fetch=lambda: pytest.fail("fresh cache should be enough"))
     assert not offline.offline and offline.rates == old

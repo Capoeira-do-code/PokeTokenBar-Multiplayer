@@ -118,9 +118,13 @@ class PriceBook:
             if self.date is None and self.path.is_file():
                 try:
                     stat = self.path.stat()
-                    if stat.st_mtime <= now and stat.st_size <= LIMIT:
+                    if stat.st_size <= LIMIT:
                         self.rates = parse_prices(self.path.read_bytes())
-                        self.date = datetime.fromtimestamp(stat.st_mtime)
+                        # On Windows the filesystem clock can lead time.time()
+                        # by a tick. Preserve the offline data even after a
+                        # clock reset, but refresh large discrepancies.
+                        self.date = datetime.fromtimestamp(min(stat.st_mtime, now))
+                        force = force or stat.st_mtime > now + 60
                         notify()
                 except (OSError, ValueError, TypeError):
                     pass
