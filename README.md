@@ -3,97 +3,78 @@
 </p>
 <h1 align="center">PokeTokenBar Multiplayer</h1>
 <p align="center">
-  <strong>Mientras programas, tu Pokémon crece.</strong><br>
-  Consulta el consumo de tus herramientas de IA, completa la Pokédex e intercambia con amigos desde Mac, Windows o Linux.
+  <strong>Hatch a Pokémon while you code.</strong><br>
+  Track AI coding usage, grow your collection and trade with friends on macOS, Windows and Linux.
 </p>
 <p align="center">
-  <a href="#instalación"><strong>Instalar</strong></a> ·
-  <a href="#intercambio">Intercambiar</a> ·
-  <a href="#tu-partida-en-otro-equipo">Llevarme mi partida</a> ·
-  <a href="docs/inicio.md">Guía de inicio</a> ·
-  <a href="docs/README.en.md">English</a>
+  <a href="#installation"><strong>Install</strong></a> ·
+  <a href="docs/trading.md">Trade walkthrough</a> ·
+  <a href="#take-your-save-with-you">Move your save</a> ·
+  <a href="docs/README.en.md">Build and test</a> ·
+  <a href="docs/README.es.md">Español</a>
 </p>
-
 <p align="center">
-  Edición Multiplayer hecha por <a href="https://github.com/Capoeira-do-code"><strong>Capoeira do code</strong></a><br>
-  Basada en el proyecto original <a href="https://github.com/chattymin/PokeTokenBar">PokeTokenBar de chattymin</a>
+  Multiplayer edition by <a href="https://github.com/Capoeira-do-code"><strong>Capoeira do code</strong></a><br>
+  Based on the original <a href="https://github.com/chattymin/PokeTokenBar">PokeTokenBar by chattymin</a>
 </p>
 
 <table>
   <tr>
-    <td width="33%" align="center"><img src="docs/screenshots/macos.png" alt="Panel de macOS con el progreso del huevo, la actividad y los límites"></td>
-    <td width="67%" align="center"><img src="docs/screenshots/desktop.png" alt="Panel de Windows y Linux con el consumo de los últimos siete días y el saldo de la partida"></td>
+    <td width="36%" align="center"><img src="docs/screenshots/macos-en.png" alt="Mac menu bar showing a nearly hatched egg, Codex token breakdown and usage limits"></td>
+    <td width="64%" align="center"><img src="docs/screenshots/desktop-en.png" alt="Desktop dashboard showing egg progress, daily usage, estimated cost and personal budget"></td>
   </tr>
   <tr>
-    <td align="center"><strong>macOS</strong><br>Barra de menús</td>
-    <td align="center"><strong>Windows y Linux</strong><br>Aplicación de escritorio</td>
+    <td align="center"><strong>macOS</strong><br>Menu bar</td>
+    <td align="center"><strong>Windows and Linux</strong><br>Desktop app</td>
   </tr>
 </table>
 
-## De tu primera sesión a tu primera captura
+## From your first session to your first hatch
 
-Empiezas con un huevo. Abre Codex o Claude Code en tu ordenador, trabaja como siempre y pulsa **Actualizar** en PokeTokenBar. La app lee los registros locales y convierte la actividad nueva en progreso. Cuando el huevo eclosiona, puedes seguir la evolución de tu compañero y descubrir qué especie te tocará después.
+Start with an egg. Use Codex or Claude Code on your computer, then refresh PokeTokenBar. The app reads your local session logs and turns new activity into progress. Once your egg hatches, you can level up your companion, discover its evolutions and fill your Pokédex.
 
-| En la app | Qué puedes hacer |
+| Open | What you can do |
 | --- | --- |
-| **Inicio** | Consulta los tokens de hoy, la semana y el mes. Filtra por herramienta y revisa el coste estimado y los límites disponibles. |
-| **Colección** | Explora tu Pokédex, consulta el historial de capturas y descubre las variantes que has conseguido. |
-| **Tienda y Bolsa** | Gasta fichas en huevos y objetos. Usa Caramelos Raros para acelerar el crecimiento y mentas para cambiar la naturaleza. |
-| **Intercambio** | Ofrece Pokémon, objetos o fichas a otro entrenador. Los dos revisáis el resultado antes de confirmarlo. |
-| **Partidas y Dispositivos** | Guarda una copia, cambia de plataforma o sincroniza tu progreso entre tus propios equipos. |
+| **Home** | Check today’s usage, compare the past week and month, filter by tool and see estimated costs and available limits. |
+| **Collection** | Browse your Pokédex, revisit past catches and look for shiny variants. |
+| **Shop and Bag** | Spend game tokens on eggs and items. Use Rare Candies to gain experience or a Mint to change a Pokémon’s nature. |
+| **Trade** | Exchange Pokémon, items and game tokens. Each trainer reviews the deal before it goes through. |
+| **Saves and devices** | Back up a save, move to another platform or sync the same trainer across your computers. |
 
-Las fichas pertenecen a la partida. Gastarlas o regalarlas deja intactos tu saldo de API, tu suscripción y tus límites de uso. Los costes que ves en el panel son orientativos.
+**Game tokens** belong to your save. Spending or trading them leaves your API balance, subscription and usage limits untouched. Cost estimates use API pricing and can differ from your bill.
 
-<details>
-<summary><strong>Ver la colección, la tienda y la bolsa en macOS</strong></summary>
+[Shop](docs/screenshots/shop-en.png) · [Pokédex](docs/screenshots/grid.png) · [Bag](docs/screenshots/bag.png) · [Collection](docs/screenshots/collection.png)
 
-| Pokédex | Tienda | Bolsa |
-| :---: | :---: | :---: |
-| ![Cuadrícula de la Pokédex](docs/screenshots/grid.png) | ![Objetos y precios en la tienda](docs/screenshots/shop.png) | ![Inventario de la bolsa](docs/screenshots/bag.png) |
+## Trade with a friend
 
-[Ver el modo claro](docs/screenshots/day.png) · [Ver la colección](docs/screenshots/collection.png) · [Ver los créditos](docs/screenshots/credits.png)
+**One code connects both trainers.** Open **Trade** on each computer. You can use different operating systems.
 
-</details>
+| Hosting a trade | Joining a trade |
+| :--- | :--- |
+| Leave **Internet** selected. Click **Generate code**, then **Copy code**. Send it privately and keep the window open. | Copy the whole invitation, including `PTB1-`. Under **I have a code**, click **Paste** and then **Join**. |
+| ![Alex can copy a one-use invitation to send to Mira](docs/screenshots/trade-demo/03-share.png) | ![Mira has pasted the invitation and can click Join](docs/screenshots/trade-demo/04-join.png) |
 
-## Intercambio
-
-**Un solo código para los dos.** Abrid **Intercambio** en ambos equipos. Podéis usar plataformas diferentes.
-
-| Si creas la sesión | Si recibes el código |
-| --- | --- |
-| Deja **Internet** seleccionado y pulsa **Generar código**. Cuando esté listo, pulsa **Copiar código**, envíalo por privado y deja la ventana abierta. | Copia el código completo, incluido `PTB1-`. En **Tengo un código**, pulsa **Pegar** y después **Unirme**. |
+In this demo, **Alex offers Pikachu, one Rare Candy and 250 game tokens. Mira offers Eevee and one Mint.** Both trainers see each change as it happens.
 
 <p align="center">
-  <img src="docs/screenshots/trade.png" width="620" alt="Intercambio en macOS con las opciones de pegar un código recibido o generar uno nuevo">
+  <a href="docs/trading.md#3-choose-what-to-give"><img src="docs/screenshots/trade-demo/05-offer.png" width="680" alt="Alex’s trade window with Pikachu selected on the left, Eevee highlighted on the right and both offers below"></a>
 </p>
 
-1. Elegid qué queréis entregar. Los dos podéis ver los cambios en directo.
-2. Pulsad **Estoy listo** y revisad **Entregas** y **Recibes**. Si alguien modifica la oferta, ambos tendréis que volver a marcaros como listos.
-3. Pulsad **Confirmar intercambio** en los dos equipos. La operación queda guardada en el historial.
+1. Choose what to give and click **I’m ready**.
+2. Check **You give** and **You receive**. If the offer changes, both trainers need to mark themselves ready again.
+3. Click **Confirm trade** on both computers. Check **Trade History** for the receipt.
 
-El código es de un solo uso y caduca a los diez minutos. La sesión por Internet usa un túnel temporal de Cloudflare. No hace falta crear una cuenta ni abrir puertos. Si compartís red, podéis elegir **Solo red local** antes de generar el código.
+**[Follow Alex and Mira through all 11 screenshots →](docs/trading.md)**
 
-[Crear el código](docs/screenshots/trade-create.png) · [Compartirlo](docs/screenshots/trade-share.png) · [Ver Windows y Linux](docs/screenshots/desktop-trade.png) · [Resolver problemas de conexión](docs/inicio.md#si-no-se-conecta)
+The invitation works once and expires in ten minutes. Internet trades use a temporary Cloudflare tunnel. You don’t need an account or port forwarding. On a shared network you can choose **Local only** before generating the code.
 
-## Tu partida en otro equipo
+## Installation
 
-| Quieres… | Usa… | Cómo funciona |
-| --- | --- | --- |
-| Cambiar de ordenador | **Partidas** · `.ptbsave` | Exporta en el equipo de origen e importa en el otro. Revisa la vista previa y guarda una copia antes de reemplazar la partida de destino. |
-| Jugar con el mismo perfil en dos equipos | **Dispositivos** · `PTBSYNC1` | Empieza con la misma partida en ambos. Vincúlalos con el código de sincronización, revisa los cambios y aprueba en los dos. |
-| Dar algo a otra persona | **Intercambio** · `PTB1` | Cada persona conserva su propia partida. Compartid únicamente el código de intercambio. |
-
-Tras la primera vinculación por red local puedes sincronizar equipos de confianza sin volver a pegar el código. La sincronización automática local es opcional. Por Internet siempre se genera un código nuevo.
-
-Las escalas de crecimiento varían según el cliente. Si ambos equipos tienen un huevo, la sincronización conserva la incubación local. Para trasladar el progreso del huevo usa el archivo de partida. Guarda una copia nativa de Mac para conservar detalles exclusivos como las formas, los perfiles de combate y las plegarias.
-
-## Instalación
-
-Puedes [descargar el código fuente](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/archive/refs/heads/main.zip) y seguir las instrucciones de tu sistema. Si tienes acceso a [GitHub Actions](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/actions/workflows/ci.yml), también puedes descargar los paquetes de una ejecución correcta en **Artifacts**.
+[Download the source](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/archive/refs/heads/main.zip) and follow the steps for your system. For packaged builds, sign in to GitHub, open a successful [GitHub Actions run](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/actions/workflows/ci.yml) and look under **Artifacts**.
 
 ### macOS
 
-En macOS 14 o posterior, con Xcode y Swift 6, abre una terminal en la carpeta del proyecto y ejecuta lo siguiente.
+Use macOS 14 or later. To build from source, install Xcode with Swift 6 and run these commands from the project folder.
 
 ```sh
 cd mac
@@ -101,15 +82,15 @@ cd mac
 open build/PokeTokenBar.app
 ```
 
-Busca el icono junto al reloj. La app es universal para Apple silicon e Intel. Para abrirla al iniciar sesión, copia `PokeTokenBar.app` a **Aplicaciones** y activa la opción en **Ajustes**.
+Look for the icon in the menu bar. The app supports Apple silicon and Intel. To launch at login, copy `PokeTokenBar.app` to **Applications** and enable the option in **Settings**.
 
 ### Windows
 
-Abre `PokeTokenBar.exe` si ya tienes el ejecutable. Desde el código fuente, instala Python 3.11 o posterior con Tcl/Tk y haz doble clic en [`win/Iniciar.cmd`](win/Iniciar.cmd). El primer inicio instala las dependencias en la carpeta de la aplicación.
+Open `PokeTokenBar.exe` from the Windows build. To run from source, install Python 3.11 or later with Tcl/Tk and double-click [`win/Iniciar.cmd`](win/Iniciar.cmd). The first launch installs dependencies in the app folder.
 
 ### Linux
 
-Usa un escritorio X11 o XWayland y Python 3.11 o posterior. En Debian o Ubuntu puedes preparar e iniciar el cliente desde la carpeta del proyecto con estos comandos.
+Extract the Linux x86_64 build and run `./PokeTokenBar`. To run from source, use an X11 or XWayland desktop and Python 3.11 or later. On Debian or Ubuntu, start in the project folder and run the following.
 
 ```sh
 sudo apt install python3-tk python3-venv
@@ -117,34 +98,44 @@ cd win
 python3 start.py
 ```
 
-Si has descargado el paquete de Linux x86_64, extráelo y ejecuta `./PokeTokenBar`.
+## Take your save with you
 
-## Herramientas compatibles
-
-- **Los tres sistemas** leen sesiones locales de Claude Code y Codex. Las conversaciones de la web de ChatGPT no se importan automáticamente.
-- **macOS** también admite Gemini, Antigravity, OpenCode, Hermes Agent, Cursor, Grok, Copilot, Kiro, Pi, omp, omo, Aside, Kimi Code y Devin. La base [v2.5.8](https://github.com/chattymin/PokeTokenBar/releases/tag/v2.5.8) incluye historial de actividad, filtros de proveedores y dificultad ajustable.
-
-Las métricas disponibles dependen del proveedor y del tipo de sesión. En Mac, haz clic derecho en un total para copiar la cifra exacta. En Windows y Linux, pasa el puntero por las barras del gráfico para consultar cada día.
-
-## Privacidad y conexión
-
-La actividad se lee en tu equipo. El archivo portátil incluye identificadores, nombres de entrenador y dispositivo, historial y datos de la partida. No incluye tus conversaciones, credenciales ni archivos de código. Durante un intercambio, la otra persona puede ver tu nombre de entrenador, colección, objetos y saldo del juego.
-
-La app puede conectarse a PokéAPI para cargar datos e imágenes, a GitHub para consultar actualizaciones y a los proveedores según las opciones activadas. Para alojar una sesión por Internet, en equipos compatibles descarga y verifica `cloudflared` si hace falta. Unirse a una sesión o jugar por red local funciona sin esa descarga. [Compatibilidad y límites de conexión](docs/inicio.md#si-no-se-conecta).
-
-## Créditos
-
-**Edición Multiplayer hecha por [Capoeira do code](https://github.com/Capoeira-do-code).** Encontrarás estos enlaces en **Ajustes → Créditos** tanto en [Mac](docs/screenshots/credits.png) como en [Windows y Linux](docs/screenshots/desktop-credits.png).
-
-| Proyecto | Autoría | Base de esta edición |
+| Goal | Use | How it works |
 | --- | --- | --- |
-| [PokeTokenBar · proyecto original](https://github.com/chattymin/PokeTokenBar) | chattymin y colaboradores | [v2.5.8 · `b64f3ed`](https://github.com/chattymin/PokeTokenBar/commit/b64f3ed49cf6ca857b029699c906d96fdaaf7c89) |
+| Switch computers | **Saves** or **Save transfer** · `.ptbsave` | Export on the first computer, import on the second and review the preview. Back up the destination save before replacing it. |
+| Keep one trainer on two devices | **Devices & Sync** · `PTBSYNC1` | Start with the same save on both devices. Pair them, review changes and approve on both. |
+| Give something to a friend | **Trade** · `PTB1` | Keep separate trainers and share only the one-use trade code. |
+
+After the first local pairing, trusted devices can sync again on the same network. Automatic local sync is optional. Internet sync requires a new code each time.
+
+The clients use different growth thresholds. If both devices have eggs, sync keeps local incubation progress. To move the egg and its progress, transfer the save file. Keep a native Mac backup for details outside the shared format, including forms, battle profiles and egg prayers.
+
+## Supported tools
+
+- **All platforms** read local Claude Code and Codex sessions. Web conversations in ChatGPT aren’t imported automatically.
+- **macOS** also supports Gemini, Antigravity, OpenCode, Hermes Agent, Cursor, Grok, Copilot, Kiro, Pi, omp, omo, Aside, Kimi Code and Devin. The Mac app includes activity history, provider filters and adjustable difficulty.
+
+Available metrics depend on the provider. On Mac, right-click a total to copy its exact count. On Windows and Linux, hover over a bar in the chart for that day’s usage.
+
+## Privacy and connections
+
+The app reads usage on your computer. Portable saves include trainer and device names, identifiers, history and game data. They exclude conversations, credentials and source files. During a trade, the other trainer can see your trainer name, collection, items and game balance.
+
+PokeTokenBar can contact PokéAPI for data and images, GitHub for updates and providers for enabled integrations. On supported systems, hosting an Internet session downloads and verifies `cloudflared` if needed. Joining and local trades work without that download. [Hosting requirements](docs/README.en.md#internet-hosting) · [Connection help](docs/trading.md#if-you-cant-connect)
+
+## Credits
+
+**Multiplayer edition by [Capoeira do code](https://github.com/Capoeira-do-code).** Find the project links in **Settings → Credits** on [macOS](docs/screenshots/credits.png) and [Windows and Linux](docs/screenshots/desktop-credits-en.png).
+
+| Project | Created by | Base version |
+| --- | --- | --- |
+| [PokeTokenBar · original project](https://github.com/chattymin/PokeTokenBar) | chattymin and contributors | [v2.5.8 · `b64f3ed`](https://github.com/chattymin/PokeTokenBar/commit/b64f3ed49cf6ca857b029699c906d96fdaaf7c89) |
 | [PokeTokenBar for Windows](https://github.com/NMHK-134711/PokeTokenBar-for-Windows) | NMHK-134711 | [v0.2.0 · `3b528af`](https://github.com/NMHK-134711/PokeTokenBar-for-Windows/commit/3b528af474e2fc0984ca7222fc5c834e6917e155) |
 
-[Datos e imágenes de PokéAPI](https://pokeapi.co/) · [Licencia de Multiplayer](LICENSE) · [Licencia de macOS](mac/LICENSE) · [Licencia de Windows](win/LICENSE)
+[PokéAPI data and images](https://pokeapi.co/) · [Multiplayer license](LICENSE) · [macOS license](mac/LICENSE) · [Windows license](win/LICENSE)
 
-Proyecto de fans independiente, sin afiliación con Nintendo, Game Freak, Creatures ni The Pokémon Company. Las marcas e imágenes de Pokémon pertenecen a sus titulares. Las capturas usan partidas de ejemplo. El cliente de Windows y Linux se capturó en un Mac con Tk.
+This independent fan project has no affiliation with Nintendo, Game Freak, Creatures or The Pokémon Company. Pokémon names and images belong to their respective owners. Screenshots use sample saves. The Windows and Linux client was captured on a Mac using Tk.
 
 ---
 
-[Compilación y pruebas](docs/README.en.md#verify-the-clients) · [Formato de partida](docs/portable-save.md) · [Protocolo de intercambio](docs/trade-protocol-v1.md) · [Sincronización](docs/sync-protocol-v1.md)
+[Build and test](docs/README.en.md) · [Portable saves](docs/portable-save.md) · [Trade protocol](docs/trade-protocol-v1.md) · [Device sync](docs/sync-protocol-v1.md)

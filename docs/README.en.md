@@ -1,22 +1,22 @@
-# PokeTokenBar Multiplayer
+# Build and test PokeTokenBar Multiplayer
 
 Multiplayer edition by [Capoeira do code](https://github.com/Capoeira-do-code), based on [PokeTokenBar by chattymin](https://github.com/chattymin/PokeTokenBar) and the [Windows port by NMHK-134711](https://github.com/NMHK-134711/PokeTokenBar-for-Windows). See **Settings → Credits** in either client.
 
 Track local coding usage, grow a companion, manage a collection and trade with other trainers. The native SwiftUI menu-bar app and the Python desktop client share a portable save format and a multiplayer protocol.
 
-[Español](../README.md) · [Getting started in Spanish](inicio.md) · [Build from source](#run-from-source) · [Test the clients](#verify-the-clients)
+[Overview](../README.md) · [Trade walkthrough](trading.md) · [Español](README.es.md) · [Getting started in Spanish](inicio.md) · [Build from source](#run-from-source) · [Test the clients](#verify-the-clients)
 
 <table>
 <tr>
-<td width="31%"><img src="screenshots/macos.png" alt="Mac menu-bar dashboard with incubation progress, token mix and usage limits"></td>
-<td width="69%"><img src="screenshots/desktop.png" alt="Windows and Linux desktop dashboard with seven days of activity and personal budgets"></td>
+<td width="31%"><img src="screenshots/macos-en.png" alt="Mac menu-bar dashboard with incubation progress, token mix and usage limits"></td>
+<td width="69%"><img src="screenshots/desktop-en.png" alt="Windows and Linux desktop dashboard with seven days of activity and personal budgets"></td>
 </tr>
 <tr><td align="center">macOS</td><td align="center">Windows and Linux</td></tr>
 </table>
 
 The screenshots use sample data. The desktop client was captured on a Mac using Tk. Fonts and window controls vary by platform.
 
-Click the person icon by your companion on macOS to open your trainer card. Right-click a daily, weekly or monthly total to copy the exact token count. The provider selector changes the breakdown and limits while keeping overall usage visible. On the Windows and Linux dashboard, hover over a day in the chart for exact usage. See the [light appearance](screenshots/day.png), [shop](screenshots/shop.png), [bag](screenshots/bag.png), [collection](screenshots/collection.png) and trade screens for [macOS](screenshots/trade.png) and [Windows or Linux](screenshots/desktop-trade.png).
+Click the person icon by your companion on macOS to open your trainer card. Right-click a daily, weekly or monthly total to copy the exact token count. The provider selector changes the breakdown and limits while keeping overall usage visible. On the Windows and Linux dashboard, hover over a day in the chart for exact usage. See the [light appearance](screenshots/day.png), [shop](screenshots/shop-en.png), [bag](screenshots/bag.png), [collection](screenshots/collection.png) and trade screens for [macOS](screenshots/trade.png) and [Windows or Linux](screenshots/trade-demo/01-start.png).
 
 ## What can I track?
 

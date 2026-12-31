@@ -13,7 +13,7 @@ Las capturas del cliente de Windows y Linux se hicieron con Tk en un Mac. Los ti
 
 ## Abrir la aplicación
 
-- **Mac** · Abre `mac/build/PokeTokenBar.app` y pulsa el icono junto al reloj. Para iniciar la app automáticamente al entrar en macOS, usa la instalación en Aplicaciones que se describe en el [README](../README.md#macos).
+- **Mac** · Abre `mac/build/PokeTokenBar.app` y pulsa el icono junto al reloj. Para iniciar la app automáticamente al entrar en macOS, usa la instalación en Aplicaciones que se describe en el [README](README.es.md#macos).
 - **Windows** · Abre `PokeTokenBar.exe`. Cerrar la ventana la deja en la bandeja del sistema cuando el icono está disponible. El menú del icono permite volver a abrirla o salir.
 - **Linux** · Extrae el archivo de Linux y ejecuta `./PokeTokenBar` en un escritorio X11 o XWayland. Cerrar la ventana termina la aplicación. Minimízala para mantenerla activa.
 
@@ -54,7 +54,7 @@ No hace falta abrir puertos ni crear una cuenta. La primera conexión puede tard
 
 El botón copia el código completo aunque solo veas una parte en pantalla. El código dura diez minutos y sirve una sola vez. Si caduca, genera otro. Los códigos de sincronización `PTBSYNC1` solo sirven para vincular dispositivos.
 
-[Ver cómo crear el código](screenshots/trade-create.png) · [Ver cómo compartirlo](screenshots/trade-share.png)
+[Ver cómo crear el código](screenshots/trade-create.png) · [Ver cómo compartirlo](screenshots/trade-share.png) · [Seguir el intercambio de Alex y Mira en 11 capturas](trading.md)
 
 Una vez conectados, ambos veréis las colecciones, los objetos y los saldos del juego.
 
@@ -70,4 +70,4 @@ Una vez conectados, ambos veréis las colecciones, los objetos y los saldos del 
 - Si Cloudflare limita temporalmente las conexiones nuevas, espera antes de generar otro código. Si los dos estáis en la misma red, puedes elegir **Solo red local**.
 - Al generar un código por Internet se abre una conexión temporal a través de Cloudflare. Si la red la bloquea, prueba otra conexión. En Mac, Windows x64 y Linux x64 o ARM64, la app descarga y verifica `cloudflared` si hace falta. En otras arquitecturas puede ser necesario instalarlo en el PATH para crear el código. Para unirte o usar la red local no necesitas esa descarga.
 
-Las [instrucciones de compilación](../README.md#instalación) explican cómo generar cada aplicación a partir del código fuente.
+Las [instrucciones de compilación](README.es.md#instalación) explican cómo generar cada aplicación a partir del código fuente.
