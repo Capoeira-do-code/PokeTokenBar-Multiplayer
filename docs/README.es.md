@@ -55,6 +55,14 @@ Las fichas pertenecen a la partida. Gastarlas o regalarlas deja intactos tu sald
 
 </details>
 
+## Coste estimado
+
+Pulsa la **ⓘ** junto a **Coste estimado** en Inicio. Selecciona un periodo y consulta la suma en dólares, los modelos utilizados y la parte que representa cada uno. En Mac, despliega **Desglose de tokens** para ver la entrada, la salida y la caché. En Windows y Linux puedes elegir también **Total** para consultar todo el historial local de la herramienta seleccionada.
+
+La app descarga el [catálogo de Models.dev](https://models.dev/) una vez al día y permite actualizarlo manualmente. El cálculo se realiza en tu equipo. Sin conexión se conservan las últimas tarifas válidas o las incluidas en la app. El Mac da prioridad al coste registrado por la herramienta cuando existe. Cuando falta un precio o el registro está incompleto, el total puede ser parcial.
+
+El uso de Codex se valora a precios equivalentes de API. La app no importa el historial web de ChatGPT ni la factura de tu suscripción.
+
 ## Intercambio
 
 **Un solo código para los dos.** Abrid **Intercambio** en ambos equipos. Podéis usar plataformas diferentes.
@@ -95,7 +103,13 @@ Las escalas de crecimiento varían según el cliente. Si ambos equipos tienen un
 
 ## Instalación
 
-Puedes [descargar el código fuente](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/archive/refs/heads/main.zip) y seguir las instrucciones de tu sistema. Si tienes acceso a [GitHub Actions](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/actions/workflows/ci.yml), también puedes descargar los paquetes de una ejecución correcta en **Artifacts**.
+Descarga la [última versión estable](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/releases/latest) para tu equipo. En Mac, descomprime el ZIP y copia la app a Aplicaciones. En Windows x64, guarda el ejecutable en una carpeta con permisos de escritura. En Linux x86_64, extrae el archivo antes de abrirlo.
+
+### Actualizaciones desde la app
+
+A partir de la **v2.6.0**, las aplicaciones empaquetadas buscan versiones estables en GitHub. Desde **Ajustes** puedes desactivar la búsqueda automática o comprobar si hay novedades. Pulsa **Descargar** y espera a que se verifique el archivo. Termina los intercambios o sincronizaciones activos y elige **Instalar y reiniciar**. La partida se guarda por separado.
+
+Si usas una versión anterior, instala primero el paquete nuevo. Al ejecutar desde el código fuente, la app enlaza con la descarga y conserva tus cambios. Para compilarla, [descarga el código fuente](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/archive/refs/heads/main.zip) y sigue estos pasos.
 
 ### macOS
 

@@ -213,7 +213,7 @@ Only species you already own can be pinned.
 | Agent | Logs | Cost | Limits |
 |---|---|---|---|
 | **Claude Code** | `~/.claude/projects/**/*.jsonl` | list price per model | your own budgets |
-| **Codex** | `~/.codex/sessions/**/*.jsonl` | not estimated | **official**, from the log |
+| **Codex** | `~/.codex/sessions/**/*.jsonl` | estimated by model | **official**, from the log |
 
 Whichever agents are present are detected automatically. With two or more, chips
 on the Home tab switch between each agent and a combined view; the companion is
@@ -223,8 +223,9 @@ it.
 Codex records its own rate-limit utilisation (`rate_limits.primary` /
 `secondary`, with reset timestamps) in its session log, so for Codex the app
 shows the **real** 5-hour and weekly percentages rather than a budget you set.
-It does not record per-model prices, so Codex tokens are counted but not costed
-— an honest blank instead of a guess.
+Open **Estimated cost ⓘ** on Home for the per-model breakdown. The client
+uses the model ID in local Codex sessions, including cache hits. ChatGPT web
+messages and subscription charges are outside the scope of this estimate.
 
 ## Where the numbers come from
 
@@ -239,11 +240,10 @@ external CLI, no account access, nothing uploaded.
   (18% high on the log tested here). Differencing reproduces the session's own
   final total exactly. `cached_input_tokens` is already inside `input_tokens`,
   so it is not added twice.
-- **Cost** is computed at public list prices per model, with cache writes billed
-  at 1.25× input for the 5-minute TTL and 2× for the 1-hour TTL, and cache reads
-  at 0.1×. The logs record the two TTLs separately, so this is exact rather than
-  estimated. On a subscription plan, treat it as "what this would have cost on
-  the API".
+- **Cost** uses a daily [Models.dev](https://models.dev/) catalog downloaded
+  without uploading usage. Each request is priced before aggregation, including
+  context tiers when available. Missing rates or incomplete data can produce a
+  partial total. The last valid catalog and built-in rates work offline.
 - **5-hour blocks** are derived from the log timestamps by default: a block
   opens on the hour of its first message and runs five hours; a gap of five
   hours also opens a new one. That mirrors the real limit, which starts its
@@ -265,6 +265,10 @@ differently, and an undocumented endpoint is a fragile thing to depend on — so
 the 5-hour and weekly meters run against **budgets you set yourself** in
 Settings (defaults: 120M per window, 2B per week). Filling one still earns a
 Rare Candy. Nothing here ever reads your credentials.
+
+## Updates
+
+The [packaged apps](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/releases/latest) check for stable releases on startup and every six hours. **Settings** lets you disable checks, check now or download a new version. The app checks the GitHub digest and runs the new executable with a temporary save before enabling **Install and restart**. Running from Python leaves your source files in place.
 
 ## Tuning
 

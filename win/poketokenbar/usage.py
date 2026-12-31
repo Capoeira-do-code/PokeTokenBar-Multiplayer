@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .entry import Entry, rates
+from .pricing import estimate
 from .providers import CLAUDE_PROJECTS, Limit, Source, all_sources
 
 __all__ = [
@@ -42,6 +43,40 @@ class Block:
         return self.start <= now < self.end
 
 
+@dataclass(slots=True)
+class ModelTotal:
+    tokens: int = 0
+    cost: float = 0
+    known: bool = False
+    unknown: bool = False
+    inp: int = 0
+    out: int = 0
+    read: int = 0
+    write: int = 0
+
+    def add(self, entry):
+        self.tokens += entry.total
+        self.cost += entry.cost
+        self.known |= bool(entry.priced or entry.cost > 0)
+        self.unknown |= not entry.priced and not entry.cost
+        self.inp += entry.inp
+        self.out += entry.out
+        self.read += entry.cache_r
+        self.write += entry.cache_w5 + entry.cache_w1h
+
+
+@dataclass(slots=True)
+class CostReport(ModelTotal):
+    models: dict[tuple[str, str], ModelTotal] = field(default_factory=dict)
+
+    def record(self, entry):
+        self.add(entry)
+        key = (entry.provider, entry.model)
+        if key not in self.models:
+            self.models[key] = ModelTotal()
+        self.models[key].add(entry)
+
+
 class UsageReader:
     """Scans every available agent's logs, re-reading only files that changed."""
 
@@ -49,6 +84,8 @@ class UsageReader:
         self.sources = sources if sources is not None else all_sources()
         self._cache: dict[str, tuple[float, int, list[tuple[tuple, Entry]]]] = {}
         self.entries: list[Entry] = []
+        self.prices = {}
+        self._applied = None
 
     # ---- scanning ---------------------------------------------------
 
@@ -89,9 +126,14 @@ class UsageReader:
             if key in seen:
                 continue
             seen.add(key)
+            if self._applied is not self.prices or entry.priced is None:
+                amount = estimate(entry, self.prices)
+                entry.priced = amount is not None
+                entry.cost = amount or 0
             entries.append(entry)
 
         entries.sort(key=lambda e: e.ts)
+        self._applied = self.prices
         self.entries = entries
 
     def limits(self, provider: str) -> tuple[Limit | None, Limit | None]:
@@ -109,6 +151,18 @@ class UsageReader:
 
     def _since(self, since: datetime, provider: str | None) -> list[Entry]:
         return [e for e in self._scope(provider) if e.ts >= since]
+
+    def reports(self, provider, now, week_start):
+        starts = {"today": now.astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc),
+                  "week": week_start, "month": now - timedelta(days=30), "lifetime": None}
+        reports = {key: CostReport() for key in starts}
+        for entry in self._scope(provider):
+            if entry.total <= 0:
+                continue
+            for key, start in starts.items():
+                if start is None or entry.ts >= start:
+                    reports[key].record(entry)
+        return reports
 
     def today(self, provider: str | None = None) -> tuple[int, float]:
         """Tokens and cost since local midnight."""
@@ -134,8 +188,8 @@ class UsageReader:
 
     def cost_is_priced(self, provider: str | None = None) -> bool:
         scope = self._scope(provider)
-        return not scope or all(rates(entry.model, entry.ts) is not None
-                                or entry.cost > 0 for entry in scope)
+        return not scope or all(entry.priced if entry.priced is not None else
+                                rates(entry.model, entry.ts) is not None or entry.cost > 0 for entry in scope)
 
     def blocks(self, anchor: datetime | None = None,
                provider: str | None = None) -> list[Block]:

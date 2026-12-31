@@ -505,3 +505,41 @@ def test_every_traded_item_has_a_visible_offline_fallback_icon():
         icon = _draw_item_icon(key, 24)
         assert icon.size == (24, 24)
         assert icon.getbbox() is not None
+
+
+def test_cost_info_and_periods_preserve_provider(window):
+    app = window.app
+    now = datetime.now(timezone.utc)
+    app.reader.entries = [Entry(now, "gpt-5.4", 100, 30, 0, 0, 10, 0.35, "codex", True)]
+    app.snapshot.providers = [("codex", "Codex")]
+    app.snapshot.scopes["codex"] = app._scope_stats("codex", None, now)
+    window._set_scope("codex")
+    window.info_button.invoke()
+    window.update()
+    assert window.cost_panel.winfo_ismapped()
+    assert not window.overview.winfo_ismapped()
+    window.cost_panel.buttons["month"].invoke()
+    window.update()
+    assert window.cost_panel.period == "month"
+    assert window._scope == "codex"
+    window.close_costs()
+    window.update()
+    assert window.overview.winfo_ismapped()
+
+
+def test_automatic_update_never_interrupts_active_trade(window, monkeypatch):
+    from poketokenbar.updater import Release
+    updater = window.app.updater
+    updater.release = Release("2.7.0", "test", 42, "a" * 64)
+    updater.state = "ready"
+    install = Mock()
+    monkeypatch.setattr(updater, "install", install)
+    monkeypatch.setattr(window.app.trade, "is_active", lambda: True)
+    window.render([])
+    window.update()
+    window.release_notice.invoke()
+    window.update()
+    window.update_button.invoke()
+    assert window._active_tab == 6
+    assert "intercambio" in window.update_status["text"]
+    install.assert_not_called()

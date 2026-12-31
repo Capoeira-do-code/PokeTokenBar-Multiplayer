@@ -156,6 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         syncController.configureSessionGuard { [weak tradeController] in
             !(tradeController?.isActive ?? false)
         }
+        updater.sessionBusy = { [weak tradeController, weak syncController] in
+            tradeController?.isActive == true || syncController?.isActive == true
+        }
         trade = tradeController
         sync = syncController
         tradeWindowRouter.open = { [weak self] in self?.openTradeWindow() }
@@ -337,6 +340,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 매 refresh 완료 훅 — companion 갱신 + 사탕 지급(한도가 신선한 시점). 지급을 여기 묶는 이유는
     /// UsageStore.onRefresh 주석 참조(observeStore 만으론 한도 변경이 companion 에 안 전달되는 케이스).
     private func onStoreRefreshed() {
+        Task { [weak self] in
+            await PriceRefresh.shared.refresh { await self?.store.refresh() }
+            if self?.store.updateNotificationsEnabled == true { await self?.updater.check(minInterval: 21600) }
+        }
         updateCompanion()
         companion.grantCandies(from: store.candyEligibleWindows, limitsReady: store.limitsReady)
         multiplayer.captureRefresh()

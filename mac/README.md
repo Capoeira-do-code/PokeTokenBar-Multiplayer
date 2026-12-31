@@ -72,7 +72,7 @@ path; Internet sync always needs a new code and never grants standing access.
 
 The [v2.5.8 project guide](https://github.com/chattymin/PokeTokenBar/blob/v2.5.8/README.md) describes the original usage readers, optional account integrations, menu bar, companion growth and collection. Use the build instructions here to install Multiplayer. The upstream release and Homebrew cask contain the original app.
 
-The app reads local activity logs. External requests can include species data from [PokéAPI](https://pokeapi.co), artwork, GitHub updates, provider status or account limits, depending on settings. Multiplayer sessions also communicate with your peer. Only share a code privately. The other trainer can see your trainer name, collection, game wallet and items.
+The app reads local activity logs. External requests can include species data from [PokéAPI](https://pokeapi.co), artwork, GitHub Releases, the Models.dev pricing catalog, provider status or account limits, depending on settings. Multiplayer sessions also communicate with your peer. Only share a code privately. The other trainer can see your trainer name, collection, game wallet and items.
 
 The v1 portable format carries shared fields. Keep native backups for individual battle profiles, forms and egg prayers. A local trade preserves these details for the Pokémon that stay in your collection.
 

@@ -7,7 +7,8 @@
   Track AI coding usage, grow your collection and trade with friends on macOS, Windows and Linux.
 </p>
 <p align="center">
-  <a href="#installation"><strong>Install</strong></a> ·
+  <a href="#installation"><strong>Download</strong></a> ·
+  <a href="#estimated-cost">Estimated cost</a> ·
   <a href="docs/trading.md">Trade walkthrough</a> ·
   <a href="#take-your-save-with-you">Move your save</a> ·
   <a href="docs/README.en.md">Build and test</a> ·
@@ -45,6 +46,14 @@ Start with an egg. Use Codex or Claude Code on your computer, then refresh PokeT
 
 [Shop](docs/screenshots/shop-en.png) · [Pokédex](docs/screenshots/grid.png) · [Bag](docs/screenshots/bag.png) · [Collection](docs/screenshots/collection.png)
 
+## Estimated cost
+
+Click the **ⓘ** beside **Estimated cost** on Home. Choose a period to see the total in USD and each model’s share. Check the tool, input, output, cache reads and writes for each model. On Mac, expand **Token breakdown**. On the desktop client, the report follows the selected tool and includes an **All time** view.
+
+The app downloads the [Models.dev price catalog](https://models.dev/) once a day. You can refresh prices manually. Calculations run locally and reuse the last valid rates offline, with built-in prices as a fallback. Prices apply to the selected activity at current rates. Where available, the Mac client uses costs recorded by the tool. Missing prices or incomplete token counts can produce a partial total.
+
+Codex activity is valued at the equivalent API price. The app does not import your ChatGPT web history or subscription bill. [OpenAI pricing](https://developers.openai.com/api/docs/pricing/) · [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing)
+
 ## Trade with a friend
 
 **One code connects both trainers.** Open **Trade** on each computer. You can use different operating systems.
@@ -70,7 +79,19 @@ The invitation works once and expires in ten minutes. Internet trades use a temp
 
 ## Installation
 
-[Download the source](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/archive/refs/heads/main.zip) and follow the steps for your system. For packaged builds, sign in to GitHub, open a successful [GitHub Actions run](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/actions/workflows/ci.yml) and look under **Artifacts**.
+Get the [latest stable release](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/releases/latest). Choose the file for your computer.
+
+| System | Download | First launch |
+| --- | --- | --- |
+| macOS 14+ · Apple silicon or Intel | [PokeTokenBar-macOS.zip](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/releases/latest/download/PokeTokenBar-macOS.zip) | Unzip, move the app to Applications and open it. Look in the menu bar. |
+| Windows x64 | [PokeTokenBar.exe](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/releases/latest/download/PokeTokenBar.exe) | Save the executable in a writable folder and open it. |
+| Linux x86_64 | [PokeTokenBar-Linux-x86_64.tar.gz](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/releases/latest/download/PokeTokenBar-Linux-x86_64.tar.gz) | Extract the archive and run `./PokeTokenBar` under X11 or XWayland. |
+
+### In-app updates
+
+Starting with **v2.6.0**, packaged apps check GitHub Releases automatically. You can turn this off or check manually in **Settings**. Select **Download**, then **Install and restart** after verification. Finish open trades and sync sessions first. Installation requires a writable app folder. The updater checks the platform, version, file size and GitHub's SHA-256 digest. It replaces the app and leaves your separate save folder in place.
+
+If you have an older version, install the new package once. Source runs link to the release without changing the checkout. To build it yourself, [download the source](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer/archive/refs/heads/main.zip) and follow the instructions below.
 
 ### macOS
 

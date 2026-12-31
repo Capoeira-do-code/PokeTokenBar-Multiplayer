@@ -49,7 +49,23 @@ enum LocalUsageReader {
         var total: Int { input + output + cacheWrite + cacheRead }
     }
 
-    struct Bucket {
+    struct Bucket: Sendable {
+        mutating func merge(_ other: Bucket) {
+            input += other.input
+            output += other.output
+            cacheWrite += other.cacheWrite
+            cacheRead += other.cacheRead
+            cost += other.cost
+            costCoverage.merge(other.costCoverage)
+        }
+        // Each request is priced exactly once before it enters either total.
+        mutating func add(_ entry: Entry, byModel: inout [String: Bucket]) {
+            guard entry.total > 0 else { return }
+            var part = Bucket()
+            part.add(entry)
+            merge(part)
+            byModel[entry.model, default: Bucket()].merge(part)
+        }
         var input = 0, output = 0, cacheWrite = 0, cacheRead = 0
         var cost = 0.0
         var costCoverage: CostCoverage = .empty
@@ -2018,21 +2034,27 @@ enum LocalUsageReader {
     static func daily(entries: [Entry], localDay: String, includeModels: Bool = false) -> DailyUsage? {
         var b = Bucket()
         var models: [String: Int]? = includeModels ? [:] : nil
+        var detail: [String: Bucket] = [:]
         for e in entries where e.localDay == localDay {
-            b.add(e)
+            b.add(e, byModel: &detail)
             if includeModels { models?[e.model, default: 0] += e.total }
         }
         guard b.total > 0 else { return nil }
-        return DailyUsage(date: localDay, inputTokens: b.input, outputTokens: b.output,
+        var result = DailyUsage(date: localDay, inputTokens: b.input, outputTokens: b.output,
                           cacheCreationTokens: b.cacheWrite, cacheReadTokens: b.cacheRead,
                           totalTokens: b.total, totalCost: b.cost, models: models, costCoverage: b.costCoverage)
+        result.modelCosts = detail
+        return result
     }
 
     /// 로컬 날짜 [start, end] (포함) 범위 합계 → PeriodUsage.
     static func period(entries: [Entry], periodKey: String, fromDay: String, toDay: String) -> PeriodUsage {
         var b = Bucket()
-        for e in entries where e.localDay >= fromDay && e.localDay <= toDay { b.add(e) }
-        return PeriodUsage(period: periodKey, totalTokens: b.total, totalCost: b.cost, costCoverage: b.costCoverage)
+        var detail: [String: Bucket] = [:]
+        for e in entries where e.localDay >= fromDay && e.localDay <= toDay { b.add(e, byModel: &detail) }
+        var result = PeriodUsage(period: periodKey, totalTokens: b.total, totalCost: b.cost, costCoverage: b.costCoverage)
+        result.modelCosts = detail
+        return result
     }
 
     /// Day-by-day totals for the **current month**, month start through `now`, in date order.

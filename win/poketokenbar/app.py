@@ -9,7 +9,7 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from PIL import Image
@@ -18,7 +18,9 @@ from .config_store import ConfigStore, ConfigWriteFailed
 from .game import Game, SaveUnreadable
 from .i18n import default_language, set_lang, t
 from .pokedata import Pokedex
-from .usage import (UsageReader, compact, parse_anchor,
+from .pricing import PriceBook
+from .updater import Updater
+from .usage import (UsageReader, CostReport, compact, parse_anchor,
                     parse_week_anchor, week_window)
 
 ALL = "all"          # scope key for the combined view
@@ -194,6 +196,7 @@ class Config:
     week_anchor: str = ""
     language: str = field(default_factory=default_language)
     show_cost: bool = True
+    check_updates: bool = True
     show_percent: bool = True
     floating_pet: bool = False
     pet_size: int = 96
@@ -272,6 +275,7 @@ class ScopeStats:
     # rather than a budget the user typed in.
     official: bool = False
     week_anchored: bool = False        # weekly figure resets, rather than rolls
+    reports: dict[str, CostReport] = field(default_factory=dict)
     priced: bool = True                # False when cost is not estimated
 
     def eta(self) -> str:
@@ -336,6 +340,7 @@ class App:
         set_lang(self.config.language)
 
         self.reader = UsageReader()
+        self.prices = PriceBook(self.dir)
         self.dex = Pokedex(self.dir / "cache")
         self.game = Game(self.dex, self.dir / "save.json")
         self.multiplayer = None
@@ -369,6 +374,7 @@ class App:
         self.ready = False
         self.error: str | None = None
         self.listeners: list = []
+        self.updater = Updater(self._notify)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -382,7 +388,24 @@ class App:
 
     # ---- lifecycle -------------------------------------------------
 
+    def _update_loop(self):
+        while not self._stop.is_set():
+            if self.config.check_updates and self.updater.supported:
+                self.updater.check(automatic=True)
+            self._stop.wait(6 * 3600)
+
+    def _price_loop(self):
+        while not self._stop.is_set():
+            self.prices.refresh(self.request_refresh)
+            self._stop.wait(3600)
+
+    def refresh_prices(self):
+        threading.Thread(target=self.prices.refresh, args=(self.request_refresh,),
+                         kwargs={"force": True}, daemon=True).start()
+
     def start(self) -> None:
+        threading.Thread(target=self._update_loop, name="poke-releases", daemon=True).start()
+        threading.Thread(target=self._price_loop, name="poke-prices", daemon=True).start()
         threading.Thread(target=self._sprite_loop, name="poke-assets", daemon=True).start()
         threading.Thread(target=self._loop, name="poke-refresh", daemon=True).start()
 
@@ -416,6 +439,7 @@ class App:
             self._wake.clear()
 
     def refresh(self) -> None:
+        self.reader.prices = self.prices.rates
         self.reader.refresh()
         anchor = parse_anchor(self.config.block_anchor)
         now = datetime.now(timezone.utc)
@@ -495,17 +519,17 @@ class App:
     def _scope_stats(self, provider: str | None, anchor, now) -> ScopeStats:
         r = self.reader
         st = ScopeStats()
-        st.today_tokens, st.today_cost = r.today(provider)
         week_at = parse_week_anchor(self.config.week_anchor)
         if week_at:
             start, st.week_ends = week_window(week_at, now)
-            st.week_tokens, st.week_cost = r.since(start, provider)
             st.week_anchored = True
         else:
-            st.week_tokens, st.week_cost = r.rolling(7, provider)
-        st.month_tokens, st.month_cost = r.rolling(30, provider)
-        st.lifetime_tokens, st.lifetime_cost = r.lifetime(provider)
-        st.priced = r.cost_is_priced(provider)
+            start = now - timedelta(days=7)
+        st.reports = r.reports(provider, now, start)
+        for period, report in st.reports.items():
+            setattr(st, period + "_tokens", report.tokens)
+            setattr(st, period + "_cost", report.cost)
+        st.priced = not st.reports["today"].unknown or st.reports["today"].known
 
         active = r.active_block(anchor, provider)
         if active:

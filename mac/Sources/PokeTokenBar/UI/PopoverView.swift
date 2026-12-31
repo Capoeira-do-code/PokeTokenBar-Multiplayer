@@ -61,6 +61,7 @@ final class PopoverNavigation {
     enum SettingsPage { case general, devices, saves, credits }
     var settingsPage = SettingsPage.general
     var showsTrainerCard = false
+    var showingCosts = false
 
     func openSettings(_ page: SettingsPage = .general) {
         settingsPage = page
@@ -95,6 +96,7 @@ final class PopoverNavigation {
         showSettings = false
         expandAdvancedOnOpen = false
         showingRecap = false
+        showingCosts = false
         tab = .home
     }
 
@@ -153,6 +155,8 @@ struct PopoverView: View {
                     .environment(store)
                     .environment(companion)
                     .environment(updater)
+            } else if nav.showingCosts {
+                CostDetails(store: store, l: l) { nav.showingCosts = false }
             } else if nav.showingRecap {
                 RecapScreen(store: store, companion: companion) { nav.showingRecap = false }
             } else {
@@ -167,7 +171,10 @@ struct PopoverView: View {
     private var updateBanner: some View {
         if let update = updater.available, store.updateNotificationsEnabled {
             VStack(alignment: .leading, spacing: 6) {
-                Text(l.updateAvailable(update.version, current: updater.currentRevisionLabel))
+                if let failure = updater.message(l) {
+                    Text(failure).foregroundStyle(.orange).font(.caption).fixedSize(horizontal: false, vertical: true)
+                }
+                Text(l.updateAvailable(update.version, current: "v" + updater.currentVersion))
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
@@ -178,7 +185,8 @@ struct PopoverView: View {
                     } else {
                         Button(l.skipThisVersion) { updater.skipCurrent() }
                             .buttonStyle(.borderless).controlSize(.small).foregroundStyle(.secondary)
-                        Button(l.updateButton) { updater.applyUpdate() }
+                        Button(updater.action(l)) { updater.applyUpdate() }
+                            .disabled(updater.checking || (busy && updater.downloaded != nil))
                             .buttonStyle(.borderedProminent).controlSize(.small)
                     }
                 }
@@ -307,9 +315,19 @@ struct PopoverView: View {
                     .contextMenu { copyCount(store.todayTotalTokens) }
                     Spacer(minLength: 0)
                     if store.showsCost {
-                        UsageCostText(cost: store.todayUsageCost, l: l)
-                            .font(.system(size: 20, weight: .medium, design: .rounded))
-                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
+                        Button { nav.showingCosts = true } label: {
+                            VStack(alignment: .trailing, spacing: 3) {
+                                HStack(spacing: 4) {
+                                    Text(l.estimatedCost).lineLimit(1).minimumScaleFactor(0.7)
+                                    Image(systemName: "info.circle").foregroundStyle(Color.accentColor)
+                                }.font(.caption).foregroundStyle(.secondary)
+                                UsageCostText(cost: store.todayUsageCost, l: l)
+                                    .font(.system(size: 20, weight: .medium, design: .rounded))
+                                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
+                            }.contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help(l.modelsUsed)
+                        .accessibilityLabel(l.estimatedCost + ", " + l.modelsUsed)
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 9)
             }

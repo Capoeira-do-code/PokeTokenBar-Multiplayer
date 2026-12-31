@@ -3,6 +3,7 @@ import Foundation
 // MARK: - ccusage daily
 
 struct DailyUsage: Decodable, Sendable {
+    var modelCosts: [String: LocalUsageReader.Bucket] = [:]
     var date: String
     var inputTokens: Int
     var outputTokens: Int
@@ -134,6 +135,7 @@ struct BlocksReport: Decodable, Sendable {
 // MARK: - ccusage weekly / monthly
 
 struct PeriodUsage: Decodable, Sendable {
+    var modelCosts: [String: LocalUsageReader.Bucket] = [:]
     /// 주 시작일("2026-05-31") 또는 월("2026-06")
     var period: String
     var totalTokens: Int
@@ -171,6 +173,9 @@ struct PeriodUsage: Decodable, Sendable {
         totalTokens = daily.reduce(0) { $0 + $1.totalTokens }
         totalCost = daily.reduce(0) { $0 + $1.totalCost }
         costCoverage = daily.reduce(into: .empty) { $0.merge($1.costCoverage) }
+        for day in daily {
+            for (name, value) in day.modelCosts { modelCosts[name, default: .init()].merge(value) }
+        }
     }
 
     private enum CodingKeys: String, CodingKey {

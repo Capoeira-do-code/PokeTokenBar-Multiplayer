@@ -164,7 +164,7 @@ class CodexSource(Source):
         except OSError:
             return out
         running = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
-        model = "gpt-5-codex"
+        model = ""  # Wait for the session to identify a model before estimating costs.
         with fh:
             for index, line in enumerate(fh):
                 if '"token_count"' not in line and '"model"' not in line:

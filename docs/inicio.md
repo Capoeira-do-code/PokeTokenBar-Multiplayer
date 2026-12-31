@@ -31,7 +31,7 @@ En Mac, el anillo alrededor del compañero muestra su progreso. Pulsa el icono d
 
 En Windows y Linux, usa los filtros junto a **Tokens de hoy** para ver la actividad de cada herramienta. Con el foco en una pestaña o un filtro, usa las flechas para cambiar de opción. Pasa el puntero por las barras de los últimos siete días para consultar las cifras exactas.
 
-El coste es una estimación con tarifas de API. Las fichas de la tienda y los intercambios forman parte de la partida. Gastarlas no modifica tu cuenta ni tu factura.
+Pulsa la **ⓘ** junto a **Coste estimado** para ver los [totales por modelo](README.es.md#coste-estimado) o actualizar las tarifas de API. Las fichas de la tienda y los intercambios forman parte de la partida. Gastarlas no modifica tu cuenta ni tu factura.
 
 ## Usar la misma partida en dos equipos
 
@@ -42,6 +42,8 @@ El coste es una estimación con tarifas de API. Las fichas de la tienda y los in
 5. Comprueba los cambios y aprueba en los dos equipos. La primera sincronización por LAN los vincula. En las siguientes podrás elegir el dispositivo disponible. La sincronización automática local es opcional.
 
 La sincronización v1 conserva el progreso local de incubación si ambos equipos tienen un huevo. Para llevarte el progreso del huevo a otro equipo, exporta e importa la partida. El formato compartido no incluye detalles de Mac como las formas, los perfiles de combate o las plegarias. Conserva una copia nativa antes de cambiar de equipo. Las escalas de crecimiento de cada cliente son distintas.
+
+[Cómo actualizar la aplicación desde Ajustes](README.es.md#actualizaciones-desde-la-app)
 
 ## Intercambiar con otro entrenador
 

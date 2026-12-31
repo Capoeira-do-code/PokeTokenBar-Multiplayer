@@ -10,7 +10,7 @@ case "$*" in
     *) echo "Usage: $0 [--no-install]" >&2; exit 2 ;;
 esac
 
-VERSION="2.5.8"
+VERSION="2.6.0"
 APP_NAME="PokeTokenBar"
 BUILD_DIR="build"
 OUTPUT_APP="$BUILD_DIR/$APP_NAME.app"

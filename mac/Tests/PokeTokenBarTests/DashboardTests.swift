@@ -151,11 +151,21 @@ extension DashboardTests {
         defaults.set(false, forKey: "limitNotifications")
         defaults.set(true, forKey: "disableKeychainAccess")
         defaults.set(false, forKey: "statusChecksEnabled")
-        let second = DashboardProvider(id: "claude_code", displayName: "Claude Code",
+        var first = DashboardProvider()
+        first.daily.modelCosts = [
+            "gpt-5.4": .init(input: 210000, output: 51000, cacheRead: 630000, cost: 1.59, costCoverage: .estimate),
+            "gpt-5.3-codex": .init(input: 95000, output: 21000, cacheRead: 448000, cost: 0.72, costCoverage: .estimate)
+        ]
+        first.daily.costCoverage = .estimate
+        var second = DashboardProvider(id: "claude_code", displayName: "Claude Code",
             daily: DailyUsage(date: LocalUsageReader.todayKey(), inputTokens: 15900, outputTokens: 13100,
                               cacheCreationTokens: 45000, cacheReadTokens: 455000, totalTokens: 529000,
-                              totalCost: 0.55))
-        let usage = UsageStore(providers: [DashboardProvider(), second], codexLimitsProvider: PreviewLimits(),
+                              totalCost: 0.55, costCoverage: .estimate))
+        second.daily.modelCosts = [
+            "claude-sonnet-4-6": .init(input: 15900, output: 13100, cacheWrite: 45000, cacheRead: 455000,
+                                        cost: 0.55, costCoverage: .estimate)
+        ]
+        let usage = UsageStore(providers: [first, second], codexLimitsProvider: PreviewLimits(),
                                autoRefresh: false, defaults: defaults)
         await usage.refresh(scheduleEmptyRetry: false)
         var state = CompanionState()
@@ -197,6 +207,9 @@ extension DashboardTests {
         nav.providerID = "codex"
         try render(PopoverView(), file: "dashboard", scheme: .dark)
         try render(PopoverView(), file: "day", scheme: .light)
+        nav.showingCosts = true
+        try render(PopoverView(), file: "costs", scheme: .dark)
+        nav.reset()
         let additional = ["Gemini", "Antigravity", "OpenCode", "Hermes Agent", "Cursor", "Grok", "Copilot", "Kiro"]
             .map { DashboardProvider(id: $0.lowercased(), displayName: $0) }
         let many = UsageStore(providers: [DashboardProvider(), second] + additional,

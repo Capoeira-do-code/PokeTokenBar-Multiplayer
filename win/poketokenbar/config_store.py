@@ -335,7 +335,7 @@ def validate_settings(raw: dict, parse_anchor, parse_week_anchor) -> tuple[dict,
             clean["language"] = text
 
     for field in ("show_cost", "show_percent", "floating_pet", "animate_tray",
-                  "auto_local_sync"):
+                  "auto_local_sync", "check_updates"):
         if field in raw:
             clean[field] = bool(raw[field])
 

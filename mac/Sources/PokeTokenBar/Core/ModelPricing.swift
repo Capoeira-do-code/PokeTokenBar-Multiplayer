@@ -47,6 +47,9 @@ enum ModelPricing {
         // Fable 5.2, checked 2026-11-10: https://platform.claude.com/docs/en/models/fable-5-2/overview
         // Standard input, output, 5m cache write, cache read (USD / MTok).
         "claude-fable-5-2":           .perMillion(8, 40, 10, 0.2),
+        "gpt-6.3-astra":              .perMillion(8, 40, 10, 0.4),
+        "gpt-6.2-sol":                .perMillion(2, 10, 2.5, 0.1),
+        "gpt-6.1-terra":              .perMillion(1, 5, 1.25, 0.05),
         "gpt-6-astra":                .perMillion(10, 50, 12.5, 1),
         // GPT-6 Sol variants and Luna rates checked 2026-09-30 against the official API pricing page above.
         "gpt-6-sol":                  .perMillion(2, 10, 2.5, 0.2),
@@ -109,11 +112,20 @@ enum ModelPricing {
     static func estimatedCost(model: String, input: Int, output: Int,
                               cacheWrite: Int, cacheRead: Int) -> Double? {
         let key = modelKey(model)
-        guard let r = table[key], input >= 0, output >= 0, cacheWrite >= 0, cacheRead >= 0 else { return nil }
+        guard input >= 0, output >= 0, cacheWrite >= 0, cacheRead >= 0 else { return nil }
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prompt = Double(input) + Double(cacheRead) + Double(cacheWrite)
+        if let plan = OnlineRates.shared.lookup(name, fallback: key) {
+            let rate = plan.rate(prompt: prompt)
+            if (cacheWrite == 0 || rate.cacheWrite > 0) && (cacheRead == 0 || rate.cacheRead > 0) {
+                return Double(input) * rate.input + Double(output) * rate.output
+                    + Double(cacheWrite) * rate.cacheWrite + Double(cacheRead) * rate.cacheRead
+            }
+        }
+        guard let r = table[key] else { return nil }
         // Zero in this column means no supported separate write rate, not free write tokens.
         guard cacheWrite == 0 || r.cacheWrite > 0 else { return nil }
-        let prompt = Double(input) + Double(cacheRead) + Double(cacheWrite)
-        let longContext = ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna",
+        let longContext = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna",
                            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
                            "gpt-5.5", "gpt-5.4"].contains(key) && prompt > 272_000
             || key == "gemini-2.5-pro" && prompt > 200_000

@@ -472,17 +472,26 @@ struct SettingsView: View {
                         Text(l.checkNowButton)
                     }
                 }
-                .disabled(isCheckingUpdate)
+                .disabled(isCheckingUpdate || updater.checking || updater.isUpdating || updater.downloaded != nil)
             }
             // 확인 결과 — 알림을 꺼둔 사용자도 여기서 새 버전을 알고 바로 적용할 수 있게 업데이트 버튼을 함께 노출.
-            if didCheckUpdate, !isCheckingUpdate {
+            if let error = updater.message(l), !isCheckingUpdate {
+                InsetDivider()
+                groupRow { Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            }
+            if (didCheckUpdate || updater.available != nil), !isCheckingUpdate {
                 InsetDivider()
                 groupRow {
                     if let version = updater.available?.version {
                         Text(l.updateFound(version)).font(.caption).foregroundStyle(.orange)
                         Spacer()
-                        Button(l.updateButton) { updater.applyUpdate() }.controlSize(.small)
-                    } else {
+                        if updater.isUpdating {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button(updater.action(l)) { updater.applyUpdate() }.controlSize(.small)
+                                .disabled(updater.checking || (sessionBusy && updater.downloaded != nil))
+                        }
+                    } else if updater.failure == nil {
                         Text(l.upToDate(Self.appVersion)).font(.caption).foregroundStyle(.secondary)
                         Spacer()
                     }

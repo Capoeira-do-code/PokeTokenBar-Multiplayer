@@ -34,6 +34,15 @@ class Rate:
 # subscriptions can bill differently and the app says so wherever it displays
 # these values.
 OPENAI_PRICING: dict[str, Rate] = {
+    "gpt-6.3-astra": Rate(8, 40, 10, 0, 0.4),
+    "gpt-6.2-sol": Rate(2, 10, 2.5, 0, 0.1),
+    "gpt-6.1-terra": Rate(1, 5, 1.25, 0, 0.05),
+    "gpt-6.1-sol": Rate(2, 10, 2.5, 0, 0.1),
+    "gpt-6-astra": Rate(10, 50, 12.5, 0, 1),
+    "gpt-6-sol": Rate(2, 10, 2.5, 0, 0.2),
+    "gpt-6-luna": Rate(0.1, 0.5, 0.125, 0, 0.01),
+    "gpt-5.2-codex": Rate(1.75, 14, 0, 0, 0.175),
+    "gpt-5.3-codex": Rate(1.75, 14, 0, 0, 0.175),
     "gpt-5.5": Rate(5.00, 30.00, 5.00, 5.00, 0.50),
     "gpt-5-codex": Rate(1.25, 10.00, 1.25, 1.25, 0.125),
     "gpt-5.6-sol": Rate(5.00, 30.00, 6.25, 6.25, 0.50),
@@ -59,12 +68,14 @@ def rates(model: str, when: datetime) -> Rate | None:
         return OPENAI_PRICING[lowered]
     # Codex rollout names sometimes carry an extra release suffix. They are
     # coding-model traffic, not generic GPT-5.5 traffic.
-    if "codex" in lowered:
+    if lowered in {"codex", "gpt-5.5-codex", "gpt-5.1-codex"}:
         return OPENAI_PRICING["gpt-5-codex"]
-    for prefix in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-                   "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4", "gpt-5.5"):
-        if lowered.startswith(prefix):
-            return OPENAI_PRICING[prefix]
+    if lowered in {"claude-opus-5-5", "claude-opus-5-6"}:
+        return Rate(4, 20, 5, 8, 0.2)
+    if lowered in {"claude-sonnet-5-5", "claude-sonnet-5-6"}:
+        return Rate(2, 10, 2.5, 4, 0.1)
+    if len(lowered) > 9 and lowered[-9] == "-" and lowered[-8:].isdigit():
+        model = lowered[:-9]
     if model == "claude-sonnet-5" and when < SONNET_5_INTRO_UNTIL:
         return Rate(SONNET_5_INTRO[0], SONNET_5_INTRO[1],
                     SONNET_5_INTRO[0] * CACHE_WRITE_5M,
@@ -74,16 +85,6 @@ def rates(model: str, when: datetime) -> Rate | None:
     if base:
         return Rate(base[0], base[1], base[0] * CACHE_WRITE_5M,
                     base[0] * CACHE_WRITE_1H, base[0] * CACHE_READ)
-    # Unknown model id: fall back to the closest family we recognise so a newly
-    # released Claude model does not silently count as free. Non-Claude agents
-    # fall through to None, which means "tokens tracked, cost not estimated".
-    for prefix, rate in (("claude-fable", (10.0, 50.0)),
-                         ("claude-opus", (5.0, 25.0)),
-                         ("claude-sonnet", (3.0, 15.0)),
-                         ("claude-haiku", (1.0, 5.0))):
-        if model.startswith(prefix):
-            return Rate(rate[0], rate[1], rate[0] * CACHE_WRITE_5M,
-                        rate[0] * CACHE_WRITE_1H, rate[0] * CACHE_READ)
     return None
 
 
@@ -114,6 +115,7 @@ class Entry:
     cache_r: int
     cost: float
     provider: str = "claude"
+    priced: bool | None = None
 
     @property
     def total(self) -> int:

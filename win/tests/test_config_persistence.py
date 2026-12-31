@@ -51,6 +51,7 @@ def test_every_setting_survives_a_full_round_trip(store):
         "pinned_species": 149,
         "animate_tray": False,
         "trainer_name": "Misty's Surface",
+        "check_updates": False,
     }
     for field, value in changed.items():
         setattr(cfg, field, value)
@@ -72,7 +73,7 @@ def test_every_declared_field_is_covered_by_the_round_trip_test():
         "refresh_minutes", "block_limit_tokens", "weekly_limit_tokens",
         "block_anchor", "week_anchor", "language", "show_cost", "show_percent",
         "floating_pet", "pet_size", "pet_x", "pet_y", "pinned_species",
-        "animate_tray", "trainer_name", "auto_local_sync",
+        "animate_tray", "trainer_name", "auto_local_sync", "check_updates",
     }
     assert set(Config.__annotations__) == covered
 

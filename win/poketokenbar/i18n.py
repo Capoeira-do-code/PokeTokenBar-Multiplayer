@@ -459,3 +459,39 @@ STRINGS: dict[str, dict[str, str]] = {
     "err.refresh":      {"ko": "새로고침 실패: {err}", "en": "Refresh failed: {err}", "es": "Error al actualizar: {err}"},
     "tray.error":       {"ko": "포켓토큰바 — {err}", "en": "PokeTokenBar — {err}", "es": "PokeTokenBar — {err}"},
 }
+
+STRINGS.update({
+    "cost.title": {"en": "Estimated cost", "es": "Coste estimado", "ko": "예상 비용"},
+    "cost.models": {"en": "Models used", "es": "Modelos usados", "ko": "사용 모델"},
+    "cost.total": {"en": "Total in USD", "es": "Total en USD", "ko": "총액 (USD)"},
+    "cost.partial": {"en": "Partial total", "es": "Total parcial", "ko": "부분 합계"},
+    "cost.missing": {"en": "* Usage without a known rate is excluded.", "es": "* Se excluye el uso sin tarifa conocida.", "ko": "* 단가를 모르는 사용량은 제외됩니다."},
+    "cost.refresh": {"en": "Refresh prices", "es": "Actualizar tarifas", "ko": "요금 새로고침"},
+    "cost.offline": {"en": "Offline", "es": "Sin conexión", "ko": "오프라인"},
+    "cost.local": {"en": "Built-in rates", "es": "Tarifas incluidas", "ko": "기본 요금"},
+    "cost.unknown": {"en": "Unspecified model", "es": "Modelo sin identificar", "ko": "모델 미상"},
+    "cost.buckets": {"en": "Input {inp}  ·  Output {out}  ·  Cache read {read}  ·  Cache write {write}",
+                     "es": "Entrada {inp}  ·  Salida {out}  ·  Caché leída {read}  ·  Escrita {write}",
+                     "ko": "입력 {inp}  ·  출력 {out}  ·  캐시 읽기 {read}  ·  쓰기 {write}"},
+})
+
+STRINGS.update({
+    "update.title": {"en": "Software update", "es": "Actualizaciones", "ko": "소프트웨어 업데이트"},
+    "update.auto": {"en": "Check GitHub automatically", "es": "Buscar novedades en GitHub automáticamente", "ko": "GitHub 자동 확인"},
+    "update.idle": {"en": "GitHub Releases", "es": "GitHub Releases", "ko": "GitHub Releases"},
+    "update.check": {"en": "Check now", "es": "Buscar ahora", "ko": "지금 확인"},
+    "update.checking": {"en": "Checking GitHub…", "es": "Consultando GitHub…", "ko": "확인 중…"},
+    "update.current": {"en": "You have the latest version.", "es": "Tienes la última versión.", "ko": "최신 버전입니다."},
+    "update.error": {"en": "Couldn’t check GitHub for a verified release.", "es": "No se pudo comprobar la versión en GitHub.", "ko": "GitHub에서 확인할 수 없습니다."},
+    "update.available": {"en": "Version {version} available", "es": "Versión {version} disponible", "ko": "버전 {version} 사용 가능"},
+    "update.download": {"en": "Download", "es": "Descargar", "ko": "다운로드"},
+    "update.downloading": {"en": "Downloading and verifying…", "es": "Descargando y verificando…", "ko": "다운로드 및 확인 중…"},
+    "update.preparing": {"en": "Testing the app with a temporary save…", "es": "Probando la app con una partida temporal…", "ko": "임시 저장으로 테스트 중…"},
+    "update.ready": {"en": "Version {version} verified and ready.", "es": "Versión {version} verificada y lista.", "ko": "버전 {version} 준비 완료."},
+    "update.install": {"en": "Install and restart", "es": "Instalar y reiniciar", "ko": "설치 후 재시작"},
+    "update.failed": {"en": "Update failed. Check your connection and app folder permissions.", "es": "Falló la actualización. Comprueba la conexión y los permisos de la carpeta de la app.", "ko": "연결 및 폴더 권한을 확인하세요."},
+    "update.busy": {"en": "Finish the active trade or sync first.", "es": "Termina primero el intercambio o la sincronización.", "ko": "교환 또는 동기화를 먼저 완료하세요."},
+    "update.restarting": {"en": "Restarting…", "es": "Reiniciando…", "ko": "재시작 중…"},
+    "update.source": {"en": "Use a packaged app for in-app installation.", "es": "La instalación automática requiere la app empaquetada.", "ko": "패키지 앱에서 업데이트할 수 있습니다."},
+    "update.open": {"en": "GitHub Releases", "es": "Ver en GitHub", "ko": "GitHub에서 보기"},
+})

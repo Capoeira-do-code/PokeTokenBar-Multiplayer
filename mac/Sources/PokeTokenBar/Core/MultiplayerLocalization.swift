@@ -59,3 +59,22 @@ extension L {
           "Originalprojekt", "Исходный проект", "原始项目")
     }
 }
+
+extension L {
+    var downloadUpdate: String { editionText("다운로드", "Download", "ダウンロード", "Descargar") }
+    var installRestart: String { editionText("설치 후 재시작", "Install & restart", "インストールして再起動", "Instalar y reiniciar") }
+    var openRelease: String { editionText("GitHub에서 보기", "View on GitHub", "GitHub で開く", "Ver en GitHub") }
+    var updateConnection: String { editionText("GitHub에서 확인할 수 없습니다.", "Couldn’t check GitHub for a verified release.", "GitHub で確認できませんでした。", "No se pudo comprobar la versión en GitHub.") }
+    var updateDownloadFailure: String { editionText("다운로드를 확인할 수 없습니다.", "Download or verification failed. Try again.", "ダウンロードを確認できませんでした。", "Falló la descarga o su verificación. Vuelve a intentarlo.") }
+    var updateInstallFailure: String { editionText("설치 실패. 쓰기 권한을 확인하세요.", "Couldn’t install. Check the app folder’s write permissions.", "インストールできません。書き込み権限を確認してください。", "No se pudo instalar. Comprueba los permisos de la carpeta de la app.") }
+}
+
+extension L {
+    var costBreakdown: String { t("토큰 상세", "Token breakdown", "トークン内訳", "Desglose de tokens", "Détail des tokens", "Detalhes de tokens", "Token-Details", "Разбивка токенов", "令牌明细") }
+    var estimatedTotal: String { t("예상 합계", "Estimated total", "推定合計", "Total estimado", "Total estimé", "Total estimado", "Geschätzte Summe", "Расчётная сумма", "预估总计") }
+    var modelsUsed: String { t("사용 모델", "Models used", "使用モデル", "Modelos usados", "Modèles utilisés", "Modelos usados", "Modelle", "Модели", "已用模型") }
+    var bundledPrices: String { t("기본 요금", "Built-in rates", "内蔵料金", "Tarifas incluidas", "Tarifs intégrés", "Tarifas incluídas", "Lokale Preise", "Базовые цены", "内置价格") }
+    var offlinePrices: String { t("오프라인", "Offline", "オフライン", "Sin conexión", "Hors ligne", "Offline", "Offline", "Офлайн", "离线") }
+    var partialTotal: String { t("부분 합계", "Partial total", "小計", "Total parcial", "Total partiel", "Total parcial", "Teilsumme", "Частичная сумма", "部分合计") }
+    var unknownModel: String { t("모델 미상", "Unspecified model", "モデル不明", "Modelo sin identificar", "Modèle inconnu", "Modelo desconhecido", "Unbekanntes Modell", "Модель неизвестна", "未知模型") }
+}

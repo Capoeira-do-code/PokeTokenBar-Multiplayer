@@ -8,13 +8,17 @@ an optional always-on-top floating pet that shows the sprite plus today's count.
 from __future__ import annotations
 
 import tkinter as tk
+import threading
 import webbrowser
 from datetime import datetime, timezone
 from tkinter import font as tkfont, filedialog, messagebox, simpledialog, ttk
 
 from PIL import ImageTk
 
+from . import __version__
+from .updater import RELEASES
 from .app import ALL
+from .cost_ui import CostPanel, money
 from .config_store import ConfigWriteFailed, validate_settings
 from .desktop_theme import (ACCENT, ACTIVE, BLUE, DANGER, DARK, EDGE, FG, FIELD, FONT, GOOD,
                             INK, INVALID, MONO, MUTED, NAV, PANEL, GROUP, DailyChart, ProgressRing, UsageMeter,
@@ -301,6 +305,8 @@ class MainWindow(tk.Toplevel):
         self.balance.pack(side="left")
         self.trainer_label = tk.Label(status, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor="w")
         self.trainer_label.pack(side="left", fill="x", expand=True)
+        self.release_notice = _action(self.content, "", self._open_updates, secondary=True)
+        self.on_restart = None
         self.pages = tk.Frame(self.content, bg=PANEL)
         self.pages.pack(fill="both", expand=True)
         self.home, self.dex_tab, self.bag_tab, self.shop_tab, self.transfer_tab, \
@@ -379,6 +385,8 @@ class MainWindow(tk.Toplevel):
         """Map one content panel so Tab can never focus hidden controls."""
         if not 0 <= index < len(self._tabs):
             return
+        if self.cost_panel.winfo_manager():
+            self.close_costs()
         self._active_tab = index
         frame, _ = self._tabs[index]
         self.page_title = self._nav_buttons[index]
@@ -1083,8 +1091,22 @@ class MainWindow(tk.Toplevel):
 
     # ---- home ------------------------------------------------------
 
+    def open_costs(self):
+        self.overview.pack_forget()
+        self.cost_panel.pack(fill="both", expand=True)
+        self.cost_panel.render()
+        self.cost_panel.buttons[self.cost_panel.period].focus_set()
+
+    def close_costs(self):
+        self.cost_panel.pack_forget()
+        self.overview.pack(fill="both", expand=True)
+        self.info_button.focus_set()
+
     def _build_home(self):
-        wrap = self._page(self.home)
+        self.cost_panel = CostPanel(self)
+        self.overview = tk.Frame(self.home, bg=PANEL)
+        self.overview.pack(fill="both", expand=True)
+        wrap = self._page(self.overview)
         companion = tk.Frame(wrap, bg=PANEL)
         companion.pack(fill="x")
         self.companion_meter = ProgressRing(companion)
@@ -1121,9 +1143,18 @@ class MainWindow(tk.Toplevel):
         self.today = tk.Label(total, text="—", font=(FONT, 25, "bold"), fg=FG, bg=GROUP,
                               bd=0, padx=0)
         self.today.pack(side="left")
-        self.today_cost = tk.Label(total, text="", font=(FONT, 15, "bold"), fg=FG, bg=GROUP,
+        box = tk.Frame(total, bg=GROUP)
+        box.pack(side="right")
+        self.info_button = ttk.Button(box, text=t("cost.title") + " ", style="GroupScope.TButton",
+                                      cursor="hand2", command=self.open_costs, compound="right")
+        self.info_button.icon = glyph("header.info", ACCENT, 16)
+        self.info_button.configure(image=self.info_button.icon)
+        self.info_button.pack(anchor="e")
+        self.today_cost = tk.Label(box, text="", font=(FONT, 15, "bold"), fg=FG, bg=GROUP,
                                    bd=0, padx=0)
-        self.today_cost.pack(side="right", pady=(5, 0))
+        self.today_cost.pack(anchor="e")
+        self.today_cost.configure(cursor="hand2")
+        self.today_cost.bind("<Button-1>", lambda _: self.open_costs())
         tk.Frame(overview, height=1, bg=EDGE).pack(fill="x", pady=(1, 5))
         summary = tk.Frame(overview, bg=GROUP)
         summary.pack(fill="x", pady=(3, 0))
@@ -1160,6 +1191,48 @@ class MainWindow(tk.Toplevel):
 
     # ---- settings --------------------------------------------------
 
+    def _open_updates(self):
+        self._select_tab(6)
+        self._select_settings_section("general")
+        self.update_idletasks()
+        self.update_button.focus_set()
+        self._general_viewport.yview_moveto(0)
+
+    def _update_action(self):
+        updater = self.app.updater
+        if updater.busy:
+            return
+        if updater.state == "source":
+            webbrowser.open(RELEASES + "/latest")
+        elif updater.state == "ready":
+            if any(controller and controller.is_active() for controller in (self.app.trade, self.app.sync)):
+                self.update_status.configure(text=t("update.busy"), fg=DANGER)
+                return
+            if self.on_restart and updater.install():
+                self.on_restart()
+            else:
+                self._render_update()
+        else:
+            method = updater.prepare if updater.state in {"available", "failed"} else updater.check
+            _enable(self.update_button, False, secondary=True)
+            threading.Thread(target=method, name="poke-update", daemon=True).start()
+
+    def _render_update(self):
+        updater = self.app.updater
+        version = updater.release.version if updater.release else ""
+        label = {"available": "download", "failed": "download", "source": "open",
+                 "ready": "install"}.get(updater.state, "check")
+        self.update_button.configure(text=t("update." + label))
+        _enable(self.update_button, not updater.busy, secondary=label == "check")
+        self.update_status.configure(text=t("update." + updater.state, version=version),
+                                     fg=DANGER if updater.state in {"error", "failed"} else MUTED)
+        if version and self.app.config.check_updates and self._active_tab == 0:
+            self.release_notice.configure(text=t("update.available", version=version))
+            if not self.release_notice.winfo_manager():
+                self.release_notice.pack(fill="x", before=self.pages, padx=18, pady=(8, 0))
+        else:
+            self.release_notice.pack_forget()
+
     def _build_settings(self) -> None:
         cfg = self.app.config
         section_bar = tk.Frame(self.settings_tab, bg=PANEL)
@@ -1186,6 +1259,7 @@ class MainWindow(tk.Toplevel):
         self.settings_msg = text_block(footer, color=GOOD)
         self.settings_msg.pack(side="left", fill="x", expand=True, padx=(0, 10))
         wrap = self._page(self.settings_general)
+        self._general_viewport = wrap.viewport
 
         self.vars = {
             "refresh_minutes": tk.StringVar(value=str(cfg.refresh_minutes)),
@@ -1196,6 +1270,7 @@ class MainWindow(tk.Toplevel):
             "language": tk.StringVar(value=cfg.language),
             "animate_tray": tk.BooleanVar(value=cfg.animate_tray),
             "show_cost": tk.BooleanVar(value=cfg.show_cost),
+            "check_updates": tk.BooleanVar(value=cfg.check_updates),
             "show_percent": tk.BooleanVar(value=cfg.show_percent),
             "floating_pet": tk.BooleanVar(value=cfg.floating_pet),
             "pet_size": tk.StringVar(value=str(cfg.pet_size)),
@@ -1224,6 +1299,18 @@ class MainWindow(tk.Toplevel):
             if hint:
                 text_block(wrap, t(hint), size=8).pack(fill="x", pady=(3, 0))
 
+        update_box = inset_group(wrap, margin=6)
+        top = tk.Frame(update_box, bg=GROUP)
+        top.pack(fill="x")
+        self.update_button = _action(top, t("update.check"), self._update_action, secondary=True)
+        self.update_button.pack(side="right")
+        text_block(top, t("update.title") + "  ·  v" + __version__, color=FG, size=11, bold=True).pack(
+            side="left", fill="x", expand=True)
+        self.update_status = text_block(update_box, "GitHub Releases")
+        self.update_status.pack(fill="x", pady=(3, 5))
+        tk.Checkbutton(update_box, text=t("update.auto"), variable=self.vars["check_updates"],
+                       bg=GROUP, fg=FG, activebackground=GROUP, activeforeground=FG,
+                       selectcolor=GROUP, font=(FONT, 9), bd=0, highlightthickness=0).pack(anchor="w")
         heading("set.language")
         langs = tk.Frame(wrap, bg=PANEL)
         langs.pack(fill="x")
@@ -1432,6 +1519,7 @@ class MainWindow(tk.Toplevel):
     def render(self, events: list[str]) -> None:
         app, snap, game = self.app, self.app.snapshot, self.app.game
         lang = app.config.language
+        self._render_update()
 
         if self._last_floating_pet != app.config.floating_pet:
             self._last_floating_pet = app.config.floating_pet
@@ -1490,12 +1578,16 @@ class MainWindow(tk.Toplevel):
         exact = f"{st.today_tokens:,}"
         self.today.configure(text=exact.replace(",", ".") if lang == "es" else exact,
                              font=(FONT, 24 if len(exact) <= 12 else 18, "bold"))
-        self.today_cost.configure(text="$" + f"{st.today_cost:,.2f}" if st.priced else t("home.no_estimate"))
+        self.today_cost.configure(text=money(st.today_cost, st.reports.get("today"), st.priced))
+        if self.cost_panel.winfo_manager():
+            self.cost_panel.render()
         self.figures[0][0].configure(text=t("meter.week.anchored" if st.week_anchored else "meter.week"))
         for (_, number, cost), period in zip(self.figures, ("week", "month", "lifetime")):
             number.configure(text=compact(getattr(st, period + "_tokens")))
             amount = getattr(st, period + "_cost")
-            cost.configure(text=f"${amount:,.2f}" if st.priced else "")
+            report = st.reports.get(period)
+            cost.configure(text=money(amount, report) if (report and (report.known or not report.unknown))
+                           or (not report and st.priced) else "—")
         date = snap.refreshed_at or datetime.now()
         self.chart.show(st.daily_tokens, date.astimezone().weekday())
         self.block_bar.set(st.block_percent)
@@ -1671,6 +1763,10 @@ class MainWindow(tk.Toplevel):
         while child and child != self:
             canvas = getattr(child, "viewport", None)
             if canvas:
+                # A child focus change also sends FocusIn to its ancestors.
+                # Scrolling to fit the entire document would hide the focused row.
+                if widget == child or widget.winfo_height() > canvas.winfo_height():
+                    return
                 top = widget.winfo_rooty() - canvas.winfo_rooty()
                 bottom = top + widget.winfo_height() - canvas.winfo_height()
                 if top < 0 or bottom > 0:

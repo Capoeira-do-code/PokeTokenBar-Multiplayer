@@ -20,6 +20,7 @@ from .app import App, data_dir
 from .config_store import ConfigWriteFailed
 from .i18n import t
 from .tray import Tray
+from .updater import RESTART, relaunch
 from .ui import FloatingPet, MainWindow, schedule_startup_warning
 
 
@@ -89,7 +90,11 @@ def main() -> int:
         return 0
 
     with lock:
-        return _run("--tray" in sys.argv[1:])
+        result = _run("--tray" in sys.argv[1:])
+    if result == RESTART:
+        relaunch(Path(sys.executable))
+        return 0
+    return result
 
 
 def _run(start_in_tray: bool) -> int:
@@ -207,6 +212,12 @@ def _run(start_in_tray: bool) -> int:
         else:
             window.hide()
 
+    def restart():
+        state["quitting"] = True
+        state["restart"] = True
+        root.quit()
+
+    window.on_restart = restart
     app.subscribe(updates.put)
     window.protocol("WM_DELETE_WINDOW", close_window)
     window.bind("<<SettingsChanged>>", lambda _e: apply([]))
@@ -235,7 +246,7 @@ def _run(start_in_tray: bool) -> int:
             tray.stop()
         app.stop()
         root.destroy()
-    return 0
+    return RESTART if state.get("restart") else 0
 
 
 if __name__ == "__main__":

@@ -325,7 +325,11 @@ def glyph(key, color, size=19):
         draw.rounded_rectangle((x*scale, y*scale, right*scale, bottom*scale),
                                radius=7, outline=color, width=7)
 
-    if key == "header.refresh":
+    if key == "header.info":
+        draw.ellipse((2*scale, 2*scale, 22*scale, 22*scale), outline=color, width=7)
+        line(12, 11, 12, 18)
+        line(12, 6, 12, 9)
+    elif key == "header.refresh":
         draw.arc((3*scale, 3*scale, 21*scale, 21*scale), 0, 305, fill=color, width=7)
         line(12, 5, 18, 5, 18, 0)
     elif key == "tab.home":
