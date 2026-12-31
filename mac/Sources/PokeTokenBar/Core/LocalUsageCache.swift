@@ -8,7 +8,35 @@ import Foundation
 actor LocalUsageCache {
     static let shared = LocalUsageCache()
 
-    private struct Blob: Codable { let mtime: Date; let size: Int; let entries: [LocalUsageReader.Entry] }
+    private struct Blob: Codable {
+        let mtime: Date
+        let size: Int
+        let entries: [LocalUsageReader.Entry]
+        /// Bytes already parsed, for append-only logs. Nil on blobs from older cache files.
+        let offset: Int?
+        /// Latest cumulative Claude ledger. Entries stay raw so a later total can be reapplied.
+        let claudeCostState: LocalUsageReader.ClaudeCostState?
+
+        init(mtime: Date, size: Int, entries: [LocalUsageReader.Entry], offset: Int? = nil,
+             claudeCostState: LocalUsageReader.ClaudeCostState? = nil) {
+            self.mtime = mtime; self.size = size; self.entries = entries; self.offset = offset
+            self.claudeCostState = claudeCostState
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            mtime = try c.decode(Date.self, forKey: .mtime)
+            size = try c.decode(Int.self, forKey: .size)
+            entries = try c.decode([LocalUsageReader.Entry].self, forKey: .entries)
+            offset = try c.decodeIfPresent(Int.self, forKey: .offset)
+            claudeCostState = try c.decodeIfPresent(LocalUsageReader.ClaudeCostState.self, forKey: .claudeCostState)
+        }
+
+        var attributedEntries: [LocalUsageReader.Entry] {
+            guard let claudeCostState else { return entries }
+            return LocalUsageReader.applyReportedCost(entries, claudeCostState)
+        }
+    }
     private struct CodexBlob: Codable {
         let mtime: Date
         let size: Int
@@ -30,25 +58,47 @@ actor LocalUsageCache {
         var codexSessionIDs: [String: CodexSessionProbe]
         var gemini: [String: Blob]
         var grok: [String: Blob]
+        var pi: [String: Blob]
+        var omp: [String: Blob]
+        var omo: [String: Blob]
+        var kimi: [String: Blob]
+        var claudeParserVersion: Int
         var codexParserVersion: Int
         var codexSessionIndexVersion: Int
         var grokParserVersion: Int
+        var piParserVersion: Int
+        var ompParserVersion: Int
+        var omoParserVersion: Int
+        var kimiParserVersion: Int
 
         init(claude: [String: Blob], codex: [String: CodexBlob],
              codexSessionIDs: [String: CodexSessionProbe], gemini: [String: Blob],
-             grok: [String: Blob], codexParserVersion: Int, codexSessionIndexVersion: Int,
-             grokParserVersion: Int) {
+             grok: [String: Blob], pi: [String: Blob], omp: [String: Blob], omo: [String: Blob],
+             kimi: [String: Blob],
+             claudeParserVersion: Int,
+             codexParserVersion: Int,
+             codexSessionIndexVersion: Int, grokParserVersion: Int, piParserVersion: Int,
+             ompParserVersion: Int, omoParserVersion: Int, kimiParserVersion: Int) {
             self.claude = claude
             self.codex = codex
             self.codexSessionIDs = codexSessionIDs
             self.gemini = gemini
             self.grok = grok
+            self.pi = pi
+            self.omp = omp
+            self.omo = omo
+            self.kimi = kimi
+            self.claudeParserVersion = claudeParserVersion
             self.codexParserVersion = codexParserVersion
             self.codexSessionIndexVersion = codexSessionIndexVersion
             self.grokParserVersion = grokParserVersion
+            self.piParserVersion = piParserVersion
+            self.ompParserVersion = ompParserVersion
+            self.omoParserVersion = omoParserVersion
+            self.kimiParserVersion = kimiParserVersion
         }
 
-        // 하위호환: gemini/grok/codexSessionIDs 키가 없는 구버전 스냅샷도 로드(콜드 스타트 재발 방지).
+        // Backward compat: older snapshots without the gemini/grok/omp/codexSessionIDs keys still load (no cold-start recurrence).
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             claude = try c.decodeIfPresent([String: Blob].self, forKey: .claude) ?? [:]
@@ -58,27 +108,53 @@ actor LocalUsageCache {
             codexSessionIDs = (try? c.decode([String: CodexSessionProbe].self, forKey: .codexSessionIDs)) ?? [:]
             gemini = try c.decodeIfPresent([String: Blob].self, forKey: .gemini) ?? [:]
             grok = try c.decodeIfPresent([String: Blob].self, forKey: .grok) ?? [:]
+            pi = try c.decodeIfPresent([String: Blob].self, forKey: .pi) ?? [:]
+            omp = try c.decodeIfPresent([String: Blob].self, forKey: .omp) ?? [:]
+            omo = try c.decodeIfPresent([String: Blob].self, forKey: .omo) ?? [:]
+            kimi = try c.decodeIfPresent([String: Blob].self, forKey: .kimi) ?? [:]
+            claudeParserVersion = try c.decodeIfPresent(Int.self, forKey: .claudeParserVersion) ?? 0
             codexParserVersion = try c.decodeIfPresent(Int.self, forKey: .codexParserVersion) ?? 0
             codexSessionIndexVersion = try c.decodeIfPresent(Int.self, forKey: .codexSessionIndexVersion) ?? 0
             grokParserVersion = try c.decodeIfPresent(Int.self, forKey: .grokParserVersion) ?? 0
+            piParserVersion = try c.decodeIfPresent(Int.self, forKey: .piParserVersion) ?? 0
+            ompParserVersion = try c.decodeIfPresent(Int.self, forKey: .ompParserVersion) ?? 0
+            omoParserVersion = try c.decodeIfPresent(Int.self, forKey: .omoParserVersion) ?? 0
+            kimiParserVersion = try c.decodeIfPresent(Int.self, forKey: .kimiParserVersion) ?? 0
         }
     }
 
+    /// Claude entry→cost mapping. Bump when the assistant-line buckets or the `cost-state`
+    /// attribution change, so blobs parsed by the previous rule are not trusted.
+    /// v1: adopt the source-reported `cost-state` ledger over price-table estimates.
+    private static let claudeParserVersion = 1
     /// fork replay 및 동일 상태 재기록 처리 변경 시 Codex blob만 재파싱한다.
-    private static let codexParserVersion = 4
+    /// v6: retain total-only pricing uncertainty; v5 added total-only token accounting (#278).
+    private static let codexParserVersion = 6
     /// **세션 id 추출 규칙**(`session_meta` 의 id/session_id 해석·probe 종료 조건)이 바뀔 때만 올린다.
     /// resolver 변경으로 오르는 `codexParserVersion` 과 분리 — 같이 묶으면 replay 로직을 고칠 때마다
     /// 인덱스가 통째로 날아가 다음 고아 조회에서 전수 probe 가 되살아난다.
     /// v2: 읽기 실패를 "세션 id 없음"으로 저장하던 v1 항목을 버린다(구분이 불가능해 신뢰할 수 없음).
     private static let codexSessionIndexVersion = 2
     /// Grok 토큰 매핑(캐시분 분리·비용 신뢰 조건) 변경 시 Grok blob만 재파싱한다.
-    private static let grokParserVersion = 1
+    private static let grokParserVersion = 2
+    /// Pi usage mapping/dedup semantics. Bump when the direct usage paths or bucket mapping changes.
+    private static let piParserVersion = 3
+    /// Omp usage mapping/dedup semantics. Bump when the direct usage paths, bridge exclusion, or bucket mapping changes.
+    private static let ompParserVersion = 2
+    /// Omo/senpi session mapping. Bump when assistant/toolResult/compaction bucket rules change.
+    private static let omoParserVersion = 1
+    /// Kimi Code `usage.record` mapping/scope rules. Bump when the bucket mapping or scope filter changes.
+    private static let kimiParserVersion = 1
 
     private var claudeCache: [String: Blob] = [:]
     private var codexCache: [String: CodexBlob] = [:]
     private var codexSessionIDs: [String: CodexSessionProbe] = [:]
     private var geminiCache: [String: Blob] = [:]
     private var grokCache: [String: Blob] = [:]
+    private var piCache: [String: Blob] = [:]
+    private var ompCache: [String: Blob] = [:]
+    private var omoCache: [String: Blob] = [:]
+    private var kimiCache: [String: Blob] = [:]
     private var loaded = false
     private var dirty = false
     private var lastSave: Date?
@@ -89,7 +165,16 @@ actor LocalUsageCache {
     private let codexRoots: [URL]?
     private let geminiRoot: URL?
     private let grokRoot: URL?
+    private let geminiRoots: [URL]?
+    private let grokRoots: [URL]?
+    private let piRoots: [URL]?
+    private let ompRoots: [URL]?
+    private let omoRoots: [URL]?
+    private let kimiRoots: [URL]?
     private let fileURL: URL
+    /// Whether this cache reads and writes `fileURL` (`AppEnv.persistsToUserLocation`). Not private so
+    /// tests can check the gate without doing any IO.
+    nonisolated let persistsToDisk: Bool
     private let now: @Sendable () -> Date
     /// throwing probe 를 쓴다 — 읽기 실패(throw)와 "metadata 없음"(`nil`)은 인덱스에 남길지가 다르다.
     private let codexProbe: @Sendable (URL) throws -> String?
@@ -101,6 +186,9 @@ actor LocalUsageCache {
     init(claudeRoot: URL? = nil, claudeRoots: [URL]? = nil,
          codexRoot: URL? = nil, codexRoots: [URL]? = nil,
          geminiRoot: URL? = nil, grokRoot: URL? = nil,
+         geminiRoots: [URL]? = nil, grokRoots: [URL]? = nil,
+         piRoots: [URL]? = nil, ompRoots: [URL]? = nil, omoRoots: [URL]? = nil,
+         kimiRoots: [URL]? = nil,
          fileURL: URL? = nil, now: @escaping @Sendable () -> Date = Date.init,
          codexProbe: @escaping @Sendable (URL) throws -> String? = {
              try LocalUsageReader.probeCodexRolloutSessionID(at: $0)
@@ -113,8 +201,17 @@ actor LocalUsageCache {
         self.codexRoot = codexRoot
         self.codexRoots = codexRoots
         self.geminiRoot = geminiRoot
+        self.geminiRoots = geminiRoots
         self.grokRoot = grokRoot
+        self.grokRoots = grokRoots
+        self.piRoots = piRoots
+        self.ompRoots = ompRoots
+        self.omoRoots = omoRoots
+        self.kimiRoots = kimiRoots
         self.fileURL = fileURL ?? Self.defaultFileURL
+        // `LocalUsageProvider` uses `.shared`, so without this a single `refresh()` during `swift test`
+        // reads and rewrites the user's real usage-cache.json.
+        self.persistsToDisk = AppEnv.persistsToUserLocation(injectedFileURL: fileURL)
         self.now = now
         self.codexProbe = codexProbe
     }
@@ -135,7 +232,19 @@ actor LocalUsageCache {
         let roots = claudeRoots ?? claudeRoot.map { [$0] } ?? LocalUsageReader.claudeProjectRoots
         var all: [LocalUsageReader.Entry] = []
         for root in roots {
-            all += collect(root: root, since: modifiedSince, cache: &claudeCache) {
+            // Blobs cached before `Entry.sessionID` existed get it from their path, without a re-parse.
+            all += collect(root: root, since: modifiedSince, cache: &claudeCache,
+                           incremental: { url, offset in
+                LocalUsageReader.parseClaudeFile(url, fromOffset: offset, fmt: fmt)
+            }, annotate: { url, entries in
+                guard entries.contains(where: { $0.sessionID == nil }) else { return entries }
+                let session = LocalUsageReader.claudeSessionID(forTranscript: url)
+                return entries.map { entry in
+                    var entry = entry
+                    if entry.sessionID == nil { entry.sessionID = session }
+                    return entry
+                }
+            }) {
                 LocalUsageReader.parseClaudeFile($0, fmt: fmt)
             }
         }
@@ -146,7 +255,8 @@ actor LocalUsageCache {
     func codexEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
         ensureLoaded()
         let fmt = LocalUsageReader.localDayFormatter()
-        let roots = codexRoots ?? codexRoot.map { [$0] } ?? LocalUsageReader.codexScanRoots
+        let roots = codexRoots ?? codexRoot.map { [$0] } ?? LocalUsageReader.codexSessionRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "codex"))
         let (rollouts, includedPaths) = collectCodexRollouts(
             roots: roots,
             since: modifiedSince,
@@ -166,12 +276,17 @@ actor LocalUsageCache {
     func geminiEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
         ensureLoaded()
         let fmt = LocalUsageReader.localDayFormatter()
-        let r = collect(root: geminiRoot ?? LocalUsageReader.geminiTmpDir, since: modifiedSince,
-                        cache: &geminiCache, allowJSON: true) {
-            LocalUsageReader.parseGeminiFile($0, fmt: fmt)
+        let roots = geminiRoots ?? geminiRoot.map { [$0] } ?? LocalUsageReader.geminiScanRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "gemini"))
+        var all: [LocalUsageReader.Entry] = []
+        for root in roots {
+            all += collect(root: root, since: modifiedSince,
+                           cache: &geminiCache, allowJSON: true) {
+                LocalUsageReader.parseGeminiFile($0, fmt: fmt)
+            }
         }
         saveIfNeeded()
-        return r
+        return LocalUsageReader.dedupKeepMax(all)
     }
 
     func grokEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
@@ -181,20 +296,99 @@ actor LocalUsageCache {
         // 파싱 캐시 **앞**에 있어야 한다 — blob 은 updates.jsonl 의 mtime·size 로만 무효화되는데
         // 서브에이전트 판정 근거는 옆 파일(summary.json)이라, 파싱 안에서 걸러내면 늦게 쓰인
         // session_kind 가 blob 에 굳어 이중집계가 영구화된다.
-        let all = collect(root: grokRoot ?? LocalUsageReader.grokSessionsDir, since: modifiedSince,
-                          cache: &grokCache, include: LocalUsageReader.isGrokUsageFile) {
-            LocalUsageReader.parseGrokFile($0, fmt: fmt)
+        let roots = grokRoots ?? grokRoot.map { [$0] } ?? LocalUsageReader.grokSessionRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "grok"))
+        var all: [LocalUsageReader.Entry] = []
+        for root in roots {
+            all += collect(root: root, since: modifiedSince,
+                           cache: &grokCache, include: LocalUsageReader.isGrokUsageFile) {
+                LocalUsageReader.parseGrokFile($0, fmt: fmt)
+            }
         }
         saveIfNeeded()
         // fork 세션이 부모 updates 를 복사해도 같은 턴은 한 번만(전역 dedup).
         return LocalUsageReader.dedupKeepMax(all)
     }
 
+    func piEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
+        ensureLoaded()
+        let fmt = LocalUsageReader.localDayFormatter()
+        let roots = piRoots ?? CustomScanRoots.union(
+            defaults: LocalUsageReader.piSessionRoots,
+            extraRaw: CustomScanRoots.storedValue(for: "pi"))
+        var all: [LocalUsageReader.Entry] = []
+        for root in roots {
+            all += collect(root: root, since: modifiedSince, cache: &piCache) {
+                LocalUsageReader.parsePiFile($0, fmt: fmt)
+            }
+        }
+        saveIfNeeded()
+        return LocalUsageReader.dedupKeepMax(all)
+    }
+
+    func ompEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
+        ensureLoaded()
+        let fmt = LocalUsageReader.localDayFormatter()
+        let roots = ompRoots ?? CustomScanRoots.union(
+            defaults: LocalUsageReader.ompSessionRoots,
+            extraRaw: CustomScanRoots.storedValue(for: "omp"))
+        var all: [LocalUsageReader.Entry] = []
+        for root in roots {
+            all += collect(root: root, since: modifiedSince, cache: &ompCache,
+                           include: LocalUsageReader.isOmpUsageFile) {
+                LocalUsageReader.parseOmpFile($0, fmt: fmt)
+            }
+        }
+        saveIfNeeded()
+        return LocalUsageReader.dedupKeepMax(all)
+    }
+
+    func omoEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
+        ensureLoaded()
+        let fmt = LocalUsageReader.localDayFormatter()
+        let roots = omoRoots ?? CustomScanRoots.union(
+            defaults: LocalUsageReader.omoSessionRoots,
+            extraRaw: CustomScanRoots.storedValue(for: "omo"))
+        var all: [LocalUsageReader.Entry] = []
+        for root in roots {
+            all += collect(root: root, since: modifiedSince, cache: &omoCache) {
+                LocalUsageReader.parseOmoFile($0, fmt: fmt)
+            }
+        }
+        saveIfNeeded()
+        return LocalUsageReader.dedupKeepMax(all)
+    }
+
+    func kimiEntries(modifiedSince: Date) -> [LocalUsageReader.Entry] {
+        ensureLoaded()
+        let fmt = LocalUsageReader.localDayFormatter()
+        let roots = kimiRoots ?? CustomScanRoots.union(
+            defaults: LocalUsageReader.kimiSessionRoots,
+            extraRaw: CustomScanRoots.storedValue(for: "kimi_code"))
+        var all: [LocalUsageReader.Entry] = []
+        for root in roots {
+            all += collect(root: root, since: modifiedSince, cache: &kimiCache,
+                           include: LocalUsageReader.isKimiUsageFile) {
+                LocalUsageReader.parseKimiWireFile($0, fmt: fmt)
+            }
+        }
+        saveIfNeeded()
+        // A forked session copies its records; the content-based id folds the copy (global dedup).
+        return LocalUsageReader.dedupKeepMax(all)
+    }
+
     /// `include` 는 blob 캐시 조회 **전에** 평가된다 — 파일 밖 상태(옆 파일 등)에 의존하는 판정을
     /// 캐시에 굳히지 않기 위해서다.
+    /// `incremental` parses from a byte offset for append-only logs. When the cached blob has an
+    /// offset and the file grew, only the new tail is read and merged with the cached entries;
+    /// otherwise the file is parsed from the start and the resulting offset recorded.
+    /// `annotate` adjusts what is returned for a file, never what is cached.
     private func collect(root: URL, since: Date, cache: inout [String: Blob],
                          allowJSON: Bool = false, include: ((URL) -> Bool)? = nil,
-                         parse: (URL) -> [LocalUsageReader.Entry]) -> [LocalUsageReader.Entry] {
+                         incremental: ((URL, Int) -> (entries: [LocalUsageReader.Entry], newOffset: Int,
+                                                      costState: LocalUsageReader.ClaudeCostState?)?)? = nil,
+                         annotate: ((URL, [LocalUsageReader.Entry]) -> [LocalUsageReader.Entry])? = nil,
+                         parse: (URL) -> [LocalUsageReader.Entry]?) -> [LocalUsageReader.Entry] {
         let fm = FileManager.default
         guard let en = fm.enumerator(
             at: root,
@@ -210,14 +404,41 @@ actor LocalUsageCache {
                   let mtime = v.contentModificationDate, mtime >= since else { continue }
             let size = v.fileSize ?? 0
             let key = url.path
+            let fileEntries: [LocalUsageReader.Entry]
             if let blob = cache[key], blob.mtime == mtime, blob.size == size {
-                result.append(contentsOf: blob.entries)            // 변경 없음 → 재파싱 안 함
-            } else {
-                let entries = parse(url)
+                fileEntries = blob.attributedEntries            // 변경 없음 → 재파싱 안 함
+            } else if let incremental {
+                let prior = cache[key]
+                // Tail-parse only when the file strictly grew; a same-size rewrite or a
+                // truncation is re-read from the start.
+                let from = prior.flatMap { p in size > p.size ? p.offset : nil } ?? 0
+                if let tail = incremental(url, from) {
+                    let entries = from > 0
+                        ? LocalUsageReader.dedupKeepMax((prior?.entries ?? []) + tail.entries)
+                        : tail.entries
+                    let costState = tail.costState ?? (from > 0 ? prior?.claudeCostState : nil)
+                    let blob = Blob(mtime: mtime, size: size, entries: entries, offset: tail.newOffset,
+                                    claudeCostState: costState)
+                    cache[key] = blob
+                    dirty = true
+                    fileEntries = blob.attributedEntries
+                } else if let prior {
+                    fileEntries = prior.attributedEntries
+                } else {
+                    continue
+                }
+            } else if let entries = parse(url) {
                 cache[key] = Blob(mtime: mtime, size: size, entries: entries)
                 dirty = true
-                result.append(contentsOf: entries)
+                fileEntries = entries
+            } else if let blob = cache[key] {
+                // 일시적 읽기 실패는 현재 signature에 굳히지 않는다. 이전 blob을 쓰되,
+                // signature는 옛 상태로 남겨 다음 refresh에서 다시 읽게 한다.
+                fileEntries = blob.attributedEntries
+            } else {
+                continue
             }
+            result.append(contentsOf: annotate?(url, fileEntries) ?? fileEntries)
         }
         return result
     }
@@ -314,10 +535,20 @@ actor LocalUsageCache {
 
     // MARK: 영속화
 
+    /// Number of loaded blobs, used to observe the read gate: if a default-path cache read the user's
+    /// real file, hundreds of their blobs would show up next to a single fixture.
+    var cachedBlobCount: Int {
+        ensureLoaded()
+        return claudeCache.count + codexCache.count + geminiCache.count
+            + grokCache.count + piCache.count + ompCache.count + omoCache.count + kimiCache.count
+    }
+
     private func ensureLoaded() {
         guard !loaded else { return }
         loaded = true
-        guard let raw = try? Data(contentsOf: fileURL) else { return }
+        // Reads are gated too: a test that read the user's real cache would assert on fixtures mixed
+        // with live data.
+        guard persistsToDisk, let raw = try? Data(contentsOf: fileURL) else { return }
         // zlib 압축 스냅샷(현행) → 실패 시 평문 JSON(구버전 캐시) 폴백
         let data = (try? (raw as NSData).decompressed(using: .zlib) as Data) ?? raw
         guard let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
@@ -326,7 +557,15 @@ actor LocalUsageCache {
         codexSessionIDs = snap.codexSessionIDs
         geminiCache = snap.gemini
         grokCache = snap.grok
+        piCache = snap.pi
+        ompCache = snap.omp
+        omoCache = snap.omo
+        kimiCache = snap.kimi
 
+        if snap.claudeParserVersion != Self.claudeParserVersion {
+            claudeCache = [:]
+            dirty = true
+        }
         if snap.codexParserVersion != Self.codexParserVersion {
             codexCache = [:]
             dirty = true
@@ -337,6 +576,22 @@ actor LocalUsageCache {
         }
         if snap.grokParserVersion != Self.grokParserVersion {
             grokCache = [:]
+            dirty = true
+        }
+        if snap.piParserVersion != Self.piParserVersion {
+            piCache = [:]
+            dirty = true
+        }
+        if snap.ompParserVersion != Self.ompParserVersion {
+            ompCache = [:]
+            dirty = true
+        }
+        if snap.omoParserVersion != Self.omoParserVersion {
+            omoCache = [:]
+            dirty = true
+        }
+        if snap.kimiParserVersion != Self.kimiParserVersion {
+            kimiCache = [:]
             dirty = true
         }
     }
@@ -350,11 +605,16 @@ actor LocalUsageCache {
         codexCache = codexCache.filter { $0.value.mtime >= cutoff }
         geminiCache = geminiCache.filter { $0.value.mtime >= cutoff }
         grokCache = grokCache.filter { $0.value.mtime >= cutoff }
+        piCache = piCache.filter { $0.value.mtime >= cutoff }
+        ompCache = ompCache.filter { $0.value.mtime >= cutoff }
+        omoCache = omoCache.filter { $0.value.mtime >= cutoff }
+        kimiCache = kimiCache.filter { $0.value.mtime >= cutoff }
     }
 
     /// 변경이 있으면 디스크에 저장(최소 60초 간격으로 throttle — 잦은 쓰기 방지).
     private func saveIfNeeded() {
         guard dirty else { return }
+        guard persistsToDisk else { dirty = false; return }
         if let last = lastSave, now().timeIntervalSince(last) < 60 { return }
         prune()
         let snap = Snapshot(
@@ -363,9 +623,18 @@ actor LocalUsageCache {
             codexSessionIDs: codexSessionIDs,
             gemini: geminiCache,
             grok: grokCache,
+            pi: piCache,
+            omp: ompCache,
+            omo: omoCache,
+            kimi: kimiCache,
+            claudeParserVersion: Self.claudeParserVersion,
             codexParserVersion: Self.codexParserVersion,
             codexSessionIndexVersion: Self.codexSessionIndexVersion,
-            grokParserVersion: Self.grokParserVersion)
+            grokParserVersion: Self.grokParserVersion,
+            piParserVersion: Self.piParserVersion,
+            ompParserVersion: Self.ompParserVersion,
+            omoParserVersion: Self.omoParserVersion,
+            kimiParserVersion: Self.kimiParserVersion)
         if let data = try? JSONEncoder().encode(snap) {
             // JSON 은 zlib 로 크게 압축됨(수 MB → 수백 KB). 실패 시 평문 저장(로드가 양쪽 다 처리).
             let out = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data

@@ -125,12 +125,15 @@ final class UsageEnvironmentTests: XCTestCase {
     /// - `CompanionStore`: `PTB_STATE_DIR` 은 개발/QA 격리용
     /// - `OAuthLimitsProvider`: 의도적으로 프로세스 환경만 본다(자동 폴링 경로에서 셸 spawn 금지 —
     ///   해당 함수 주석 참조). 값이 필요한 사용량 스캔 쪽이 이미 셸 조회를 한다.
+    /// - `AppEnv`: the `PTB_PARITY` live-check flag — the same QA class as `PTB_STATE_DIR` above.
     func testNoProviderReadsUsageLocationEnvDirectly() throws {
         let allowed: Set<String> = [
             "UsageEnvironment.swift",
             "BinaryLocator.swift",
             "CompanionStore.swift",
+            "AppStatePaths.swift",
             "OAuthLimitsProvider.swift",
+            "AppEnv.swift",
         ]
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()    // PokeTokenBarTests
@@ -158,12 +161,64 @@ final class UsageEnvironmentTests: XCTestCase {
 
     /// 실제로 조회되는 이름 집합이 프로바이더 override 와 어긋나지 않게 고정한다.
     func testRegisteredNamesCoverEveryProviderOverride() {
-        for name in ["CLAUDE_CONFIG_DIR", "OPENCODE_DATA_DIR", "HERMES_HOME", "COPILOT_HOME", "GROK_HOME"] {
+        for name in [
+            "CLAUDE_CONFIG_DIR", "OPENCODE_DATA_DIR", "HERMES_HOME", "COPILOT_HOME", "GROK_HOME",
+            "CLOUD_CODE_URL", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+            "CURSOR_SESSION_TOKEN", "CURSOR_USAGE_API",
+            "KIRO_CLI_HOME", "KIRO_HOME", "CURSOR_DATA_DIR",
+            "OMP_CODING_AGENT_DIR", "OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR",
+            "ANTIGRAVITY_TOKEN_FILE", "KIMI_CODE_HOME", "XDG_DATA_HOME",
+        ] {
             XCTAssertTrue(UsageEnvironment.names.contains(name), "\(name) 이 조회 대상에서 빠졌다")
         }
         XCTAssertEqual(Set(UsageEnvironment.names).count, UsageEnvironment.names.count, "이름 중복")
         for name in UsageEnvironment.names {
             XCTAssertTrue(BinaryLocator.isShellSafeEnvironmentName(name), "\(name) 은 셸 조회가 거부한다")
         }
+    }
+
+    /// `environmentPaths("X")` / `UsageEnvironment.value("X")` 가 `names` 밖에 있으면
+    /// `value` 는 영원히 nil 이다 — KIRO_CLI_HOME 이 그 상태로 출고됐다(#236).
+    func testSourceLiteralEnvKeysAreAllRegistered() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/PokeTokenBar")
+        let pattern = try NSRegularExpression(
+            pattern: #"(?:environmentPaths|UsageEnvironment\.value)\("([A-Z][A-Z0-9_]+)"\)"#)
+        var missing: [String] = []
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(
+            at: sources, includingPropertiesForKeys: nil))
+        for case let url as URL in enumerator where url.pathExtension == "swift" {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let ns = text as NSString
+            for match in pattern.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let name = ns.substring(with: match.range(at: 1))
+                if !UsageEnvironment.names.contains(name) {
+                    missing.append("\(url.lastPathComponent): \(name)")
+                }
+            }
+        }
+        XCTAssertTrue(missing.isEmpty, "names 에 없는 조회: \(missing.joined(separator: ", "))")
+    }
+}
+
+/// The single rule for whether a store may touch its default (user) file.
+final class UserLocationGateTests: XCTestCase {
+    func testInjectedPathIsAlwaysLive() {
+        let tmp = URL(fileURLWithPath: "/tmp/whatever.json")
+        XCTAssertTrue(AppEnv.persistsToUserLocation(injectedFileURL: tmp, isBundledApp: false))
+        XCTAssertTrue(AppEnv.persistsToUserLocation(injectedFileURL: tmp, isBundledApp: true))
+    }
+
+    func testDefaultPathIsInertUnlessBundled() {
+        XCTAssertFalse(AppEnv.persistsToUserLocation(injectedFileURL: nil, isBundledApp: false))
+        XCTAssertTrue(AppEnv.persistsToUserLocation(injectedFileURL: nil, isBundledApp: true))
+    }
+
+    /// `swift test` is not an app bundle; if that ever changes, the gate above protects nothing.
+    func testTestBinaryIsNotABundledApp() {
+        XCTAssertFalse(AppEnv.isBundledApp)
     }
 }

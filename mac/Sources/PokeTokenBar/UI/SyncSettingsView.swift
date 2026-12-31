@@ -3,6 +3,7 @@ import PokeTokenBarKit
 
 /// The preview belongs to the controller. Reopening Devices always takes the
 /// user back to their pending decision even if the popover was dismissed.
+@MainActor
 struct SyncSettingsView: View {
     @Environment(CompanionStore.self) private var companion
     @Environment(MultiplayerStore.self) private var multiplayer

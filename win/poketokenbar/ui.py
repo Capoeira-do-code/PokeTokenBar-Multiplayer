@@ -8,6 +8,7 @@ an optional always-on-top floating pet that shows the sprite plus today's count.
 from __future__ import annotations
 
 import tkinter as tk
+import webbrowser
 from datetime import datetime, timezone
 from tkinter import font as tkfont, filedialog, messagebox, simpledialog, ttk
 
@@ -1169,11 +1170,16 @@ class MainWindow(tk.Toplevel):
         self.settings_sync_button = _action(
             section_bar, t("tab.sync"), lambda: self._select_settings_section("sync"))
         self.settings_sync_button.pack(side="left", padx=(6, 0))
+        self.settings_credits_button = _action(
+            section_bar, t("set.credits"), lambda: self._select_settings_section("credits"))
+        self.settings_credits_button.pack(side="left", padx=(6, 0))
 
         self.settings_body = tk.Frame(self.settings_tab, bg=PANEL)
         self.settings_body.pack(fill="both", expand=True)
         self.settings_general = tk.Frame(self.settings_body, bg=PANEL)
         self.settings_sync = tk.Frame(self.settings_body, bg=PANEL)
+        self.settings_credits = tk.Frame(self.settings_body, bg=PANEL)
+        self._build_credits()
         footer = tk.Frame(self.settings_general, bg=PANEL)
         footer.pack(side="bottom", fill="x", padx=20, pady=(0, 14))
         _action(footer, t("set.save"), self._save_settings).pack(side="right")
@@ -1269,16 +1275,42 @@ class MainWindow(tk.Toplevel):
         self._last_floating_pet = cfg.floating_pet
         self._select_settings_section("general")
 
+    def _build_credits(self):
+        wrap = self._page(self.settings_credits)
+        text_block(wrap, "PokeTokenBar Multiplayer", size=15, color=FG, bold=True).pack(
+            fill="x", pady=(8, 15))
+        body = inset_group(wrap, padx=14, pady=14)
+        projects = (
+            ("set.edition", "Capoeira do code", "Capoeira-do-code/PokeTokenBar-Multiplayer"),
+            ("set.original", "PokeTokenBar · chattymin", "chattymin/PokeTokenBar"),
+            ("set.windows_port", "PokeTokenBar for Windows · NMHK-134711",
+             "NMHK-134711/PokeTokenBar-for-Windows"),
+        )
+        self.credit_links = []
+        for index, (role, author, slug) in enumerate(projects):
+            if index:
+                tk.Frame(body, bg=EDGE, height=1).pack(fill="x", pady=12)
+            row = tk.Frame(body, bg=GROUP)
+            row.pack(fill="x")
+            link = _action(row, "GitHub ↗", lambda repo=slug: webbrowser.open(
+                "https://github.com/" + repo), secondary=True)
+            link.pack(side="right", padx=(10, 0))
+            self.credit_links.append(link)
+            text_block(row, t(role)).pack(fill="x")
+            text_block(row, author, size=11, color=FG, bold=True).pack(fill="x", pady=(3, 0))
+
     def _select_settings_section(self, section: str) -> None:
-        sync = section == "sync"
-        visible, hidden = ((self.settings_sync, self.settings_general) if sync else
-                           (self.settings_general, self.settings_sync))
-        hidden.place_forget()
-        visible.place(x=0, y=0, relwidth=1, relheight=1)
-        if sync:
+        for key, frame, button in (
+                ("general", self.settings_general, self.settings_general_button),
+                ("sync", self.settings_sync, self.settings_sync_button),
+                ("credits", self.settings_credits, self.settings_credits_button)):
+            if key == section:
+                frame.place(x=0, y=0, relwidth=1, relheight=1)
+            else:
+                frame.place_forget()
+            button.configure(style="ScopeActive.TButton" if key == section else "Scope.TButton")
+        if section == "sync":
             self.after_idle(self._render_sync)
-        self.settings_general_button.configure(style="Scope.TButton" if sync else "ScopeActive.TButton")
-        self.settings_sync_button.configure(style="ScopeActive.TButton" if sync else "Scope.TButton")
 
     def _save_settings(self) -> None:
         """Validate every field, apply what is valid, and prove the write landed.

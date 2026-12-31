@@ -1,5 +1,6 @@
 import SwiftUI
 
+@MainActor
 struct ShopView: View {
     @Environment(MacTradeController.self) private var trade
     @Environment(MacSyncController.self) private var sync
@@ -10,7 +11,8 @@ struct ShopView: View {
     // Keep a single inline confirmation, including the extra shiny safeguard.
     // Presenting a sheet from a transient popover can leave it orphaned.
     @State private var selection: ShopEntry?
-    @State private var shinyWarning = false
+    @State private var units = 1
+    @State private var valuableWarning = false
     private var l: L { store.l }
     private var busy: Bool { trade.isActive || sync.isActive }
 
@@ -37,12 +39,16 @@ struct ShopView: View {
                         InventoryRow(entry: entry, l: l, count: quantity(entry)) {
                             offer(entry)
                         } confirmation: {
+                            if case .egg = entry, !store.hasActive {
+                                Text(l.eggShopLockedHint).font(.caption).foregroundStyle(.secondary)
+                            }
                             if selection == entry && canBuy(entry) {
                                 confirmation(entry)
                             }
                         }
                     }
                 }
+                .reservesScrollerLane()
             }
 
             if store.availableTokens == 0 {
@@ -53,6 +59,7 @@ struct ShopView: View {
         }
         .frame(maxHeight: 480)
         .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: store.availableTokens) { reset() }
         .onChange(of: busy) { reset() }
         .onChange(of: store.displayName) { reset() }
     }
@@ -73,7 +80,7 @@ struct ShopView: View {
         switch entry {
         case .item(let kind): l.buyConfirm(l.itemName(kind))
         case .egg(let tier):
-            selection == entry && shinyWarning ? l.freshEggShinyWarning : l.eggConfirm(store.displayName, l.eggName(tier))
+            selection == entry && valuableWarning ? (store.rarity == .legendary ? l.freshEggLegendaryWarning : l.freshEggShinyWarning) : l.eggConfirm(store.displayName, l.eggName(tier))
         }
     }
 
@@ -86,13 +93,14 @@ struct ShopView: View {
         } else {
             let available = canBuy(entry)
             VStack(spacing: 5) {
-                Text(TokenFormatter.compact(entry.price))
+                Text(TokenFormatter.compact(store.price(of: entry)))
                     .font(.callout.weight(.medium)).monospacedDigit()
-                    .accessibilityLabel(l.shopPriceLabel + " " + TokenFormatter.grouped(entry.price))
-                    .help(TokenFormatter.grouped(entry.price))
+                    .accessibilityLabel(l.shopPriceLabel + " " + TokenFormatter.grouped(store.price(of: entry)))
+                    .help(TokenFormatter.grouped(store.price(of: entry)))
                 if selection != entry || !available {
                     Button {
-                        shinyWarning = false
+                        units = 1
+                        valuableWarning = false
                         selection = entry
                     } label: {
                         Text(l.buy)
@@ -114,12 +122,19 @@ struct ShopView: View {
     private func confirmation(_ entry: ShopEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(prompt(entry)).font(.callout.weight(.medium))
-                .foregroundStyle(shinyWarning ? Color.orange : Color.primary)
+                .foregroundStyle(valuableWarning ? Color.orange : Color.primary)
+            if case .item(let kind) = entry, store.maxBuyCount(kind) > 1 {
+                Stepper(value: $units, in: 1...store.maxBuyCount(kind)) {
+                    Text("×\(units)  ·  \(TokenFormatter.grouped(store.price(of: entry) * units))")
+                        .font(.callout.monospacedDigit())
+                        .accessibilityLabel(l.shopPriceLabel + " " + String(store.price(of: entry) * units))
+                }
+            }
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 Button(l.cancel) { reset() }
-                if shinyWarning {
-                    Button(l.freshEggDiscardShiny, role: .destructive) { commit(entry) }
+                if valuableWarning {
+                    Button(store.rarity == .legendary ? l.freshEggDiscardValuable : l.freshEggDiscardShiny, role: .destructive) { commit(entry) }
                         .disabled(busy)
                 } else {
                     Button(l.buy) { commit(entry) }
@@ -133,7 +148,7 @@ struct ShopView: View {
 
     private func reset() {
         selection = nil
-        shinyWarning = false
+        valuableWarning = false
     }
 
     private func commit(_ entry: ShopEntry) {
@@ -141,10 +156,10 @@ struct ShopView: View {
         switch entry {
         case .item(let kind):
             reset()
-            multiplayer.buy(kind)
+            multiplayer.buy(kind, count: units)
         case .egg(let tier):
-            if store.currentIsShiny && !shinyWarning {
-                shinyWarning = true
+            if store.isHighValueCompanion && !valuableWarning {
+                valuableWarning = true
                 return
             }
             reset()

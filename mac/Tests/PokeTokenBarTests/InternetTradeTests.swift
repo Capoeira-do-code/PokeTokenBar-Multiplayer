@@ -23,11 +23,18 @@ final class InternetTradeTests: XCTestCase {
 
         var save = CompanionState()
         save.usedSinceInstall = 100
-        save.inventory = ["mint": 2]
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: "ptb-test-" + UUID().uuidString))
+        save.usedSinceInstall += 2 * Mint.price
+        save.eggPrayers = PrayerRecord(count: 4)
         try JSONEncoder().encode(save).write(to: CompanionStore.defaultURL())
-        let companion = CompanionStore()
+        let companion = CompanionStore(defaults: preferences)
         let usage = UsageStore(providers: [], autoRefresh: false)
         let store = MultiplayerStore(companion: companion, usage: usage)
+        let purchases = store.ledger.events(ofType: .shopPurchased).count
+        XCTAssertFalse(store.buy(.mint, count: 3))
+        XCTAssertTrue(store.buy(.mint, count: 2))
+        XCTAssertEqual(store.ledger.events(ofType: .shopPurchased).count, purchases + 2)
+        XCTAssertEqual(try store.spendableTokens(), 100)
         let trade = MacTradeController(store: store)
         let peer = Process()
         let input = Pipe(), output = Pipe()
@@ -87,6 +94,7 @@ final class InternetTradeTests: XCTestCase {
         XCTAssertEqual(store.tradeHistory.count, 1)
         XCTAssertTrue(UUID(uuidString: remoteID) == store.tradeHistory.first?.tradeID && !remoteID.isEmpty)
         XCTAssertEqual(try store.spendableTokens(), 85)
+        XCTAssertEqual(companion.state.eggPrayers?.count, 4)
         XCTAssertEqual(try store.currentInventory(), PortableInventory(rareCandy: 1, mint: 1))
     }
 }

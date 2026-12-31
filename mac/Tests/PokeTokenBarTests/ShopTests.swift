@@ -121,6 +121,74 @@ final class ShopTests: XCTestCase {
         XCTAssertEqual(s2.availableTokens, 1_000_000_000 - RareCandy.price)
     }
 
+    // MARK: 수량 구매 (buy(_:count:) / maxBuyCount)
+
+    /// 최대 수량 = 잔액 ÷ 가격(내림). 가격 미만이면 0.
+    func testMaxBuyCountIsFloorOfWalletOverPrice() {
+        XCTAssertEqual(store(used: 1_200_000_000).maxBuyCount(.rareCandy), 2)
+        XCTAssertEqual(store(used: 1_200_000_000).maxBuyCount(.mint), 12)
+        XCTAssertEqual(store(used: RareCandy.price - 1).maxBuyCount(.rareCandy), 0)
+    }
+
+    /// 보유형은 잔액이 여러 개 값이어도 최대 1, 보유 후엔 0(재구매 불가).
+    func testMaxBuyCountCapsPassiveAtOne() {
+        let s = store(used: 10 * ShinyCharm.price)
+        XCTAssertEqual(s.maxBuyCount(.shinyCharm), 1)
+        XCTAssertFalse(s.buy(.shinyCharm, count: 2), "보유형 2개 구매는 거부")
+        XCTAssertEqual(s.state.spentTokens, 0)
+        XCTAssertTrue(s.buy(.shinyCharm))
+        XCTAssertEqual(s.maxBuyCount(.shinyCharm), 0)
+    }
+
+    /// N개 구매 = 지갑 price×N 차감, 인벤토리 +N(기존 재고에 합산), 성장 미터 불변.
+    func testBuyCountDebitsTotalAndCreditsInventory() {
+        let s = store(used: 2_000_000_000, rareCandy: 1)
+        XCTAssertTrue(s.buy(.rareCandy, count: 3))
+        XCTAssertEqual(s.rareCandyCount, 4)
+        XCTAssertEqual(s.state.spentTokens, 3 * RareCandy.price)
+        XCTAssertEqual(s.availableTokens, 2_000_000_000 - 3 * RareCandy.price)
+        XCTAssertEqual(s.state.usedSinceInstall, 2_000_000_000, "성장 미터(usedSinceInstall)는 불변")
+    }
+
+    /// 잔액을 정확히 소진하는 최대 수량까지는 성공.
+    func testBuyExactlyMaxCountEmptiesWallet() {
+        let s = store(used: 3 * RareCandy.price)
+        XCTAssertTrue(s.buy(.rareCandy, count: s.maxBuyCount(.rareCandy)))
+        XCTAssertEqual(s.rareCandyCount, 3)
+        XCTAssertEqual(s.availableTokens, 0)
+    }
+
+    /// 잔액을 넘는 수량은 부분 구매 없이 전부 거부 — 살 수 있는 만큼만 사고 끝나면 안 된다.
+    func testBuyCountAboveAffordableIsNoOp() {
+        let s = store(used: 1_200_000_000)   // 2개까지 가능
+        XCTAssertFalse(s.buy(.rareCandy, count: 3))
+        XCTAssertEqual(s.rareCandyCount, 0)
+        XCTAssertEqual(s.state.spentTokens, 0)
+    }
+
+    /// 0·음수 수량은 no-op(음수 차감으로 잔액이 늘어나는 경로 차단).
+    func testBuyNonPositiveCountIsNoOp() {
+        let s = store(used: 1_000_000_000)
+        XCTAssertFalse(s.buy(.rareCandy, count: 0))
+        XCTAssertFalse(s.buy(.rareCandy, count: -1))
+        XCTAssertEqual(s.rareCandyCount, 0)
+        XCTAssertEqual(s.state.spentTokens, 0)
+    }
+
+    /// [영속] 수량 구매도 재시작 후 지출·재고가 유지된다.
+    func testBuyCountPersistsAcrossRestart() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("shop-bulk-\(UUID().uuidString).json")
+        let json = "{\"installBaselineSet\":true,\"usedSinceInstall\":1000000000,\"spentTokens\":0,"
+            + "\"lastDate\":\"d\",\"dex\":[],\"collectedFinals\":[]}"
+        try? json.data(using: .utf8)!.write(to: url)
+        let s1 = CompanionStore(provider: ShopNoProvider(), clock: { self.now }, fileURL: url, rng: SeededRNG(seed: 1))
+        XCTAssertTrue(s1.buy(.mint, count: 4))
+
+        let s2 = CompanionStore(provider: ShopNoProvider(), clock: { self.now }, fileURL: url, rng: SeededRNG(seed: 1))
+        XCTAssertEqual(s2.itemCount(.mint), 4, "재고 영속")
+        XCTAssertEqual(s2.state.spentTokens, 4 * Mint.price, "지출 영속")
+    }
+
     // MARK: 정렬 (가격 저렴한 순 + 구매 완료 보유형 맨 아래)
 
     /// 상점 목록은 가격 오름차순(민트 100M < 사탕 500M < 이로치 부적 3B).
@@ -169,14 +237,24 @@ final class ShopTests: XCTestCase {
         XCTAssertEqual(prices, prices.sorted(), "가격 상수가 바뀌어도 오름차순 불변식 유지")
     }
 
-    /// 활성 포켓몬이 없으면(알 상태) 리롤 대상이 없어 알은 **등급 알까지 전부** 목록에서 빠진다.
-    /// 프리미엄 알만 알 상태에서 살 수 있게 하는 안은 채택하지 않았다 — 기존 새 알과 게이트를 통일한다.
-    func testShopEntriesOmitsFreshEggWhenNoActive() {
-        let s = store(used: 5_000_000_000)   // active 없음
+    /// 활성 포켓몬이 없어도(알 상태) 알 3종은 목록에 **남는다** — 숨기면 "상점에 알이 원래 없다"로
+    /// 읽힌다. 대신 구매는 `canBuyEgg` 의 `hasActive` 게이트가 전부 막는다(EggCard 는 비활성 버튼 +
+    /// 사유 한 줄). 잔액이 충분한 상태로 검증해 게이트가 잔액이 아니라 hasActive 에서 걸림을 확인한다.
+    func testShopEntriesKeepsEggsVisibleButUnbuyableWhenNoActive() {
+        let s = store(used: 5_000_000_000)   // active 없음, 잔액은 전 티어 가격 이상
         XCTAssertFalse(s.hasActive)
-        XCTAssertEqual(s.shopEntries, [.item(.mint), .item(.rareCandy), .item(.shinyCharm)])
+        XCTAssertEqual(s.shopEntries,
+                       [.item(.mint),        // 100M
+                        .item(.rareCandy),   // 500M
+                        .egg(nil),           // 1B
+                        .egg(.uncommon),     // 2.5B
+                        .item(.shinyCharm),  // 3B
+                        .egg(.rare)])        // 4B
         for tier in FreshEgg.shopTiers {
-            XCTAssertFalse(s.shopEntries.contains(.egg(tier)), "알 상태에선 \(tier?.rawValue ?? "기본") 알도 미노출")
+            XCTAssertTrue(s.shopEntries.contains(.egg(tier)), "알 상태에서도 \(tier?.rawValue ?? "기본") 알은 노출 유지")
+            XCTAssertFalse(s.canBuyEgg(tier), "노출은 되지만 \(tier?.rawValue ?? "기본") 알 구매는 hasActive 게이트로 차단")
+            XCTAssertFalse(s.buyEgg(tier), "buyEgg 도 no-op — 토큰이 빠져나가면 안 된다")
         }
+        XCTAssertEqual(s.availableTokens, 5_000_000_000, "차단된 구매 시도로 잔액이 줄지 않는다")
     }
 }

@@ -1,5 +1,6 @@
 import SwiftUI
 
+@MainActor
 struct BagView: View {
     @Environment(MacTradeController.self) private var trade
     @Environment(MacSyncController.self) private var sync
@@ -8,6 +9,7 @@ struct BagView: View {
     let nav: PopoverNavigation
     @State private var selection: ItemKind?
 
+    @State private var candyCount = 1
     private var l: L { store.l }
     private var busy: Bool { trade.isActive || sync.isActive }
 
@@ -45,7 +47,7 @@ struct BagView: View {
                                         .help(l.shinyCharmEffectHint)
                                         .accessibilityLabel(l.shinyCharmEffectHint)
                                 } else if store.hasActive && selection != item.kind {
-                                    Button(l.useItem) { selection = item.kind }
+                                    Button(l.useItem) { candyCount = 1; selection = item.kind }
                                         .controlSize(.small)
                                         .disabled(busy || !canUse(item.kind))
                                         .help(item.kind == .rareCandy
@@ -54,6 +56,7 @@ struct BagView: View {
                                 }
                             } confirmation: {
                                 if selection == item.kind && canUse(item.kind) {
+                                    if item.kind == .rareCandy { candyPreview }
                                     Text(l.useOnCurrent(store.displayName))
                                         .font(.callout.weight(.medium))
                                     HStack {
@@ -88,12 +91,32 @@ struct BagView: View {
                     }
                     .padding(.horizontal, 4)
                 }
+                .reservesScrollerLane()
             }
         }
         .frame(maxHeight: 480)
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: busy) { selection = nil }
         .onChange(of: store.displayName) { selection = nil }
+    }
+
+    @ViewBuilder private var candyPreview: some View {
+        if let plan = store.planRareCandyUse(count: candyCount) {
+            if store.maxRareCandyUseCount > 1 {
+                Stepper(value: $candyCount, in: 1...store.maxRareCandyUseCount) {
+                    Text("×\(plan.count)  ·  +\(TokenFormatter.compact(plan.xp)) XP")
+                        .font(.callout.monospacedDigit())
+                }
+            }
+            if plan.graduates { Text(l.candyGraduates).font(.caption) }
+            if plan.discardedXP > 0 {
+                Text(l.candyDiscardedXP(TokenFormatter.compact(plan.discardedXP)))
+                    .font(.caption).foregroundStyle(.orange)
+            } else if plan.evolves && !plan.graduates {
+                Text(l.candyCarryoverXP(TokenFormatter.compact(plan.carryoverXP)))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func canUse(_ kind: ItemKind) -> Bool {
@@ -107,11 +130,12 @@ struct BagView: View {
     private func use(_ kind: ItemKind) {
         guard !busy, canUse(kind) else { return }
         selection = nil
-        multiplayer.use(kind)
+        multiplayer.use(kind, count: kind == .rareCandy ? min(candyCount, store.maxRareCandyUseCount) : 1)
         nav.tab = .home
     }
 }
 
+@MainActor
 struct InventoryList<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
@@ -127,6 +151,7 @@ struct InventoryList<Content: View>: View {
 }
 
 /// Keep artwork and actions aligned, but give inline confirmations the full text column.
+@MainActor
 struct InventoryRow<Action: View, Confirmation: View>: View {
     let entry: ShopEntry
     let l: L

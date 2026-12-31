@@ -462,16 +462,20 @@ final class MultiplayerStore {
     }
 
     @discardableResult
-    func buy(_ kind: ItemKind) -> Bool {
-        guard let price = kind.shopPrice,
-              tradeLedger.availableTokens(walletSpendable: companion.availableTokens) >= price,
-              companion.buy(kind) else { return false }
+    func buy(_ kind: ItemKind, count: Int = 1) -> Bool {
+        guard count > 0, count <= companion.maxBuyCount(kind),
+              let price = companion.price(of: kind), price > 0,
+              tradeLedger.availableTokens(walletSpendable: companion.availableTokens) / price >= count,
+              companion.buy(kind, count: count) else { return false }
         do {
-            try ledger.append(
-                profileID: identity.profileID, deviceID: identity.deviceID,
-                timestampMs: Self.nowMs, type: .shopPurchased,
-                payload: EventPayload.shopPurchased(
-                    purchaseID: UUID(), item: Self.portableItemName(kind), price: price))
+            // Protocol v1 records one unit per purchase on both clients.
+            for _ in 0..<count {
+                try ledger.append(
+                    profileID: identity.profileID, deviceID: identity.deviceID,
+                    timestampMs: Self.nowMs, type: .shopPurchased,
+                    payload: EventPayload.shopPurchased(
+                        purchaseID: UUID(), item: Self.portableItemName(kind), price: price))
+            }
             try takeNativeSnapshot()
             try persistSharedMetadata()
             try persist()
@@ -485,7 +489,7 @@ final class MultiplayerStore {
     @discardableResult
     func buyEgg(_ tier: Rarity?) -> Bool {
         let activeBefore = try? currentPortableSave().payload.active?.pokemonID
-        let price = FreshEgg.price(guaranteeing: tier)
+        let price = companion.price(of: .egg(tier))
         guard tradeLedger.availableTokens(walletSpendable: companion.availableTokens) >= price,
               activeBefore.map({ !tradeLedger.reservedPokemon.contains($0) }) ?? true,
               companion.buyEgg(tier) else { return false }
@@ -513,29 +517,30 @@ final class MultiplayerStore {
         return true
     }
 
-    func use(_ kind: ItemKind) {
+    func use(_ kind: ItemKind, count: Int = 1) {
+        guard count > 0, kind == .rareCandy || count == 1 else { return }
         let beforeSave = try? currentPortableSave()
         let before = beforeSave?.payload.inventory ?? PortableInventory()
         let available = tradeLedger.availableItems(ownedItems: before)
-        guard Self.itemCount(kind, in: available) > 0 else {
+        guard Self.itemCount(kind, in: available) >= count else {
             errorMessage = "That item is reserved by an in-progress trade."
             return
         }
         switch kind {
-        case .rareCandy: _ = companion.useRareCandy()
+        case .rareCandy: _ = companion.useRareCandy(count: count)
         case .mint: _ = companion.useMint()
         case .shinyCharm: return
         }
-        guard let afterSave = try? currentPortableSave(),
-              Self.itemCount(kind, in: afterSave.payload.inventory)
-                < Self.itemCount(kind, in: before) else { return }
+        guard let afterSave = try? currentPortableSave() else { return }
+        let consumed = Self.itemCount(kind, in: before) - Self.itemCount(kind, in: afterSave.payload.inventory)
+        guard consumed > 0 else { return }
         do {
             try ledger.append(
                 profileID: identity.profileID, deviceID: identity.deviceID,
                 timestampMs: Self.nowMs, type: .itemUsed,
                 payload: EventPayload.itemUsed(
-                    item: Self.portableItemName(kind), count: 1,
-                    pokemonID: afterSave.payload.active?.pokemonID,
+                    item: Self.portableItemName(kind), count: consumed,
+                    pokemonID: beforeSave?.payload.active?.pokemonID,
                     natureAfter: kind == .mint
                         ? afterSave.payload.collection.first(where: {
                             $0.id == afterSave.payload.active?.pokemonID
@@ -547,7 +552,7 @@ final class MultiplayerStore {
                     profileID: identity.profileID, deviceID: identity.deviceID,
                     timestampMs: Self.nowMs, type: .pokemonProgressed,
                     payload: EventPayload.pokemonProgressed(
-                        pokemonID: active.pokemonID, amount: RareCandy.xp,
+                        pokemonID: active.pokemonID, amount: RareCandy.xp * consumed,
                         stageIndexAfter: pokemon.stageIndex,
                         stageProgressPpmAfter: active.stageProgressPpm))
                 if let previous = beforeSave?.payload.collection.first(where: { $0.id == active.pokemonID }),
@@ -566,7 +571,7 @@ final class MultiplayerStore {
                     profileID: identity.profileID, deviceID: identity.deviceID,
                     timestampMs: Self.nowMs, type: .pokemonProgressed,
                     payload: EventPayload.pokemonProgressed(
-                        pokemonID: previous.pokemonID, amount: RareCandy.xp,
+                        pokemonID: previous.pokemonID, amount: RareCandy.xp * consumed,
                         stageIndexAfter: graduated.stageIndex, stageProgressPpmAfter: 1_000_000))
                 try ledger.append(
                     profileID: identity.profileID, deviceID: identity.deviceID,
@@ -693,6 +698,7 @@ final class MultiplayerStore {
         let decoded = try companion.decodedTransfer(
             save.encoded(), appVersion: appVersion, deviceName: displayName)
         var envelope = decoded.envelope
+        envelope.state.retainLocalDetails(from: companion.state)
         if recoveryXP > 0 {
             if envelope.state.active != nil {
                 let current = min(max(0, envelope.state.active?.usedAtStage ?? 0),

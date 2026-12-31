@@ -20,6 +20,7 @@ final class UpdateChecker {
 
     let currentVersion: String
     let currentCommit: String
+    private let defaults: UserDefaults
     private let clock: () -> Date
     private var lastChecked: Date?
 
@@ -28,7 +29,7 @@ final class UpdateChecker {
     }
 
     init(currentVersion: String? = nil, currentCommit: String? = nil,
-         clock: @escaping () -> Date = Date.init) {
+         defaults: UserDefaults = .standard, clock: @escaping () -> Date = Date.init) {
         self.currentVersion = currentVersion
             ?? (Bundle.main.object(
                 forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0"
@@ -36,12 +37,12 @@ final class UpdateChecker {
             ?? (Bundle.main.object(forInfoDictionaryKey: "PTBSourceCommit") as? String) ?? ""
         self.currentCommit = Self.isCommitSHA(embedded) ? embedded.lowercased() : ""
         self.clock = clock
+        self.defaults = defaults
     }
 
     /// Ask GitHub whether `main` contains commits beyond this exact build.
     func check(minInterval: TimeInterval = 1800) async {
         if let last = lastChecked, clock().timeIntervalSince(last) < minInterval { return }
-        lastChecked = clock()
         guard !currentCommit.isEmpty,
               let url = URL(string: "https://api.github.com/repos/\(Self.repository)/compare/\(currentCommit)...main")
         else { return }
@@ -51,14 +52,18 @@ final class UpdateChecker {
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return }
 
+        guard let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = result["status"] as? String else { return }
         let candidate = Self.parseComparison(data)
-        let skipped = UserDefaults.standard.string(forKey: "skippedUpdateCommit")
+        guard candidate != nil || status == "identical" || status == "behind" else { return }
+        lastChecked = clock()
+        let skipped = defaults.string(forKey: "skippedUpdateCommit")
         available = candidate?.revision == skipped ? nil : candidate
     }
 
     func skipCurrent() {
         if let revision = available?.revision {
-            UserDefaults.standard.set(revision, forKey: "skippedUpdateCommit")
+            defaults.set(revision, forKey: "skippedUpdateCommit")
         }
         available = nil
     }

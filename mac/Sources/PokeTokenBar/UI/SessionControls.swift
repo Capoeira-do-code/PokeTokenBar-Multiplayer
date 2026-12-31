@@ -30,6 +30,7 @@ enum SessionInput {
     }
 }
 
+@MainActor
 struct CopyButton: View {
     @Environment(CompanionStore.self) private var companion
     let value: String
@@ -56,6 +57,7 @@ struct CopyButton: View {
 
 /// Matches the inset groups used by Settings. Wrapping a Form in the
 /// popover's own ScrollView would give the session two vertical scrollers.
+@MainActor
 struct InsetSection<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     let title: String?
@@ -88,11 +90,13 @@ struct InsetSection<Content: View>: View {
     }
 }
 
+@MainActor
 struct InsetDivider: View {
     var body: some View { Divider().padding(.horizontal, 12) }
 }
 
 /// Keep the switch on the trailing edge even when a label wraps.
+@MainActor
 struct SettingsToggle: View {
     let title: String
     var hint: String? = nil
@@ -118,6 +122,7 @@ struct SettingsToggle: View {
 
 /// The controller owns published codes. Joining and hosting share validation
 /// with device sync, but only the host needs to choose a network for a trade.
+@MainActor
 struct SessionControls: View {
     @Environment(CompanionStore.self) private var companion
     @Environment(MultiplayerStore.self) private var store

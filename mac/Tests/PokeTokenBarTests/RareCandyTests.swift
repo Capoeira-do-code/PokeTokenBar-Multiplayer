@@ -15,8 +15,9 @@ private let rcLinear3 = rcLine(base: 1, tree: rcNode(1, [rcNode(2, [rcNode(3)])]
 private let rcNoEvo = rcLine(base: 20, tree: rcNode(20))                              // 커먼 1형태: 750M 단일
 private let rcNow = Date(timeIntervalSince1970: 1_700_000_000)
 
-private func w(_ key: String, _ kind: WindowClass, _ util: Double, name: String = "T") -> CandyWindow {
-    CandyWindow(key: key, name: name, kind: kind, utilization: util)
+private func w(_ key: String, _ kind: WindowClass, _ util: Double, name: String = "T",
+               epoch: String? = nil) -> CandyWindow {
+    CandyWindow(key: key, name: name, kind: kind, utilization: util, epoch: epoch)
 }
 
 /// line() 이 throw 하는 provider — 라인 미로딩(오프라인/재시작 직후) 상태 재현용.
@@ -32,20 +33,26 @@ private struct RCLineThrows: PokeProviding {
 final class CandyGrantEvaluationTests: XCTestCase {
     func testSessionGrantsOne() {
         var tier: [String: Int] = [:]
-        let grants = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 100)], grantTier: &tier)
+        var epochs: [String: String] = [:]
+        let grants = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 100)], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertEqual(grants.map(\.count), [1])
         XCTAssertEqual(tier["s"], 1)
     }
 
     func testWeeklyGrantsFive() {
         var tier: [String: Int] = [:]
-        let grants = CompanionStore.evaluateCandyGrants(windows: [w("wk", .weekly, 100)], grantTier: &tier)
+        var epochs: [String: String] = [:]
+        let grants = CompanionStore.evaluateCandyGrants(
+            windows: [w("wk", .weekly, 100)], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertEqual(grants.map(\.count), [RareCandy.weeklyGrant])
     }
 
     func testBelow100NoGrant() {
         var tier: [String: Int] = [:]
-        let grants = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 99.9)], grantTier: &tier)
+        var epochs: [String: String] = [:]
+        let grants = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 99.9)], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertTrue(grants.isEmpty)
         XCTAssertNil(tier["s"])
     }
@@ -53,37 +60,165 @@ final class CandyGrantEvaluationTests: XCTestCase {
     /// 같은 tier 유지 중엔 재지급 안 함(80·81·84… 억제의 사탕 버전).
     func testNoDoubleGrantWhileAt100() {
         var tier: [String: Int] = [:]
-        _ = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 100)], grantTier: &tier)
-        let again = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 100)], grantTier: &tier)
+        var epochs: [String: String] = [:]
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 100, epoch: "E1")], grantTier: &tier, windowEpoch: &epochs)
+        let again = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 100, epoch: "E1")], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertTrue(again.isEmpty, "이미 지급한 창은 재지급 안 함")
     }
 
     /// 100% 아래로 내려가면 재무장(맵에서 제거) → 다시 채우면 재지급.
     func testRearmAfterDropBelow100() {
         var tier: [String: Int] = [:]
-        _ = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 100)], grantTier: &tier)
-        _ = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 40)], grantTier: &tier)
+        var epochs: [String: String] = [:]
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 100)], grantTier: &tier, windowEpoch: &epochs)
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 40)], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertNil(tier["s"], "경고선 아래 → 제거(재무장)")
-        let regrant = CompanionStore.evaluateCandyGrants(windows: [w("s", .session, 100)], grantTier: &tier)
+        let regrant = CompanionStore.evaluateCandyGrants(
+            windows: [w("s", .session, 100)], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertEqual(regrant.map(\.count), [1], "리셋 후 다시 채우면 재지급")
+    }
+
+    /// [#326] 창이 리셋됐는데 앱이 중간 &lt;100% 샘플을 못 보면(슬립·종료) util 은 계속 100%다.
+    /// key 는 안정(claude.fiveHour)이라 util-only 재무장은 안 되고, epoch(`resets_at`) 교체로 재무장한다.
+    func testRearmWhenWindowEpochAdvancesWhileStillAt100() {
+        var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.fiveHour", .session, 100, epoch: "2026-09-17T10:00:00Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(tier["claude.fiveHour"], 1)
+
+        let grants = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.fiveHour", .session, 100, epoch: "2026-09-17T15:00:00Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(grants.map(\.count), [1], "새 창 epoch + 100% 는 재지급(슬립 중 리셋 누락 방지)")
+        XCTAssertEqual(epochs["claude.fiveHour"], "2026-09-17T15:00:00Z")
+    }
+
+    /// Claude API microsecond variations across polls must NOT trigger candy regranting.
+    func testVolatileMicrosecondEpochDoesNotRegrant() {
+        var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
+        let initial = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.152146ba.fiveHour", .session, 100, epoch: "2026-09-28T17:10:00.928794+00:00")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(initial.map(\.count), [1], "Initial 100% earns 1 candy")
+
+        let nextPoll = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.152146ba.fiveHour", .session, 100, epoch: "2026-09-28T17:10:00.935515+00:00")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertTrue(nextPoll.isEmpty, "Microsecond timestamp variance must not regrant candy")
+        XCTAssertEqual(tier["claude.152146ba.fiveHour"], 1)
+    }
+
+    /// Codex server-side ±1s timestamp jitter must NOT trigger candy regranting.
+    func testCodexJitterEpochDoesNotRegrant() {
+        var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
+        let initial = CompanionStore.evaluateCandyGrants(
+            windows: [w("codex.codex.primary", .session, 100, epoch: "1790613843")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(initial.map(\.count), [1], "Initial 100% earns 1 candy")
+
+        let nextPollJitterForward = CompanionStore.evaluateCandyGrants(
+            windows: [w("codex.codex.primary", .session, 100, epoch: "1790613844")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertTrue(nextPollJitterForward.isEmpty, "+1s timestamp jitter must not regrant candy")
+
+        let nextPollJitterBack = CompanionStore.evaluateCandyGrants(
+            windows: [w("codex.codex.primary", .session, 100, epoch: "1790613843")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertTrue(nextPollJitterBack.isEmpty, "Jitter back to original must not regrant candy")
+        XCTAssertEqual(tier["codex.codex.primary"], 1)
+    }
+
+    /// Rolling window minor drift (1-2 minutes) must NOT trigger candy regranting.
+    func testRollingWindowMinorDriftDoesNotRegrant() {
+        var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("antigravity.3p.5h", .session, 100, epoch: "2026-09-28T19:10:12Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(tier["antigravity.3p.5h"], 1)
+
+        let drift1Min = CompanionStore.evaluateCandyGrants(
+            windows: [w("antigravity.3p.5h", .session, 100, epoch: "2026-09-28T19:11:12Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertTrue(drift1Min.isEmpty, "1-minute rolling drift must not regrant candy")
+
+        let drift5Min = CompanionStore.evaluateCandyGrants(
+            windows: [w("antigravity.3p.5h", .session, 100, epoch: "2026-09-28T19:15:12Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertTrue(drift5Min.isEmpty, "5-minute rolling drift must not regrant candy")
+    }
+
+    /// Full session window advancement (e.g. 5h) while still at 100% regrants candy.
+    func testSessionFullResetWhileStillAt100Regrants() {
+        var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("codex.codex.primary", .session, 100, epoch: "1790613843")],
+            grantTier: &tier, windowEpoch: &epochs)
+
+        // 5 hours later = +18000s
+        let nextSession = CompanionStore.evaluateCandyGrants(
+            windows: [w("codex.codex.primary", .session, 100, epoch: "1790631843")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(nextSession.map(\.count), [1], "5h advancement regrants 1 candy")
+        XCTAssertEqual(epochs["codex.codex.primary"], "1790631843")
+    }
+
+    /// Full weekly window advancement (7d) while still at 100% regrants weekly candy grant.
+    func testWeeklyFullResetWhileStillAt100Regrants() {
+        var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
+        _ = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.sevenDay", .weekly, 100, epoch: "2026-09-20T00:00:00Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+
+        // 7 days later
+        let nextWeek = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.sevenDay", .weekly, 100, epoch: "2026-09-27T00:00:00Z")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertEqual(nextWeek.map(\.count), [RareCandy.weeklyGrant], "7d advancement regrants weekly candies")
+        XCTAssertEqual(epochs["claude.sevenDay"], "2026-09-27T00:00:00Z")
+    }
+
+    /// epoch 를 처음 알게 된 것만으로 재지급하지 않는다(구세이브 → 신규 필드 도입 시 폭탄 방지).
+    func testLearningEpochForFirstTimeDoesNotRegrant() {
+        var tier: [String: Int] = ["claude.fiveHour": 1]
+        var epochs: [String: String] = [:]
+        let grants = CompanionStore.evaluateCandyGrants(
+            windows: [w("claude.fiveHour", .session, 100, epoch: "E1")],
+            grantTier: &tier, windowEpoch: &epochs)
+        XCTAssertTrue(grants.isEmpty, "nil→E1 은 재무장이 아니라 epoch 기록만")
+        XCTAssertEqual(epochs["claude.fiveHour"], "E1")
+        XCTAssertEqual(tier["claude.fiveHour"], 1)
     }
 
     /// 세션+주간+미달 혼합 — 세션 1 + 주간 5, 미달 창은 무시.
     func testMixedWindows() {
         var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
         let grants = CompanionStore.evaluateCandyGrants(windows: [
             w("claude.fiveHour", .session, 100),
             w("claude.sevenDay", .weekly, 100),
             w("codex.codex.primary", .session, 50),
-        ], grantTier: &tier)
+        ], grantTier: &tier, windowEpoch: &epochs)
         XCTAssertEqual(grants.reduce(0) { $0 + $1.count }, 1 + RareCandy.weeklyGrant)
     }
 
     /// 지급 grant 는 발화 창 이름을 담는다(알림 "왜 받는지").
     func testGrantCarriesWindowName() {
         var tier: [String: Int] = [:]
+        var epochs: [String: String] = [:]
         let grants = CompanionStore.evaluateCandyGrants(
-            windows: [w("claude.fiveHour", .session, 100, name: "Claude 5시간 세션")], grantTier: &tier)
+            windows: [w("claude.fiveHour", .session, 100, name: "Claude 5시간 세션")],
+            grantTier: &tier, windowEpoch: &epochs)
         XCTAssertEqual(grants.first?.windowName, "Claude 5시간 세션")
     }
 
@@ -127,6 +262,18 @@ final class RareCandyStoreTests: XCTestCase {
     private func store(_ line: EvoLine, seed: UInt64 = 7) -> CompanionStore {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rc-\(UUID().uuidString).json")
         return CompanionStore(provider: StubProvider(value: line), clock: { rcNow }, fileURL: url, rng: SeededRNG(seed: seed))
+    }
+
+    /// [#326] 시드 후 util 이 계속 100%여도 창 epoch 가 바뀌면 재지급.
+    func testGrantAfterSeedWhenEpochAdvancesWithoutUtilDip() {
+        let s = store(rcLinear3)
+        s.grantCandies(from: [w("claude.fiveHour", .session, 100, epoch: "E1")], limitsReady: true)  // 시드
+        XCTAssertEqual(s.rareCandyCount, 0)
+        s.grantCandies(from: [w("claude.fiveHour", .session, 100, epoch: "E1")], limitsReady: true)
+        XCTAssertEqual(s.rareCandyCount, 0, "같은 epoch 는 재지급 없음")
+        s.grantCandies(from: [w("claude.fiveHour", .session, 100, epoch: "E2")], limitsReady: true)
+        XCTAssertEqual(s.rareCandyCount, 1, "새 epoch + 100% → 지급")
+        XCTAssertEqual(s.state.candyWindowEpoch["claude.fiveHour"], "E2")
     }
 
     /// 시드+지급 헬퍼 — 빈 창으로 시드 완료 후, 유니크 세션 창을 100%로 올려 n개 지급.
@@ -219,6 +366,105 @@ final class RareCandyStoreTests: XCTestCase {
 
     // MARK: 사용
 
+    func testBatchCarriesXPThroughMultipleEvolutions() async throws {
+        let s = store(rcLinear3)
+        await s.hatch(baseID: 1)
+        s.applyUsage(100_000_000)
+        giveCandies(s, 10)
+        let before = s.state.usedSinceInstall
+        let preview = try XCTUnwrap(s.planRareCandyUse(count: 3))
+        XCTAssertEqual(s.maxRareCandyUseCount, 7)
+        XCTAssertEqual(preview.count, 3)
+        XCTAssertTrue(preview.evolves)
+        XCTAssertFalse(preview.graduates)
+        XCTAssertEqual(preview.carryoverXP, 25_000_000)
+        XCTAssertEqual(preview.discardedXP, 0)
+        XCTAssertEqual(s.useRareCandy(count: 3), .evolved)
+        XCTAssertEqual(s.state.active?.stageIndex, 2)
+        XCTAssertEqual(s.state.active?.usedAtStage, preview.carryoverXP)
+        XCTAssertEqual(s.rareCandyCount, 7)
+        XCTAssertEqual(s.candyFeedbackAmount, 300_000_000)
+        XCTAssertEqual(s.state.usedSinceInstall, before)
+    }
+
+    func testBatchCapsAtGraduationAndPreservesUnusedCandies() async throws {
+        for remaining in [250_000_000, 300_000_000] {
+            let s = store(rcNoEvo)
+            await s.hatch(baseID: 20)
+            s.applyUsage(750_000_000 - remaining)
+            giveCandies(s, 5)
+            XCTAssertEqual(s.maxRareCandyUseCount, 3)
+            let preview = try XCTUnwrap(s.planRareCandyUse(count: 5))
+            XCTAssertEqual(preview.count, 3)
+            XCTAssertTrue(preview.graduates)
+            XCTAssertEqual(preview.discardedXP, 300_000_000 - remaining)
+            XCTAssertEqual(s.useRareCandy(count: 5), .graduated)
+            XCTAssertEqual(s.rareCandyCount, 2)
+            XCTAssertEqual(s.state.eggUsage, 0)
+            XCTAssertEqual(s.dexEntries.count, 1)
+            XCTAssertEqual(s.maxRareCandyUseCount, 0)
+            XCTAssertEqual(s.useRareCandy(count: 5), .unavailable)
+        }
+    }
+
+    func testBatchCapsAtInventoryAndRejectsNonpositiveAmounts() async throws {
+        let s = store(rcLinear3)
+        await s.hatch(baseID: 1)
+        giveCandies(s, 1)
+        for count in [0, -1, Int.min] {
+            XCTAssertNil(s.planRareCandyUse(count: count))
+            XCTAssertEqual(s.useRareCandy(count: count), .unavailable)
+        }
+        XCTAssertEqual(s.rareCandyCount, 1)
+        XCTAssertEqual(s.maxRareCandyUseCount, 1)
+        let preview = try XCTUnwrap(s.planRareCandyUse(count: Int.max))
+        XCTAssertEqual(preview.count, 1)
+        XCTAssertFalse(preview.evolves)
+        XCTAssertEqual(s.useRareCandy(count: Int.max), .progressed)
+        XCTAssertEqual(s.state.active?.usedAtStage, RareCandy.xp)
+        XCTAssertEqual(s.rareCandyCount, 0)
+    }
+
+    func testBatchPreviewMatchesGrowthWithDifficultyAndRepeatBonus() async throws {
+        for difficulty in [0.1, 0.5, 1.0, 2.0] {
+            for boosted in [false, true] {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("rc-batch-\(UUID().uuidString).json")
+                let suiteName = "rc-batch-\(UUID().uuidString)"
+                let defaults = UserDefaults(suiteName: suiteName)!
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+                defaults.set(difficulty, forKey: "growthDifficulty")
+                let s = CompanionStore(provider: StubProvider(value: rcLinear3), clock: { rcNow },
+                                       fileURL: url, rng: SeededRNG(seed: 7), defaults: defaults)
+                await s.hatch(baseID: 1)
+                if boosted {
+                    s.applyUsage(10_000_000_000)
+                    await s.hatch(baseID: 1)
+                }
+                s.applyUsage(s.threshold - 1)
+                giveCandies(s, 20)
+                let preview = try XCTUnwrap(s.planRareCandyUse(count: 1))
+                let result = s.useRareCandy()
+                if preview.graduates {
+                    XCTAssertEqual(result, .graduated)
+                    XCTAssertNil(s.state.active)
+                } else {
+                    XCTAssertEqual(result, .evolved)
+                    XCTAssertEqual(s.state.active?.usedAtStage, preview.carryoverXP)
+                    let finalPreview = try XCTUnwrap(s.planRareCandyUse(count: 20))
+                    XCTAssertTrue(finalPreview.graduates)
+                    let stock = s.rareCandyCount
+                    XCTAssertEqual(s.useRareCandy(count: 20), .graduated)
+                    XCTAssertEqual(s.rareCandyCount, stock - finalPreview.count)
+                }
+                let reloaded = CompanionStore(provider: StubProvider(value: rcLinear3), fileURL: url,
+                                               defaults: defaults)
+                XCTAssertEqual(reloaded.rareCandyCount, s.rareCandyCount)
+                XCTAssertNil(reloaded.state.active)
+                XCTAssertEqual(reloaded.state.dex.count, s.state.dex.count)
+            }
+        }
+    }
+
     /// 사탕 XP(100M) < 최소 임계(125M) → 진화 못 시키는 케이스는 부분 진행(.progressed), 통계 불변.
     func testUseProgressesWithoutEvolution() async {
         let s = store(rcLinear3)
@@ -254,6 +500,26 @@ final class RareCandyStoreTests: XCTestCase {
         giveCandies(s, 1)
         _ = s.useRareCandy()        // +100M → 224M: stage0(125M) 1회만, stage1(250M) 미달
         XCTAssertEqual(s.state.active?.stageIndex, 1, "최대 1단계")
+    }
+
+    func testSingleCandyAdvancesAtMostOneBoostedStage() async {
+        let s = store(rcLinear3)
+        await s.hatch(baseID: 1)
+        for stage in 0..<3 {
+            s.applyUsage(PokemonBalance.phaseThreshold(
+                rarity: .common, totalForms: 3, stageIndex: stage))
+        }
+        await s.hatch(baseID: 1)
+        XCTAssertTrue(s.state.active?.hasGrowthBoost == true)
+
+        let firstThreshold = s.threshold
+        s.applyUsage(firstThreshold - 1)
+        giveCandies(s, 1)
+
+        XCTAssertEqual(s.useRareCandy(), .evolved)
+        XCTAssertEqual(s.state.active?.stageIndex, 1)
+        XCTAssertEqual(s.state.active?.usedAtStage, RareCandy.xp - 1)
+        XCTAssertLessThan(s.state.active?.usedAtStage ?? Int.max, s.threshold)
     }
 
     /// 최종단계에서 잔여가 사탕XP 이하면 졸업 → 도감 + 새 알.
@@ -383,6 +649,13 @@ private struct RCFakeCodex: CodexLimitsProviding {
     var status: CodexRateLimitStatus?
     func fetch() async throws -> CodexRateLimitStatus? { status }
 }
+private struct RCFakeAntigravity: AntigravityLimitsProviding {
+    var status: AntigravityRateLimitStatus?
+    func fetch(allowKeychainPrompt: Bool) async throws -> AntigravityRateLimitStatus {
+        guard let status else { throw LimitsError.keychainInteractionNotAllowed }
+        return status
+    }
+}
 private final class RCFakeStatus: ProviderStatusProviding, @unchecked Sendable {
     func fetch() async -> [String: ProviderStatus] { [:] }
 }
@@ -420,6 +693,22 @@ private func rcCodex(primary: Int? = nil, secondary: Int? = nil, individual: Int
     return try! JSONDecoder().decode(CodexRateLimitStatus.self, from: Data("{\"rateLimits\":{\(parts.joined(separator: ","))}}".utf8))
 }
 
+/// app-server account/rateLimits/read wire format, with reset values observed in local rollouts.
+/// A weekly primary with no secondary is also a real Codex response, not necessarily a 5h window.
+private func rcCodexCredits(utilization: Int = 100, reset: Int = 1_792_199_349,
+                           balance: String = "100.0000", weeklyPrimary: Bool = false) throws -> CodexRateLimitStatus {
+    let primaryMinutes = weeklyPrimary ? 10_080 : 300
+    let secondary = weeklyPrimary ? "null" :
+        "{\"usedPercent\":\(utilization),\"windowDurationMins\":10080,\"resetsAt\":\(reset)}"
+    let json = """
+    {"rateLimits":{"limitId":"codex","limitName":null,
+      "primary":{"usedPercent":\(utilization),"windowDurationMins":\(primaryMinutes),"resetsAt":\(reset)},
+      "secondary":\(secondary),"credits":{"balance":"\(balance)","hasCredits":true,"unlimited":false},
+      "individualLimit":null,"planType":"pro","rateLimitReachedType":null}}
+    """
+    return try JSONDecoder().decode(CodexRateLimitStatus.self, from: Data(json.utf8))
+}
+
 @MainActor
 final class RareCandyGrantIntegrationTests: XCTestCase {
     // nonisolated(unsafe): sync setUp/tearDown 은 릴리스 Swift 에서 nonisolated → main-actor 프로퍼티
@@ -437,17 +726,111 @@ final class RareCandyGrantIntegrationTests: XCTestCase {
     }
 
     private func usage(claude: LimitStatus? = nil, codex: CodexRateLimitStatus? = nil,
+                       antigravity: AntigravityRateLimitStatus? = nil,
                        providers: [any UsageProvider]? = nil) -> UsageStore {
         UsageStore(
             providers: providers ?? [RCFakeProvider(id: "claude_code", displayName: "Claude Code", daily: rcDaily(1_000))],
             claudeLimitsProvider: RCFakeClaude(status: claude),
             codexLimitsProvider: RCFakeCodex(status: codex),
+            antigravityLimitsProvider: RCFakeAntigravity(status: antigravity),
             statusProvider: RCFakeStatus(),
             autoRefresh: false, defaults: defaults)
     }
-    private func companion() -> CompanionStore {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("rc-int-\(UUID().uuidString).json")
-        return CompanionStore(provider: StubProvider(value: rcLinear3), clock: { rcNow }, fileURL: url, rng: SeededRNG(seed: 7))
+    private func companion(fileURL: URL? = nil) -> CompanionStore {
+        let url = fileURL ?? FileManager.default.temporaryDirectory.appendingPathComponent("rc-int-\(UUID().uuidString).json")
+        return CompanionStore(provider: StubProvider(value: rcLinear3), clock: { rcNow }, fileURL: url,
+                              rng: SeededRNG(seed: 7), defaults: defaults)
+    }
+
+    private func pollCodex(_ status: CodexRateLimitStatus?, companion: CompanionStore) async {
+        let store = usage(codex: status,
+                          providers: [RCFakeProvider(id: "codex", displayName: "Codex", daily: rcDaily(1_000))])
+        await store.refresh(scheduleEmptyRetry: false)
+        companion.grantCandies(from: store.candyEligibleWindows, limitsReady: store.limitsReady)
+    }
+
+    func testCodexCreditsAtFullLimitDoNotRegrantWithoutUtilizationDrop() async throws {
+        for weeklyPrimary in [false, true] {
+            let c = companion()
+            await pollCodex(try rcCodexCredits(utilization: 99, weeklyPrimary: weeklyPrimary), companion: c)
+            await pollCodex(try rcCodexCredits(weeklyPrimary: weeklyPrimary), companion: c)
+            let expected = weeklyPrimary ? RareCandy.weeklyGrant : 1 + RareCandy.weeklyGrant
+            XCTAssertEqual(c.rareCandyCount, expected, "credits ownership must not suppress the first grant")
+            // Balance changes, identical reset, round-trip jitter, and a genuine new epoch.
+            for reset in [1_792_199_349, 1_792_199_350, 1_792_199_351, 1_792_199_349, 1_792_804_149] {
+                await pollCodex(try rcCodexCredits(reset: reset, balance: "90.0000",
+                                                  weeklyPrimary: weeklyPrimary), companion: c)
+                XCTAssertEqual(c.rareCandyCount, expected, "100% must remain disarmed at reset \(reset)")
+            }
+            await pollCodex(try rcCodexCredits(utilization: 99, reset: 1_792_804_149,
+                                              weeklyPrimary: weeklyPrimary), companion: c)
+            XCTAssertEqual(c.rareCandyCount, expected)
+            await pollCodex(try rcCodexCredits(reset: 1_792_804_149, weeklyPrimary: weeklyPrimary), companion: c)
+            XCTAssertEqual(c.rareCandyCount, expected * 2, "observed 99% → 100% grants once per window")
+            await pollCodex(try rcCodexCredits(reset: 1_792_804_149, weeklyPrimary: weeklyPrimary), companion: c)
+            XCTAssertEqual(c.rareCandyCount, expected * 2)
+        }
+    }
+
+    /// Codex windows carry no reset epoch even when app-server sends `resetsAt`, so only a sub-100%
+    /// sample rearms them.
+    func testEligibleWindowsCodexOmitsResetEpoch() async throws {
+        let store = usage(codex: try rcCodexCredits(),
+                          providers: [RCFakeProvider(id: "codex", displayName: "Codex", daily: rcDaily(1_000))])
+        await store.refresh(scheduleEmptyRetry: false)
+        let codex = store.candyEligibleWindows.filter { $0.key.hasPrefix("codex.") }
+        XCTAssertEqual(codex.map(\.key), ["codex.codex.primary", "codex.codex.secondary"])
+        XCTAssertTrue(codex.allSatisfy { $0.epoch == nil })
+    }
+
+    func testCodexCreditsFirstRunSeedsFullWindowsWithoutRetroactiveGrant() async throws {
+        let c = companion()
+        await pollCodex(try rcCodexCredits(), companion: c)
+        XCTAssertTrue(c.state.candyFeatureSeeded)
+        XCTAssertEqual(c.state.candyGrantTier["codex.codex.primary"], 1)
+        XCTAssertEqual(c.state.candyGrantTier["codex.codex.secondary"], 1)
+        await pollCodex(try rcCodexCredits(reset: 1_792_804_149), companion: c)
+        XCTAssertEqual(c.rareCandyCount, 0)
+    }
+
+    func testCodexCreditsLedgerPersistsAcrossRestartAndMissingLimits() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rc-credits-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("companion.json")
+        let c = companion(fileURL: url)
+        await pollCodex(try rcCodexCredits(utilization: 99), companion: c)
+        await pollCodex(try rcCodexCredits(), companion: c)
+        let restarted = companion(fileURL: url)
+        XCTAssertEqual(restarted.rareCandyCount, 1 + RareCandy.weeklyGrant)
+        await pollCodex(nil, companion: restarted)
+        await pollCodex(try rcCodexCredits(reset: 1_792_804_149), companion: restarted)
+        XCTAssertEqual(restarted.rareCandyCount, 1 + RareCandy.weeklyGrant)
+        await pollCodex(try rcCodexCredits(utilization: 99, reset: 1_792_804_149), companion: restarted)
+        let rearmed = companion(fileURL: url)
+        XCTAssertNil(rearmed.state.candyGrantTier["codex.codex.primary"])
+        XCTAssertNil(rearmed.state.candyGrantTier["codex.codex.secondary"])
+        await pollCodex(try rcCodexCredits(reset: 1_792_804_149), companion: rearmed)
+        XCTAssertEqual(rearmed.rareCandyCount, 2 * (1 + RareCandy.weeklyGrant))
+    }
+
+    func testClaudeAndAntigravityStillRearmOnEpochChangeAtFullLimit() async throws {
+        let c = companion()
+        c.grantCandies(from: [], limitsReady: true)
+        for reset in ["2026-10-11T10:00:00Z", "2026-10-11T15:00:00Z"] {
+            let claude = try JSONDecoder().decode(LimitStatus.self, from: Data("""
+                {"five_hour":{"utilization":100,"resets_at":"\(reset)"}}
+                """.utf8))
+            let antigravity = AntigravityRateLimitStatus(groups: [AntigravityQuotaGroup(
+                displayName: "Gemini", buckets: [AntigravityQuotaBucket(
+                    bucketId: "gemini-5h", displayName: "Gemini", window: "5h",
+                    resetTime: reset, remainingFraction: 0)])])
+            let store = usage(claude: claude, antigravity: antigravity)
+            await store.refresh(scheduleEmptyRetry: false)
+            XCTAssertEqual(store.candyEligibleWindows.count, 2)
+            c.grantCandies(from: store.candyEligibleWindows, limitsReady: store.limitsReady)
+        }
+        XCTAssertEqual(c.rareCandyCount, 4)
     }
 
     // MARK: candyEligibleWindows 구성

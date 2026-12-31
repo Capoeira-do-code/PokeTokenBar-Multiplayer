@@ -20,14 +20,25 @@ THRESHOLD="${THRESHOLD:-75}"
 
 LOGIC_CORE=(
   "Sources/PokeTokenBar/Core/CompanionModel.swift"
+  "Sources/PokeTokenBar/Core/PokemonForm.swift"
+  "Sources/PokeTokenBar/Core/CollectionWeight.swift"
+  "Sources/PokeTokenBar/Core/KoreanParticle.swift"
   "Sources/PokeTokenBar/Core/CompanionStore.swift"
+  "Sources/PokeTokenBar/Core/PokedexRegion.swift"
+  "Sources/PokeTokenBar/Core/PokemonProfile.swift"
+  "Sources/PokeTokenBar/Core/PokemonNameLocalization.swift"
+  "Sources/PokeTokenBar/Core/LocalizationErrors.swift"
   "Sources/PokeTokenBar/Core/UsageStore.swift"
   "Sources/PokeTokenBar/Core/Models.swift"
+  "Sources/PokeTokenBar/Core/UsageCost.swift"
   "Sources/PokeTokenBar/Core/TokenFormatter.swift"
   "Sources/PokeTokenBar/Core/UsageProvider.swift"
   "Sources/PokeTokenBar/Core/LocalUsageReader.swift"
   "Sources/PokeTokenBar/Core/LocalUsageCache.swift"
   "Sources/PokeTokenBar/Core/ModelPricing.swift"
+  "Sources/PokeTokenBar/Core/CustomScanRoots.swift"
+  "Sources/PokeTokenBar/Core/UsageRecap.swift"
+  "Sources/PokeTokenBar/Core/AgentActivity.swift"
 )
 
 echo "▶ swift test (--enable-code-coverage)"
@@ -49,9 +60,18 @@ if [[ -z "$PROF" || -z "$BIN" ]]; then
   exit 1
 fi
 
+# Coverage profile format is tied to the Swift/LLVM toolchain that produced it. Homebrew Swift 6.x
+# profiles are newer than the llvm-cov bundled with older Xcode, so prefer the sibling llvm-cov.
+SWIFT_TOOL_DIR=$(dirname "$(realpath "$(command -v swift)")")
+if [[ -x "$SWIFT_TOOL_DIR/llvm-cov" ]]; then
+  LLVM_COV="$SWIFT_TOOL_DIR/llvm-cov"
+else
+  LLVM_COV=$(xcrun --find llvm-cov)
+fi
+
 echo
 echo "▶ 로직 코어 커버리지 (임계값 ${THRESHOLD}%)"
-FULL_REPORT=$(xcrun llvm-cov report "$BIN" -instr-profile="$PROF" 2>/dev/null)
+FULL_REPORT=$("$LLVM_COV" report "$BIN" -instr-profile="$PROF" 2>/dev/null)
 # LLVM 21/Xcode 27 ignores the older positional source filter syntax. Select
 # the intended rows ourselves and aggregate Lines/MissedLines, while retaining
 # compatibility with the report shape from earlier toolchains.

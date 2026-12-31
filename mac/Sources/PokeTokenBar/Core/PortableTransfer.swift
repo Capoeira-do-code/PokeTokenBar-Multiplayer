@@ -210,3 +210,47 @@ enum PortableTransfer {
         try PortableSave.decode(Data(contentsOf: metadataURL))
     }
 }
+
+extension CompanionState {
+    /// Only for a trade or sync within this profile. Portable v1 carries ownership
+    /// and progress, but has no fields for the individual Mac profiles or forms.
+    mutating func retainLocalDetails(from local: CompanionState) {
+        notifiedDexCompletions = local.notifiedDexCompletions
+        dexCompletionsSeeded = local.dexCompletionsSeeded
+        if representativeSpeciesID == local.representativeSpeciesID {
+            representativeForm = local.representativeForm
+        }
+        if active == nil, local.active == nil, pendingHatchID == local.pendingHatchID {
+            pendingForm = local.pendingForm
+            eggPrayers = local.eggPrayers
+        }
+        if let prior = local.active, var mon = active,
+           prior.id.lowercased() == mon.id.lowercased() {
+            mon.profile = prior.profile
+            mon.form = prior.form
+            mon.prayers = prior.prayers
+            mon.hasGrowthBoost = prior.hasGrowthBoost
+            mon.dittoDisguise = prior.dittoDisguise
+            mon.dittoRevealed = prior.dittoRevealed
+            active = mon
+        }
+        let previous = Dictionary(local.dex.map { ($0.id.lowercased(), $0) },
+                                  uniquingKeysWith: { first, _ in first })
+        for index in dex.indices {
+            let id = dex[index].id.lowercased()
+            if let entry = previous[id], !entry.isReleased {
+                dex[index].profile = entry.profile
+                dex[index].form = entry.form
+                dex[index].prayers = entry.prayers
+                dex[index].namesVersion = entry.namesVersion
+            } else if let prior = local.active, prior.id.lowercased() == id {
+                dex[index].profile = prior.profile
+                dex[index].form = prior.form
+                dex[index].prayers = prior.prayers
+            }
+        }
+        let owned = Set(dex.map { $0.id.lowercased() })
+        dex += local.dex.filter { $0.isReleased && !owned.contains($0.id.lowercased()) }
+        reconcileRepresentativeSelection()
+    }
+}

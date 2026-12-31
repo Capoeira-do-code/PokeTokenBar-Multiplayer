@@ -1,6 +1,6 @@
 import Foundation
 
-/// Claude/Codex 로컬 사용 로그를 직접 파싱해 토큰/비용을 집계한다(ccusage CLI 대체).
+/// 로컬 AI 코딩 도구 사용 로그를 직접 파싱해 토큰/비용을 집계한다(ccusage CLI 대체).
 ///
 /// - Claude: `~/.claude/projects/**/*.jsonl` 의 `type:"assistant"` 라인
 ///   (`message.usage` 4종 토큰, `message.model`, `message.id`+`requestId`, `timestamp`).
@@ -8,12 +8,17 @@ import Foundation
 /// - Codex: `~/.codex/sessions/**/rollout-*.jsonl` 및 보관된
 ///   `~/.codex/archived_sessions/rollout-*.jsonl` 의
 ///   `event_msg.payload.type:"token_count"` (`info.last_token_usage` 턴 델타) 합산.
+/// - Pi: `~/.pi/agent/sessions/**/*.jsonl` 의 message/compaction/branch-summary direct usage.
+///   reasoning 은 output 에 이미 포함되며, fork 가 복사한 entry id 는 전역 중복 제거한다.
 ///
 /// 성능: mtime 윈도우로 스캔 파일을 한정(범위 시작 이전에 수정된 파일은 범위 내 엔트리가 없음).
 enum LocalUsageReader {
 
     /// 활성 블록(번 레이트)과 enrichment 스캔 하한이 공유하는 5시간 롤링 윈도우 길이.
     static let blockWindow: TimeInterval = 5 * 3600
+    /// A provider used within this window keeps its tab on idle days — the weekly quota window: if that
+    /// bar's remaining amount means anything, the tool was used inside it (#336).
+    static let recentUseWindow: TimeInterval = 7 * 86_400
     /// Fork replay는 수 ms 간격으로 기록된다. 이보다 긴 첫 공백부터는 실제 child turn으로 본다.
     private static let forkReplayMaximumGap: TimeInterval = 1
 
@@ -21,25 +26,50 @@ enum LocalUsageReader {
 
     struct Entry: Sendable, Codable {
         let id: String
-        let date: Date
-        let localDay: String
+        var date: Date
+        var localDay: String
         let model: String
         let input, output, cacheWrite, cacheRead: Int
-        /// Some agents persist the exact charge alongside token usage. Prefer it over
-        /// model-table pricing when present so local reports match the source of truth.
+        /// Prefer a valid source-recorded amount (including zero) to model-table estimates.
+        /// The source may itself estimate this amount; it is not necessarily a charge.
         var explicitCost: Double? = nil
+        var costIsEstimate: Bool? = nil
+        /// The source cannot reconstruct model/request token buckets for a price-table estimate.
+        var costUnavailable: Bool? = nil
+        /// Claude only: the session the turn belongs to, from the transcript path. Lets usage be split
+        /// between Claude accounts (`ClaudeAccountUsageAttribution`). Kept for old cache blobs.
+        var sessionID: String? = nil
+        /// Claude only: every transcript session that contained this turn. A branch can replay the
+        /// same turn under a new session id, so global dedup must retain all provenance for account
+        /// attribution instead of whichever file happened to be scanned first.
+        var sessionIDs: [String]? = nil
+        var claudeSessionIDs: [String] {
+            Array(Set((sessionIDs ?? []) + (sessionID.map { [$0] } ?? []))).sorted()
+        }
         var total: Int { input + output + cacheWrite + cacheRead }
     }
 
     struct Bucket {
         var input = 0, output = 0, cacheWrite = 0, cacheRead = 0
         var cost = 0.0
+        var costCoverage: CostCoverage = .empty
         var total: Int { input + output + cacheWrite + cacheRead }
         mutating func add(_ e: Entry) {
             input += e.input; output += e.output; cacheWrite += e.cacheWrite; cacheRead += e.cacheRead
-            cost += e.explicitCost.flatMap { $0 > 0 ? $0 : nil }
-                ?? ModelPricing.cost(model: e.model, input: e.input, output: e.output,
-                                     cacheWrite: e.cacheWrite, cacheRead: e.cacheRead)
+            // Zero-usage/replay records must not make an unknown-only total look partially priced.
+            guard e.total > 0 else { return }
+            if let reported = e.explicitCost, reported.isFinite, reported >= 0 {
+                cost += reported
+                costCoverage.merge(e.costIsEstimate == true ? .estimate : .source)
+            } else if e.costUnavailable != true,
+                      let estimate = ModelPricing.estimatedCost(model: e.model, input: e.input, output: e.output,
+                                                                cacheWrite: e.cacheWrite, cacheRead: e.cacheRead) {
+                cost += estimate
+                costCoverage.merge(.estimate)
+            } else {
+                if e.costUnavailable != true { ModelPricing.noteUnpriced(e.model) }
+                costCoverage.merge(.unavailable)
+            }
         }
     }
 
@@ -59,6 +89,8 @@ enum LocalUsageReader {
     ///
     /// - `CLAUDE_CONFIG_DIR`: 사용자가 설정 위치를 옮긴 경우. 콤마로 여러 개를 줄 수 있고 각각 `<값>/projects`.
     /// - `~/.config/claude/projects`, `~/.claude/projects`: CLI 기본 위치(전자는 XDG 스타일 설치).
+    /// - 사용자 지정 스캔 폴더(설정): 기본 위치 밖의 로그. `CustomScanRoots.union` 으로
+    ///   기본 루트에 *더하기만* 한다. 조상 경로는 기본 루트를 접어 없애지 못하게 버린다.
     /// - Claude Desktop 임베디드 세션: 세션 디렉터리마다 CLI 와 같은 모양의 `.claude/projects` 를 갖는다.
     ///   Desktop 으로 일한 사용량이 여기에만 남으므로 빼면 조용히 누락된다.
     /// 계산에 파일시스템 탐색 + (GUI 앱에선) 로그인 셸 조회가 들어가는데 새로고침은 분 단위로 돈다.
@@ -68,6 +100,8 @@ enum LocalUsageReader {
     /// 테스트·진단용 — 캐시를 무시하고 지금 상태로 계산한다.
     static func computeClaudeProjectRoots(
         configDirValue: String? = shellAwareClaudeConfigDir(),
+        customRootsValue: String? = nil,
+        accountRoots: [URL] = [],
         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL]
     {
         var roots: [URL] = []
@@ -79,6 +113,9 @@ enum LocalUsageReader {
                     .appendingPathComponent("projects"))
             }
         }
+        // Other Claude accounts (`ClaudeAccountRoots`) log to their own folder unless its
+        // `projects/` links to a shared one, which `normalizedRoots` folds.
+        roots.append(contentsOf: accountRoots.map { $0.appendingPathComponent("projects") })
         roots.append(home.appendingPathComponent(Self.configRelativeProjectsPath))
         roots.append(home.appendingPathComponent(Self.defaultRelativeProjectsPath))
 
@@ -86,7 +123,45 @@ enum LocalUsageReader {
         for store in ["local-agent-mode-sessions", "claude-code-sessions"] {
             roots.append(contentsOf: embeddedClaudeProjectRoots(under: desktop.appendingPathComponent(store)))
         }
-        return normalizedRoots(roots)
+        // Custom roots are unioned *after* curated defaults so an ancestor extra cannot
+        // evict `~/.claude/projects` (#162-B / #177).
+        return CustomScanRoots.union(defaults: roots, extraRaw: customRootsValue)
+    }
+
+    /// Setting change must not wait for the 300s TTL — the next refresh should see the folder.
+    static func invalidateProjectRootsCache() { rootsCache.invalidate() }
+
+    static func codexSessionRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        CustomScanRoots.union(
+            defaults: computeCodexScanRoots(home: home),
+            extraRaw: customRootsValue)
+    }
+
+    static func geminiScanRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        CustomScanRoots.union(
+            defaults: [home.appendingPathComponent(".gemini/tmp")],
+            extraRaw: customRootsValue)
+    }
+
+    static func grokSessionRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let curated: URL
+        if home == FileManager.default.homeDirectoryForCurrentUser,
+           let env = UsageEnvironment.value("GROK_HOME")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            curated = URL(fileURLWithPath: env).appendingPathComponent("sessions")
+        } else {
+            curated = home.appendingPathComponent(".grok/sessions")
+        }
+        return CustomScanRoots.union(defaults: [curated], extraRaw: customRootsValue)
     }
 
     /// `CLAUDE_CONFIG_DIR` 값. Finder/launchd 로 뜬 `.app` 은 셸 환경을 상속하지 않으므로
@@ -118,12 +193,21 @@ enum LocalUsageReader {
             lock.unlock()
             if let cached = hit.0, let at = hit.1, Date().timeIntervalSince(at) < ttl { return cached }
 
-            let fresh = computeClaudeProjectRoots()
+            let fresh = computeClaudeProjectRoots(
+                customRootsValue: CustomScanRoots.storedValue(for: "claude_code"),
+                accountRoots: ClaudeAccountRoots.installedAccountRoots())
             lock.lock()
             cached = fresh
             computedAt = Date()
             lock.unlock()
             return fresh
+        }
+
+        func invalidate() {
+            lock.lock()
+            cached = nil
+            computedAt = nil
+            lock.unlock()
         }
     }
 
@@ -172,7 +256,7 @@ enum LocalUsageReader {
         // 깊이로 잘렸으면 무엇을 찾았든 남긴다. `out.isEmpty` 를 조건에 넣으면 **부분 절단**
         // (세션 루트는 찾고 더 깊은 작업 디렉터리만 놓친 경우)이 조용히 지나가는데, 그게 가장 흔한 형태다.
         if prunedByDepth {
-            AppLog.write("claude desktop scan: depth \(maxDepth) reached under \(base.lastPathComponent), found \(out.count) root(s) — deeper roots may be missed")
+            AppLog.writeIfChanged("claude-desktop-scan-\(base.lastPathComponent)", "claude desktop scan: depth \(maxDepth) reached under \(base.lastPathComponent), found \(out.count) root(s) — deeper roots may be missed")
         }
         return out
     }
@@ -239,6 +323,31 @@ enum LocalUsageReader {
     static var codexScanRoots: [URL] {
         computeCodexScanRoots()
     }
+
+    static let defaultPiSessionsPath = ".pi/agent/sessions"
+
+    static var piSessionRoots: [URL] {
+        computePiSessionRoots(
+            agentDirValue: UsageEnvironment.value("PI_CODING_AGENT_DIR"),
+            sessionDirValue: UsageEnvironment.value("PI_CODING_AGENT_SESSION_DIR"))
+    }
+
+    static func computePiSessionRoots(
+        agentDirValue: String? = UsageEnvironment.value("PI_CODING_AGENT_DIR"),
+        sessionDirValue: String? = UsageEnvironment.value("PI_CODING_AGENT_SESSION_DIR"),
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        var roots = [home.appendingPathComponent(defaultPiSessionsPath)]
+        if let agentDirValue, !agentDirValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            roots.append(URL(fileURLWithPath: NSString(string: agentDirValue).expandingTildeInPath)
+                .appendingPathComponent("sessions"))
+        }
+        if let sessionDirValue, !sessionDirValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            roots.append(URL(fileURLWithPath: NSString(string: sessionDirValue).expandingTildeInPath))
+        }
+        return normalizedRoots(roots)
+    }
+
     static var geminiTmpDir: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/tmp")
     }
@@ -266,29 +375,172 @@ enum LocalUsageReader {
 
     /// 같은 `(message.id, requestId)` 가 스트리밍/재개로 여러 번 로깅될 때 cacheRead/input 은 고정이나
     /// output 은 증가하므로, **id 별 total 이 가장 큰(=완성된) 항목**을 남긴다(전역 dedup).
+    /// 포크가 같은 턴을 더 늦은 시각으로 다시 기록할 수 있으므로, 턴 시각은 중복 중 가장 이른 값을 보존한다.
     /// (first-occurrence 를 남기면 부분 output 만 잡혀 비용이 크게 과소집계됨.)
     static func dedupKeepMax(_ entries: [Entry]) -> [Entry] {
         var byID: [String: Entry] = [:]
         for e in entries {
-            if let ex = byID[e.id] { if e.total > ex.total { byID[e.id] = e } }
-            else { byID[e.id] = e }
+            guard let existing = byID[e.id] else {
+                byID[e.id] = e
+                continue
+            }
+            var kept = e.total > existing.total ? e : existing
+            let earliest = e.date < existing.date ? e : existing
+            kept.date = earliest.date
+            kept.localDay = earliest.localDay
+            let sessions = Array(Set(existing.claudeSessionIDs + e.claudeSessionIDs)).sorted()
+            kept.sessionID = sessions.first
+            kept.sessionIDs = sessions.count > 1 ? sessions : nil
+            byID[e.id] = kept
         }
         return Array(byID.values)
     }
 
+    /// Claude Code's own cost ledger (`type:"cost-state"`), appended cumulatively through a
+    /// session. The final record carries authoritative per-model totals — covering models and
+    /// context variants (`claude-opus-5[1m]`) that `ModelPricing` holds no rate for — so a
+    /// reported amount is preferred over a table estimate wherever the source published one.
+    struct ClaudeCostState: Codable, Sendable, Equatable {
+        /// Base model id (context-window suffix stripped) → reported USD for the whole session.
+        var costByModel: [String: Double] = [:]
+        /// Claude could not price part of the session itself; its totals understate that part.
+        var hasUnknownModelCost = false
+    }
+
+    /// `modelUsage` keys carry the context-window variant (`claude-opus-5[1m]`) while an
+    /// assistant line's `message.model` never does. Attribution has to match on the base id,
+    /// and pooling both variants under it is correct: they are one model's spend.
+    static func claudeCostModelKey(_ model: String) -> String {
+        guard let cut = model.firstIndex(of: "[") else { return model }
+        return String(model[..<cut])
+    }
+
+    static func parseClaudeCostStateLine(_ line: String) -> ClaudeCostState? {
+        guard let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["type"] as? String) == "cost-state",
+              let usage = obj["modelUsage"] as? [String: Any] else { return nil }
+        var state = ClaudeCostState()
+        state.hasUnknownModelCost = obj["hasUnknownModelCost"] as? Bool ?? false
+        for (model, raw) in usage {
+            guard let fields = raw as? [String: Any],
+                  let cost = (fields["costUSD"] as? NSNumber)?.doubleValue,
+                  cost.isFinite, cost >= 0 else { continue }
+            state.costByModel[claudeCostModelKey(model), default: 0] += cost
+        }
+        return state.costByModel.isEmpty ? nil : state
+    }
+
+    /// Spreads each model's reported session total across that model's entries in proportion to
+    /// tokens. The session sum stays exact; only the split *within* one session is inferred, so
+    /// the amount stays `.source` coverage — a redistributed report, not a price-table guess.
+    /// A model the source priced but that produced no parsed entry is skipped rather than
+    /// reassigned, so an unattributable amount never inflates another model's day.
+    static func applyReportedCost(_ entries: [Entry], _ state: ClaudeCostState) -> [Entry] {
+        guard !state.costByModel.isEmpty else { return entries }
+        var indicesByModel: [String: [Int]] = [:]
+        for (i, e) in entries.enumerated() where e.total > 0 {
+            indicesByModel[claudeCostModelKey(e.model), default: []].append(i)
+        }
+        var out = entries
+        for (model, cost) in state.costByModel {
+            guard let idx = indicesByModel[model], !idx.isEmpty else { continue }
+            let totalTokens = idx.reduce(0) { $0 + out[$1].total }
+            guard totalTokens > 0 else { continue }
+            var remaining = cost
+            for (n, i) in idx.enumerated() {
+                // The last entry absorbs the rounding remainder so the session total is exact.
+                let share = n == idx.count - 1
+                    ? remaining
+                    : cost * Double(out[i].total) / Double(totalTokens)
+                out[i].explicitCost = max(0, share)
+                out[i].costIsEstimate = false
+                remaining -= share
+            }
+        }
+        return out
+    }
+
     /// Claude 파일 하나를 파싱(파일 내 dedup). 캐시가 파일 단위로 호출.
     static func parseClaudeFile(_ url: URL, fmt: DateFormatter) -> [Entry] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let parsed = parseClaudeFile(url, fromOffset: 0, fmt: fmt) else { return [] }
+        guard let costState = parsed.costState else { return parsed.entries }
+        return applyReportedCost(parsed.entries, costState)
+    }
+
+    /// Parses only the bytes after `fromOffset`. Session logs are append-only and the active
+    /// one can be hundreds of MB, so the cache re-reads just the new tail each refresh instead
+    /// of the whole file. `newOffset` stops at the last complete line so a half-written record
+    /// is retried next time. Nil means the file could not be read.
+    static func parseClaudeFile(_ url: URL, fromOffset: Int, fmt: DateFormatter)
+        -> (entries: [Entry], newOffset: Int, costState: ClaudeCostState?)?
+    {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard (try? handle.seek(toOffset: UInt64(fromOffset))) != nil,
+              let data = try? handle.readToEnd() else { return nil }
+        let parsed = parseClaudeData(data, fmt: fmt)
+        let session = claudeSessionID(forTranscript: url)
+        let entries = parsed.entries.map { entry in
+            var entry = entry
+            entry.sessionID = session
+            return entry
+        }
+        return (entries, fromOffset + parsed.consumed, parsed.costState)
+    }
+
+    private static let usageNeedle = Data("\"usage\"".utf8)
+    private static let assistantNeedle = Data("\"assistant\"".utf8)
+    private static let costStateNeedle = Data("\"cost-state\"".utf8)
+
+    /// Byte-level line scan: no whole-file String materialization or per-line Substring
+    /// allocation. `consumed` is the byte count up to and including the last newline.
+    static func parseClaudeData(_ data: Data, fmt: DateFormatter)
+        -> (entries: [Entry], consumed: Int, costState: ClaudeCostState?)
+    {
         var out: [Entry] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard line.contains("\"usage\""), line.contains("\"assistant\"") else { continue }
+        var costState: ClaudeCostState?
+        var consumed = 0
+        var lineStart = data.startIndex
+        func parse(_ line: Data.SubSequence) {
+            if line.range(of: costStateNeedle) != nil {
+                autoreleasepool {
+                    if let text = String(data: line, encoding: .utf8),
+                       let state = parseClaudeCostStateLine(text) { costState = state }
+                }
+                return
+            }
+            guard !line.isEmpty,
+                  line.range(of: usageNeedle) != nil,
+                  line.range(of: assistantNeedle) != nil,
+                  let text = String(data: line, encoding: .utf8) else { return }
             // 라인마다 autoreleasepool — JSONSerialization 이 만드는 autoreleased NSDictionary/NSString 가
             // 수천 파일·수만 라인에 걸쳐 배출 없이 누적돼 콜드 파싱 피크를 키우던 것을 즉시 배출.
             autoreleasepool {
-                if let e = parseClaudeLine(String(line), fmt: fmt) { out.append(e) }
+                if let e = parseClaudeLine(text, fmt: fmt) { out.append(e) }
             }
         }
-        return dedupKeepMax(out)
+        while lineStart < data.endIndex {
+            guard let nl = data[lineStart...].firstIndex(of: 0x0A) else { break }
+            parse(data[lineStart..<nl])
+            consumed = nl - data.startIndex + 1
+            lineStart = nl + 1
+        }
+        // A trailing line with no newline is either a finished file's last record or a record
+        // still being written. Parse it now but leave it out of `consumed` so an incremental
+        // re-read picks it up again; dedup by id makes the repeat harmless.
+        if lineStart < data.endIndex { parse(data[lineStart...]) }
+        return (dedupKeepMax(out), consumed, costState)
+    }
+
+    /// Session of a Claude transcript: `<project>/<session>.jsonl`, or
+    /// `<project>/<session>/subagents/<agent>.jsonl` for a subagent (counted with its parent session).
+    static func claudeSessionID(forTranscript url: URL) -> String? {
+        let parent = url.deletingLastPathComponent()
+        let name = parent.lastPathComponent == "subagents"
+            ? parent.deletingLastPathComponent().lastPathComponent
+            : url.deletingPathExtension().lastPathComponent
+        return name.isEmpty ? nil : name
     }
 
     /// `modifiedSince` 이후 파일에서 Claude 사용 엔트리(전역 dedup) — 테스트/캐시 미사용 경로.
@@ -327,6 +579,98 @@ enum LocalUsageReader {
             cacheRead: intValue(usage["cache_read_input_tokens"]))
     }
 
+    static func parsePiFile(_ url: URL, fmt: DateFormatter) -> [Entry]? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var out: [Entry] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard line.contains("\"usage\"") else { continue }
+            autoreleasepool {
+                guard let data = String(line).data(using: .utf8),
+                      let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let id = envelope["id"] as? String, !id.isEmpty,
+                      let type = envelope["type"] as? String else { return }
+
+                let usage: [String: Any]?
+                let date: Date?
+                // OMP/Pi forks write the model at envelope level; vanilla Pi nests it in the message.
+                var model = "pi"
+                switch type {
+                case "message":
+                    guard let message = envelope["message"] as? [String: Any],
+                          message["stopReason"] as? String != "aborted",
+                          message["stopReason"] as? String != "error",
+                          let messageUsage = message["usage"] as? [String: Any] else { return }
+                    usage = messageUsage
+                    date = piMessageDate(message, envelope: envelope)
+                    model = (envelope["model"] as? String)
+                        ?? (message["model"] as? String) ?? "pi"
+                case "compaction", "branch_summary":
+                    usage = envelope["usage"] as? [String: Any]
+                    date = piEnvelopeDate(envelope)
+                default:
+                    return
+                }
+                guard let usage, let date,
+                      let entry = piEntry(id: id, date: date, usage: usage, model: model, fmt: fmt) else { return }
+                out.append(entry)
+            }
+        }
+        return dedupKeepMax(out)
+    }
+
+    static func piEntries(modifiedSince: Date, roots: [URL] = piSessionRoots) -> [Entry] {
+        var all: [Entry] = []
+        let fmt = localDayFormatter()
+        for root in normalizedRoots(roots) {
+            for file in jsonlFiles(in: root, modifiedSince: modifiedSince) {
+                all.append(contentsOf: parsePiFile(file, fmt: fmt) ?? [])
+            }
+        }
+        return dedupKeepMax(all)
+    }
+
+    private static func piEntry(
+        id: String, date: Date, usage: [String: Any], model: String, fmt: DateFormatter
+    ) -> Entry? {
+        let names = ["input", "output", "cacheWrite", "cacheRead"]
+        let hasGranularUsage = names.contains { intOrNil(usage[$0]) != nil }
+        let input: Int
+        let output: Int
+        let cacheWrite: Int
+        let cacheRead: Int
+        if hasGranularUsage {
+            input = intOrNil(usage["input"]) ?? 0
+            output = intOrNil(usage["output"]) ?? 0 // Pi reasoning is already a subset of output.
+            cacheWrite = intOrNil(usage["cacheWrite"]) ?? 0
+            cacheRead = intOrNil(usage["cacheRead"]) ?? 0
+        } else if let total = intOrNil(usage["totalTokens"]) {
+            // Malformed total-only usage has no recoverable bucket split; preserve its aggregate total.
+            input = total
+            output = 0
+            cacheWrite = 0
+            cacheRead = 0
+        } else {
+            return nil
+        }
+        return Entry(
+            id: id, date: date, localDay: fmt.string(from: date), model: model,
+            input: input, output: output, cacheWrite: cacheWrite, cacheRead: cacheRead,
+            explicitCost: (usage["cost"] as? [String: Any]).flatMap { doubleOrNil($0["total"]) },
+            costIsEstimate: true, costUnavailable: !hasGranularUsage)
+    }
+
+    private static func piMessageDate(_ message: [String: Any], envelope: [String: Any]) -> Date? {
+        if let milliseconds = doubleOrNil(message["timestamp"]), milliseconds > 0 {
+            return Date(timeIntervalSince1970: milliseconds / 1_000)
+        }
+        return piEnvelopeDate(envelope)
+    }
+
+    private static func piEnvelopeDate(_ envelope: [String: Any]) -> Date? {
+        guard let timestamp = envelope["timestamp"] as? String else { return nil }
+        return ISO8601Parser.date(from: timestamp)
+    }
+
     // MARK: Codex 파싱
 
     struct CodexUsageVector: Equatable, Codable, Sendable {
@@ -350,6 +694,11 @@ enum LocalUsageReader {
 
         var fingerprint: String {
             "\(input),\(cachedInput),\(cacheWriteInput),\(output),\(reasoningOutput),\(total)"
+        }
+
+        /// Billable component sum used for Entry construction (mirrors parseCodexLine mapping).
+        var billableComponents: Int {
+            max(0, input - cachedInput) + cachedInput + output
         }
 
         func isLower(than previous: Self) -> Bool {
@@ -412,6 +761,8 @@ enum LocalUsageReader {
     /// Codex 사용 엔트리. token_count 이벤트의 last_token_usage(턴 델타)를 4종 토큰으로 매핑.
     /// - input(비캐시) = input_tokens − cached_input_tokens, cacheRead = cached_input_tokens
     /// - output = output_tokens (reasoning 은 output 에 이미 포함), cacheWrite = 0
+    /// - components 가 모두 0 이고 total_tokens 만 있으면(#278): 세션이 total-only 이거나
+    ///   last.total == cumulative.total 일 때만 input 에 넣고, fork zero-context 턴은 0 유지.
     /// Codex 파일 하나를 파싱(세션 단위 — token_count 이벤트의 턴 델타). 캐시가 파일 단위로 호출.
     static func parseCodexFile(_ url: URL, fmt: DateFormatter) -> [Entry] {
         let rollout = parseCodexRollout(url, fmt: fmt)
@@ -439,10 +790,8 @@ enum LocalUsageReader {
         var isSubagent = false
         var currentSessionID: String?
         var previousUsageState: (sessionID: String, state: CodexUsageState)?
-        // 실모델은 아래 codexModel 이 로그에서 동적 추출(신모델 자동 대응). 이 값은 세션에 model 라인이
-        // 아예 없을 때만 쓰는 버전무관 폴백. ModelPricing은 이를 Codex coding-model
-        // API 정가로 추정하며 UI에서 구독 청구액과 다를 수 있음을 명시한다.
-        var model = "gpt-5-codex"
+        // A missing model keeps tokens, but remains unpriced until a turn_context identifies it.
+        var model = "codex"
         do {
             try forEachCodexLine(in: url) { line in
                 autoreleasepool {   // JSONSerialization 의 autoreleased 객체를 라인마다 배출(콜드 파싱 피크 억제)
@@ -659,7 +1008,8 @@ enum LocalUsageReader {
 
     static func codexEntries(modifiedSince: Date, root: URL? = nil) -> [Entry] {
         let fmt = localDayFormatter()
-        let roots = root.map { [$0] } ?? codexScanRoots
+        let roots = root.map { [$0] } ?? codexSessionRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "codex"))
         let allFiles = codexRolloutFiles(in: roots)
         // 테스트/캐시 미사용 경로 — 아는 세션 id 가 없으니 파일명 힌트와 probe 만으로 부모를 찾는다.
         let (rollouts, includedPaths) = expandCodexParentClosure(
@@ -920,8 +1270,9 @@ enum LocalUsageReader {
                 previousCumulative = nil
                 previousOwner = owner
             }
+            let priorCumulative = previousCumulative
             if let cumulative = event.usageState?.cumulative {
-                if let previousCumulative, cumulative.isLower(than: previousCumulative) {
+                if let priorCumulative, cumulative.isLower(than: priorCumulative) {
                     epoch += 1
                 }
                 previousCumulative = cumulative
@@ -931,8 +1282,11 @@ enum LocalUsageReader {
 
             let entry: Entry
             if let owner, let state = event.usageState {
+                let filled = Self.codexEntryTrustingTotalOnlyLast(
+                    event.entry, state: state, previousCumulative: priorCumulative
+                )
                 entry = replacingID(
-                    of: event.entry,
+                    of: filled,
                     with: "codex|\(owner)|\(epoch)|\(state.fingerprint)"
                 )
             } else {
@@ -945,6 +1299,33 @@ enum LocalUsageReader {
         return CodexResolvedRollout(history: history, ownedEntries: ownedEntries)
     }
 
+    /// Mid-session #278 turns: last components are 0 but cumulative.total grew since the
+    /// previous kept event. parseCodexLine cannot see the previous vector, so fill Entry here.
+    private static func codexEntryTrustingTotalOnlyLast(
+        _ entry: Entry,
+        state: CodexUsageState,
+        previousCumulative: CodexUsageVector?
+    ) -> Entry {
+        guard entry.total == 0,
+              state.last.billableComponents == 0,
+              state.last.total > 0,
+              let previous = previousCumulative,
+              state.cumulative.total > previous.total else { return entry }
+        return Entry(
+            id: entry.id,
+            date: entry.date,
+            localDay: entry.localDay,
+            model: entry.model,
+            input: state.last.total,
+            output: 0,
+            cacheWrite: 0,
+            cacheRead: 0,
+            explicitCost: entry.explicitCost,
+            costIsEstimate: entry.costIsEstimate,
+            costUnavailable: true
+        )
+    }
+
     private static func replacingID(of entry: Entry, with id: String) -> Entry {
         Entry(
             id: id,
@@ -955,7 +1336,9 @@ enum LocalUsageReader {
             output: entry.output,
             cacheWrite: entry.cacheWrite,
             cacheRead: entry.cacheRead,
-            explicitCost: entry.explicitCost
+            explicitCost: entry.explicitCost,
+            costIsEstimate: entry.costIsEstimate,
+            costUnavailable: entry.costUnavailable
         )
     }
 
@@ -973,14 +1356,50 @@ enum LocalUsageReader {
         let cached = intValue(last["cached_input_tokens"])
         let output = intValue(last["output_tokens"])
         let nonCachedInput = max(0, inputTotal - cached)
+        let lastTotal = intValue(last["total_tokens"])
+        // #278: some Codex turns leave every last_* component at 0 while total_tokens is set.
+        // Trust that total only when the event itself says the session is total-only, or when
+        // last.total equals the whole cumulative total (sole/first turn). Do NOT trust the
+        // post-replay "zero-context" shape in Fixtures/CodexFork/child.jsonl — cumulative
+        // already has a full component breakdown and last.total is not part of cum growth.
+        let input: Int
+        let out: Int
+        let cacheRead: Int
+        if nonCachedInput + cached + output == 0, lastTotal > 0,
+           Self.shouldTrustCodexTotalOnlyLast(
+               lastTotal: lastTotal,
+               cumulative: (info["total_token_usage"] as? [String: Any]).map(CodexUsageVector.init)
+           ) {
+            input = lastTotal
+            out = 0
+            cacheRead = 0
+        } else {
+            input = nonCachedInput
+            out = output
+            cacheRead = cached
+        }
         let entry = Entry(
             id: "codex|\(file)|\(turn)",
             date: date, localDay: fmt.string(from: date), model: model,
-            input: nonCachedInput, output: output, cacheWrite: 0, cacheRead: cached)
+            input: input, output: out, cacheWrite: 0, cacheRead: cacheRead,
+            costUnavailable: nonCachedInput + cached + output == 0 && lastTotal > 0)
         let usageState = (info["total_token_usage"] as? [String: Any]).map {
             CodexUsageState(cumulative: CodexUsageVector($0), last: CodexUsageVector(last))
         }
         return ParsedCodexToken(entry: entry, usageState: usageState)
+    }
+
+    /// Whether a zero-component `last_token_usage` should contribute `total_tokens` to Entry.
+    /// - No cumulative field: total is the only signal → trust.
+    /// - Cumulative also component-empty with a positive total → trust.
+    /// - `last.total == cumulative.total` → this turn accounts for the whole session → trust.
+    /// - Otherwise (fork post-replay zero-context turn): keep Entry at 0.
+    private static func shouldTrustCodexTotalOnlyLast(
+        lastTotal: Int, cumulative: CodexUsageVector?
+    ) -> Bool {
+        guard let cumulative else { return true }
+        if cumulative.billableComponents == 0, cumulative.total > 0 { return true }
+        return cumulative.total == lastTotal
     }
 
     // MARK: Gemini 파싱
@@ -1042,11 +1461,15 @@ enum LocalUsageReader {
 
     static func geminiEntries(modifiedSince: Date, root: URL? = nil) -> [Entry] {
         let fmt = localDayFormatter()
+        let roots = root.map { [$0] } ?? geminiScanRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "gemini"))
         var entries: [Entry] = []
-        for file in jsonlFiles(in: root ?? geminiTmpDir, modifiedSince: modifiedSince, allowJSON: true) {
-            entries.append(contentsOf: parseGeminiFile(file, fmt: fmt))
+        for scanRoot in roots {
+            for file in jsonlFiles(in: scanRoot, modifiedSince: modifiedSince, allowJSON: true) {
+                entries.append(contentsOf: parseGeminiFile(file, fmt: fmt))
+            }
         }
-        return entries
+        return dedupKeepMax(entries)
     }
 
     // MARK: Grok 파싱
@@ -1064,6 +1487,11 @@ enum LocalUsageReader {
             return URL(fileURLWithPath: home).appendingPathComponent("sessions")
         }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok/sessions")
+    }
+
+    /// Grok CLI login file (`$GROK_HOME/auth.json`), next to the sessions folder.
+    static var grokAuthFile: URL {
+        grokSessionsDir.deletingLastPathComponent().appendingPathComponent("auth.json")
     }
 
     /// Grok CLI 세션 파일(`~/.grok/sessions/<id>/updates.jsonl`) 파싱.
@@ -1099,10 +1527,14 @@ enum LocalUsageReader {
 
     static func grokEntries(modifiedSince: Date, root: URL? = nil) -> [Entry] {
         let fmt = localDayFormatter()
+        let roots = root.map { [$0] } ?? grokSessionRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "grok"))
         var entries: [Entry] = []
-        for file in jsonlFiles(in: root ?? grokSessionsDir, modifiedSince: modifiedSince)
-        where isGrokUsageFile(file) {
-            entries.append(contentsOf: parseGrokFile(file, fmt: fmt))
+        for scanRoot in roots {
+            for file in jsonlFiles(in: scanRoot, modifiedSince: modifiedSince)
+            where isGrokUsageFile(file) {
+                entries.append(contentsOf: parseGrokFile(file, fmt: fmt))
+            }
         }
         // fork 세션이 부모 updates 를 복사해도 턴 id 가 같아 한 번만 남는다(전역 dedup).
         return dedupKeepMax(entries)
@@ -1212,8 +1644,9 @@ enum LocalUsageReader {
     private static func grokCost(_ usage: [String: Any]) -> Double? {
         if boolValue(usage["usageIsIncomplete"]) || boolValue(usage["usage_is_incomplete"]) { return nil }
         if boolValue(usage["costIsPartial"]) || boolValue(usage["cost_is_partial"]) { return nil }
-        let ticks = doubleOrNil(usage["costUsdTicks"]) ?? doubleOrNil(usage["cost_usd_ticks"]) ?? 0
-        return ticks > 0 ? ticks / 1e10 : nil
+        guard let ticks = doubleOrNil(usage["costUsdTicks"]) ?? doubleOrNil(usage["cost_usd_ticks"]),
+              ticks.isFinite, ticks >= 0 else { return nil }
+        return ticks / 1e10
     }
 
     /// 턴 시각은 `_meta.agentTimestampMs`(에이전트가 그 턴에 찍은 시각)를 **우선**한다.
@@ -1230,6 +1663,345 @@ enum LocalUsageReader {
         return nil
     }
 
+    // MARK: omp (oh-my-pi)
+
+    static let defaultOmpSessionsPath = ".omp/agent/sessions"
+
+    /// Scanner/cache share this one root list (same multi-root shape as `piSessionRoots`).
+    static var ompSessionRoots: [URL] {
+        computeOmpSessionRoots()
+    }
+
+    /// Default root + `$OMP_CODING_AGENT_DIR/sessions`. omp (a pi fork) reads
+    /// `OMP_CODING_AGENT_DIR` for its agent home; unlike pi there is no separate
+    /// session-dir env var (checked against the omp binary's string table — only
+    /// `OMP_CODING_AGENT_DIR` exists; `*_SESSION_DIR` is pi-only).
+    static func computeOmpSessionRoots(
+        agentDirValue: String? = UsageEnvironment.value("OMP_CODING_AGENT_DIR"),
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        var roots = [home.appendingPathComponent(defaultOmpSessionsPath)]
+        if let agentDirValue, !agentDirValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            roots.append(URL(fileURLWithPath: NSString(string: agentDirValue).expandingTildeInPath)
+                .appendingPathComponent("sessions"))
+        }
+        return normalizedRoots(roots)
+    }
+
+    /// Parses an omp (pi-format) session file. nil = unreadable (a failed file is not cached,
+    /// so the next refresh retries) — contract shared with `parsePiFile`.
+    ///
+    /// Every `type:"message"` + `message.role:"assistant"` line's `message.usage` is summed —
+    /// one line is one API response, so no dedup or branch filter is needed (rewound branches
+    /// were already billed; same rule as pi-session-manager). Mirroring `parsePiFile`,
+    /// `compaction`/`branch_summary` envelope usage counts too and aborted/error messages are
+    /// skipped; `usage.input` is already the non-cached input. Subagent sessions
+    /// (`<id>/__advisor.jsonl` etc.) are not folded into the parent's usage; they live in their
+    /// own files, so the recursive scan intentionally includes them (Grok's fold-in exclusion
+    /// would double-count here).
+    static func parseOmpFile(_ url: URL, fmt: DateFormatter) -> [Entry]? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let file = url.lastPathComponent
+        var out: [Entry] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            // user/toolResult/custom lines carry no usage → filter by string before JSON parsing.
+            guard line.contains("\"usage\"") else { continue }
+            autoreleasepool {   // drain JSONSerialization's autoreleased objects per line
+                if let e = parseOmpLine(String(line), file: file, fmt: fmt) { out.append(e) }
+            }
+        }
+        return dedupKeepMax(out)
+    }
+
+    /// Whether this file counts — anything under `bridge/` is a conversion copy that
+    /// pi-session-manager made from another session source (Claude, Codex, even omp itself),
+    /// so the original usage is already aggregated by that provider or root session file.
+    /// Counting it too would double the same tokens (observed: bridge/2026-08-19T03-19-25.604_00000000.jsonl
+    /// mirrors the same-named file under -Projects/). Path-component test, so evaluating it
+    /// ahead of the blob cache never bakes in a stale verdict.
+    static func isOmpUsageFile(_ url: URL) -> Bool {
+        !url.pathComponents.contains("bridge")
+    }
+
+    static func ompEntries(modifiedSince: Date, roots: [URL] = ompSessionRoots) -> [Entry] {
+        let fmt = localDayFormatter()
+        var all: [Entry] = []
+        for root in normalizedRoots(roots) {
+            for file in jsonlFiles(in: root, modifiedSince: modifiedSince) where isOmpUsageFile(file) {
+                all.append(contentsOf: parseOmpFile(file, fmt: fmt) ?? [])
+            }
+        }
+        return dedupKeepMax(all)
+    }
+
+    private static func parseOmpLine(_ line: String, file: String, fmt: DateFormatter) -> Entry? {
+        guard let data = line.data(using: .utf8),
+              let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = envelope["type"] as? String else { return nil }
+        let usage: [String: Any]
+        let date: Date?
+        var model = "omp"
+        switch type {
+        case "message":
+            guard let message = envelope["message"] as? [String: Any],
+                  (message["role"] as? String) == "assistant",
+                  message["stopReason"] as? String != "aborted",
+                  message["stopReason"] as? String != "error",
+                  let messageUsage = message["usage"] as? [String: Any] else { return nil }
+            usage = messageUsage
+            model = (message["model"] as? String) ?? "omp"
+            date = piMessageDate(message, envelope: envelope)
+        case "compaction", "branch_summary":
+            usage = envelope["usage"] as? [String: Any] ?? [:]
+            date = piEnvelopeDate(envelope)
+        default:
+            return nil
+        }
+        guard let date, !usage.isEmpty else { return nil }
+        // Message ids are 8-hex, unique only within a session → scope by file name.
+        let id = "omp|" + file + "|" + ((envelope["id"] as? String) ?? UUID().uuidString)
+        // OMP records its own model-price estimate. Preserve an explicit zero as well as positives.
+        let cost = (usage["cost"] as? [String: Any]).flatMap { doubleOrNil($0["total"]) }
+            .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+
+        let names = ["input", "output", "cacheWrite", "cacheRead"]
+        let hasGranularUsage = names.contains { intOrNil(usage[$0]) != nil }
+        if hasGranularUsage {
+            return Entry(
+                id: id, date: date, localDay: fmt.string(from: date), model: model,
+                input: intOrNil(usage["input"]) ?? 0,
+                output: intOrNil(usage["output"]) ?? 0,
+                cacheWrite: intOrNil(usage["cacheWrite"]) ?? 0,
+                cacheRead: intOrNil(usage["cacheRead"]) ?? 0,
+                explicitCost: cost, costIsEstimate: true)
+        }
+        // Malformed total-only usage has no recoverable bucket split; preserve its aggregate total.
+        guard let total = intOrNil(usage["totalTokens"]) else { return nil }
+        return Entry(id: id, date: date, localDay: fmt.string(from: date), model: model,
+                     input: total, output: 0, cacheWrite: 0, cacheRead: 0, explicitCost: cost,
+                     costIsEstimate: true, costUnavailable: true)
+    }
+
+    // MARK: omo (senpi)
+
+    /// Install default from the omo binary: `~/.omo/agent/sessions`.
+    static let defaultOmoSessionsPath = ".omo/agent/sessions"
+    /// Documented senpi default (`docs/sessions.md`, `docs/session-format.md`).
+    static let defaultSenpiSessionsPath = ".senpi/agent/sessions"
+
+    static var omoSessionRoots: [URL] {
+        computeOmoSessionRoots()
+    }
+
+    /// Both on-disk defaults, plus `$OMO_CODING_AGENT_DIR/sessions` and
+    /// `$SENPI_CODING_AGENT_DIR/sessions`. The binary resolves
+    /// `OMO_CODING_AGENT_DIR ?? SENPI_CODING_AGENT_DIR ?? PI_CODING_AGENT_DIR ?? ~/.omo/agent`.
+    /// `PI_CODING_AGENT_DIR` is not added here: `piSessionRoots` already scans it, so counting
+    /// it again would double Pi sessions when omo falls back to that directory.
+    static func computeOmoSessionRoots(
+        omoAgentDirValue: String? = UsageEnvironment.value("OMO_CODING_AGENT_DIR"),
+        senpiAgentDirValue: String? = UsageEnvironment.value("SENPI_CODING_AGENT_DIR"),
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        var roots = [
+            home.appendingPathComponent(defaultOmoSessionsPath),
+            home.appendingPathComponent(defaultSenpiSessionsPath),
+        ]
+        for value in [omoAgentDirValue, senpiAgentDirValue] {
+            guard let value,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            roots.append(URL(fileURLWithPath: NSString(string: value).expandingTildeInPath)
+                .appendingPathComponent("sessions"))
+        }
+        return normalizedRoots(roots)
+    }
+
+    /// Parses an omo/senpi CLI session file. nil = unreadable (not cached, retried next refresh).
+    ///
+    /// Format evidence is senpi `docs/session-format.md`: assistant `message.usage`, optional
+    /// `toolResult.usage` for nested LLM work, and compaction/branch_summary `usage` included in
+    /// session totals. `output` already includes `reasoning`. `usage.cost` is a price breakdown,
+    /// not a subscription invoice, so a recorded amount stays an estimate. Aborted and error
+    /// assistant lines are skipped, matching Pi. Entry ids are unique only inside one file.
+    static func parseOmoFile(_ url: URL, fmt: DateFormatter) -> [Entry]? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let file = omoEntryFileKey(url)
+        var out: [Entry] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard line.contains("\"usage\"") else { continue }
+            autoreleasepool {
+                if let e = parseOmoLine(String(line), file: file, fmt: fmt) { out.append(e) }
+            }
+        }
+        return dedupKeepMax(out)
+    }
+
+    static func omoEntries(modifiedSince: Date, roots: [URL] = omoSessionRoots) -> [Entry] {
+        let fmt = localDayFormatter()
+        var all: [Entry] = []
+        for root in normalizedRoots(roots) {
+            for file in jsonlFiles(in: root, modifiedSince: modifiedSince) {
+                all.append(contentsOf: parseOmoFile(file, fmt: fmt) ?? [])
+            }
+        }
+        return dedupKeepMax(all)
+    }
+
+    /// Last two path components, so two `__advisor.jsonl` files under different sessions do not collide.
+    private static func omoEntryFileKey(_ url: URL) -> String {
+        let parent = url.deletingLastPathComponent().lastPathComponent
+        guard !parent.isEmpty, parent != "/" else { return url.lastPathComponent }
+        return parent + "/" + url.lastPathComponent
+    }
+
+    private static func parseOmoLine(_ line: String, file: String, fmt: DateFormatter) -> Entry? {
+        guard let data = line.data(using: .utf8),
+              let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = envelope["type"] as? String else { return nil }
+        let usage: [String: Any]
+        let date: Date?
+        var model = "omo"
+        switch type {
+        case "message":
+            guard let message = envelope["message"] as? [String: Any] else { return nil }
+            let role = message["role"] as? String
+            if role == "assistant" {
+                guard message["stopReason"] as? String != "aborted",
+                      message["stopReason"] as? String != "error",
+                      let messageUsage = message["usage"] as? [String: Any] else { return nil }
+                usage = messageUsage
+                model = (message["model"] as? String) ?? "omo"
+            } else if role == "toolResult", let messageUsage = message["usage"] as? [String: Any] {
+                usage = messageUsage
+                model = (message["model"] as? String) ?? "omo"
+            } else {
+                return nil
+            }
+            date = piMessageDate(message, envelope: envelope)
+        case "compaction", "branch_summary":
+            usage = envelope["usage"] as? [String: Any] ?? [:]
+            date = piEnvelopeDate(envelope)
+        default:
+            return nil
+        }
+        guard let date, !usage.isEmpty else { return nil }
+        let id = "omo|" + file + "|" + ((envelope["id"] as? String) ?? UUID().uuidString)
+        let cost = (usage["cost"] as? [String: Any]).flatMap { doubleOrNil($0["total"]) }
+            .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        return omoEntry(id: id, date: date, usage: usage, model: model, cost: cost, fmt: fmt)
+    }
+
+    private static func omoEntry(
+        id: String, date: Date, usage: [String: Any], model: String, cost: Double?, fmt: DateFormatter
+    ) -> Entry? {
+        let names = ["input", "output", "cacheWrite", "cacheRead", "cacheWrite1h"]
+        let hasGranularUsage = names.contains { intOrNil(usage[$0]) != nil }
+        if hasGranularUsage {
+            // `cacheWrite1h` is a separate bucket in the session format, not part of `cacheWrite`.
+            // `reasoning` is already inside `output` and must not be added again.
+            let cacheWrite = (intOrNil(usage["cacheWrite"]) ?? 0) + (intOrNil(usage["cacheWrite1h"]) ?? 0)
+            return Entry(
+                id: id, date: date, localDay: fmt.string(from: date), model: model,
+                input: intOrNil(usage["input"]) ?? 0,
+                output: intOrNil(usage["output"]) ?? 0,
+                cacheWrite: cacheWrite,
+                cacheRead: intOrNil(usage["cacheRead"]) ?? 0,
+                explicitCost: cost, costIsEstimate: true)
+        }
+        guard let total = intOrNil(usage["totalTokens"]) else { return nil }
+        return Entry(id: id, date: date, localDay: fmt.string(from: date), model: model,
+                     input: total, output: 0, cacheWrite: 0, cacheRead: 0, explicitCost: cost,
+                     costIsEstimate: true, costUnavailable: true)
+    }
+
+    // MARK: Kimi Code
+
+    /// Standalone CLI data root (`$KIMI_CODE_HOME`, default `~/.kimi-code`) — Kimi Code docs,
+    /// `docs/en/configuration/data-locations.md`.
+    static let defaultKimiCodeHomePath = ".kimi-code"
+    /// The Kimi desktop app embeds the same runtime with its own data root (#386).
+    static let kimiDesktopHomePath =
+        "Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home"
+
+    static var kimiSessionRoots: [URL] {
+        computeKimiSessionRoots()
+    }
+
+    /// `<home>/sessions` of the CLI root, the desktop runtime root, and `$KIMI_CODE_HOME`.
+    static func computeKimiSessionRoots(
+        homeValue: String? = UsageEnvironment.value("KIMI_CODE_HOME"),
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        var roots = [
+            home.appendingPathComponent(defaultKimiCodeHomePath).appendingPathComponent("sessions"),
+            home.appendingPathComponent(kimiDesktopHomePath).appendingPathComponent("sessions"),
+        ]
+        if let homeValue, !homeValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            roots.append(URL(fileURLWithPath: NSString(string: homeValue).expandingTildeInPath)
+                .appendingPathComponent("sessions"))
+        }
+        return normalizedRoots(roots)
+    }
+
+    /// Usage lives only in `sessions/<workDirKey>/<sessionId>/agents/<agent>/wire.jsonl`. Every agent
+    /// (main and each subagent) records its own LLM requests, so all wire files count.
+    static func isKimiUsageFile(_ url: URL) -> Bool {
+        url.lastPathComponent == "wire.jsonl"
+    }
+
+    /// Parses a Kimi Code `wire.jsonl`. nil = unreadable (not cached, retried next refresh) — same
+    /// contract as `parsePiFile`.
+    ///
+    /// Only `type:"usage.record"` lines carry usage. Upstream (`MoonshotAI/kimi-code`,
+    /// `agent-core-v2/src/session/usage/usageAgentModel.ts`) writes one record per LLM request with
+    /// that request's `TokenUsage`; `usageScope` is `"turn"` inside a turn and `"session"` for requests
+    /// outside one (e.g. compaction). Both are per-request deltas — upstream's own `byModel` total
+    /// sums them — so both count. Unknown future scopes are skipped rather than guessed.
+    static func parseKimiWireFile(_ url: URL, fmt: DateFormatter) -> [Entry]? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var out: [Entry] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            // Most lines are messages and request traces → filter by string before JSON parsing.
+            guard line.contains("\"usage.record\"") else { continue }
+            autoreleasepool {
+                if let e = parseKimiLine(String(line), fmt: fmt) { out.append(e) }
+            }
+        }
+        return out
+    }
+
+    static func kimiEntries(modifiedSince: Date, roots: [URL] = kimiSessionRoots) -> [Entry] {
+        let fmt = localDayFormatter()
+        var all: [Entry] = []
+        for root in normalizedRoots(roots) {
+            for file in jsonlFiles(in: root, modifiedSince: modifiedSince) where isKimiUsageFile(file) {
+                all.append(contentsOf: parseKimiWireFile(file, fmt: fmt) ?? [])
+            }
+        }
+        return dedupKeepMax(all)
+    }
+
+    private static func parseKimiLine(_ line: String, fmt: DateFormatter) -> Entry? {
+        guard let data = line.data(using: .utf8),
+              let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (record["type"] as? String) == "usage.record",
+              let usage = record["usage"] as? [String: Any],
+              let millis = doubleOrNil(record["time"]), millis.isFinite, millis > 0 else { return nil }
+        let scope = record["usageScope"] as? String
+        guard scope == nil || scope == "turn" || scope == "session" else { return nil }
+        let input = intOrNil(usage["inputOther"]) ?? 0
+        let output = intOrNil(usage["output"]) ?? 0
+        let cacheRead = intOrNil(usage["inputCacheRead"]) ?? 0
+        let cacheWrite = intOrNil(usage["inputCacheCreation"]) ?? 0
+        let model = (record["model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "kimi-code"
+        let date = Date(timeIntervalSince1970: millis / 1000)
+        // Records carry no id. `/fork` makes an independent copy of a session, so a path-based id
+        // would count the copied history twice; the record's own content identifies it instead.
+        let id = "kimi|\(Int64(millis))|\(model)|\(scope ?? "-")|\(input)|\(output)|\(cacheRead)|\(cacheWrite)"
+        return Entry(id: id, date: date, localDay: fmt.string(from: date), model: model,
+                     input: input, output: output, cacheWrite: cacheWrite, cacheRead: cacheRead)
+    }
+
     private static func codexModel(_ line: Data) -> String? {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let payload = obj["payload"] as? [String: Any] else { return nil }
@@ -1241,26 +2013,111 @@ enum LocalUsageReader {
     // MARK: 집계
 
     /// 특정 로컬 날짜의 합계 → DailyUsage. 해당 날짜 데이터 없으면 nil.
-    static func daily(entries: [Entry], localDay: String) -> DailyUsage? {
+    /// `includeModels` 를 켠 프로바이더만 per-model 내역을 채운다 — 끄면 `models` 는 nil 이라
+    /// 팝오버의 per-model 행이 그 프로바이더에서는 뜨지 않는다(현재는 Pi·omp·omo 가 opt-in).
+    static func daily(entries: [Entry], localDay: String, includeModels: Bool = false) -> DailyUsage? {
         var b = Bucket()
-        for e in entries where e.localDay == localDay { b.add(e) }
+        var models: [String: Int]? = includeModels ? [:] : nil
+        for e in entries where e.localDay == localDay {
+            b.add(e)
+            if includeModels { models?[e.model, default: 0] += e.total }
+        }
         guard b.total > 0 else { return nil }
         return DailyUsage(date: localDay, inputTokens: b.input, outputTokens: b.output,
                           cacheCreationTokens: b.cacheWrite, cacheReadTokens: b.cacheRead,
-                          totalTokens: b.total, totalCost: b.cost)
+                          totalTokens: b.total, totalCost: b.cost, models: models, costCoverage: b.costCoverage)
     }
 
     /// 로컬 날짜 [start, end] (포함) 범위 합계 → PeriodUsage.
     static func period(entries: [Entry], periodKey: String, fromDay: String, toDay: String) -> PeriodUsage {
         var b = Bucket()
         for e in entries where e.localDay >= fromDay && e.localDay <= toDay { b.add(e) }
-        return PeriodUsage(period: periodKey, totalTokens: b.total, totalCost: b.cost)
+        return PeriodUsage(period: periodKey, totalTokens: b.total, totalCost: b.cost, costCoverage: b.costCoverage)
+    }
+
+    /// Day-by-day totals for the **current month**, month start through `now`, in date order.
+    ///
+    /// This is a group-by over entries the enrichment scan has already loaded — the same set
+    /// `period()` folds into a single scalar. No extra read, no new parsing, no `Entry` field.
+    ///
+    /// Two things are deliberate here.
+    ///
+    /// 1. **Cross-month sessions are truncated.** The scan window is an mtime filter, so a
+    ///    session that started last month and continued into this one is read in full and drags
+    ///    last month's entries along with it. Grouping the entries by `localDay` and emitting
+    ///    whatever comes out would paint a partially-filled, jagged previous month — a picture
+    ///    that is not true, because the *other* files from last month were never scanned. So the
+    ///    date axis is built **from the month range** and totals are folded onto it: an entry
+    ///    outside the range has no slot to land in. The `localDay` window matches `period()`'s
+    ///    exactly, which makes `sum(monthDailySeries) == monthTotal.totalTokens` an invariant
+    ///    (`testEnrichmentSeriesAndMonthTotalStayInAgreement` holds the two together).
+    /// 2. **Days with no usage are explicit zeros, not omissions.** Bar position *is* the date in
+    ///    the popover; dropping empty days would slide every later bar onto the wrong day.
+    ///
+    /// Scope is baked in rather than parameterised — a caller cannot widen this to a rolling
+    /// window or last month, which is where this area has had month-boundary regressions before
+    /// (see `enrichmentScanStart`).
+    /// Arbitrary date range daily series helper. Days without entries are explicit zeros.
+    static func dailySeries(entries: [Entry], startDay: Date, endDay: Date,
+                            timeZone: TimeZone = .current) -> [DailyUsage]
+    {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        let fmt = localDayFormatter(timeZone: timeZone)
+
+        var days: [String] = []
+        var cursor = calendar.startOfDay(for: startDay)
+        let lastDay = calendar.startOfDay(for: endDay)
+        while cursor <= lastDay {
+            days.append(fmt.string(from: cursor))
+            guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+
+        let inRange = Set(days)
+        var buckets: [String: Bucket] = [:]
+        for e in entries where inRange.contains(e.localDay) {
+            buckets[e.localDay, default: Bucket()].add(e)
+        }
+
+        return days.map { day in
+            let b = buckets[day] ?? Bucket()
+            return DailyUsage(date: day, inputTokens: b.input, outputTokens: b.output,
+                              cacheCreationTokens: b.cacheWrite, cacheReadTokens: b.cacheRead,
+                              totalTokens: b.total, totalCost: b.cost, costCoverage: b.costCoverage)
+        }
+    }
+
+    /// - Parameter timeZone: 테스트 주입 구멍. 기본값은 `Entry.localDay` 를 만든 것과 같은 현지 시간대다
+    ///   — 다른 값을 주면 축의 날짜 문자열이 엔트리의 `localDay` 와 어긋나므로 프로덕션에선 기본값만 쓴다.
+    ///   DST 가 없는 시간대(예: Asia/Seoul)에서만 테스트하면 하루 전진 결함이 통과하기 때문에 뚫었다.
+    static func monthDailySeries(entries: [Entry], now: Date,
+                                 timeZone: TimeZone = .current) -> [DailyUsage]
+    {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        let start = startOfMonth(now, calendar: calendar)
+        return dailySeries(entries: entries, startDay: start, endDay: now, timeZone: timeZone)
+    }
+
+    /// Rolling window daily series (e.g. 7, 14, 21 days up to today).
+    static func rollingDailySeries(entries: [Entry], days: Int, now: Date,
+                                   timeZone: TimeZone = .current) -> [DailyUsage]
+    {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        let start = startOfRollingWindow(days: days, from: now, calendar: calendar)
+        return dailySeries(entries: entries, startDay: start, endDay: now, timeZone: timeZone)
     }
 
     /// 최근 5시간 롤링 윈도우 기반 활성 블록(번 레이트 추정용).
     static func activeBlock(entries: [Entry], now: Date) -> BlockUsage? {
         let windowStart = now.addingTimeInterval(-blockWindow)
-        let recent = entries.filter { $0.date >= windowStart }.sorted { $0.date < $1.date }
+        // Claude Code can write `<synthetic>` assistant records whose usage fields are all zero
+        // even when no Claude request ran (for example, a local wrapper/session bootstrap). Those
+        // records are parser-valid metadata, not usage: exclude them from both existence and the
+        // block start time so they cannot create or stretch a carrier snapshot/tab.
+        let recent = entries.filter { $0.date >= windowStart && $0.total > 0 }.sorted { $0.date < $1.date }
         guard let first = recent.first else { return nil }
         var b = Bucket()
         for e in recent { b.add(e) }
@@ -1271,31 +2128,49 @@ enum LocalUsageReader {
             id: "block-\(Int(first.date.timeIntervalSince1970))",
             startTime: iso.string(from: first.date),
             endTime: iso.string(from: first.date.addingTimeInterval(blockWindow)),
-            isActive: true, totalTokens: b.total, costUSD: b.cost, tokensPerMinute: tpm)
+            isActive: true, totalTokens: b.total, costUSD: b.cost, tokensPerMinute: tpm, costCoverage: b.costCoverage)
     }
 
     // MARK: 유틸
 
-    static func startOfMonth(_ date: Date) -> Date {
-        let c = Calendar.current
-        return c.date(from: c.dateComponents([.year, .month], from: date)) ?? date
+    /// `calendar` 는 테스트가 시간대를 주입하기 위한 구멍이다 — 기본값은 프로덕션과 동일한 현지 달력.
+    static func startOfMonth(_ date: Date, calendar: Calendar = .current) -> Date {
+        calendar.date(from: calendar.dateComponents([.year, .month], from: date)) ?? date
     }
 
-    static func startOfWeek(_ date: Date) -> Date {
-        Calendar.current.dateInterval(of: .weekOfYear, for: date)?.start ?? date
+    static func startOfWeek(_ date: Date, calendar: Calendar = .current) -> Date {
+        calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
     }
 
-    /// enrichment(활성 블록·이번 주·이번 달)를 한 번의 스캔에서 모두 도출하므로, mtime 하한은
-    /// 그 세 윈도우 중 **가장 이른 시작**이어야 한다. append-only 로그에서 "범위 시작 이전에 수정된
+    static let maxDailyTrendWindowDays = 21
+
+    /// First visible day's calendar start (`00:00` in `calendar.timeZone`) for an N-day rolling
+    /// trend ending on `date`. Deriving this via calendar day arithmetic rather than a fixed
+    /// `days * 86_400` second offset keeps the scan lower bound aligned with `00:00` of the first
+    /// chart day even when the window crosses a 25-hour DST fall-back day.
+    static func startOfRollingWindow(days: Int = maxDailyTrendWindowDays, from date: Date,
+                                     calendar: Calendar = .current) -> Date
+    {
+        let clampedDays = max(1, days)
+        let todayStart = calendar.startOfDay(for: date)
+        let targetDay = calendar.date(byAdding: .day, value: -(clampedDays - 1), to: todayStart) ?? todayStart
+        return calendar.startOfDay(for: targetDay)
+    }
+
+    /// enrichment(활성 블록·이번 주·이번 달·롤링 21일 추이)를 한 번의 스캔에서 모두 도출하므로, mtime 하한은
+    /// 모든 표시 윈도우 중 **가장 이른 시작**이어야 한다. append-only 로그에서 "범위 시작 이전에 수정된
     /// 파일엔 범위 내 엔트리가 없다"는 전제가 성립하려면 스캔 하한 ≤ 모든 표시 윈도우의 시작이어야 하기 때문.
     ///
-    /// 함정: monthStart 만 하한으로 쓰면 **월초**에 이번 주 시작(weekStart)이 지난달로 넘어가고
-    /// (2026년 12개월 중 11개월이 그렇다) 자정 직후엔 5h 블록이 어제로 넘어가, 지난달에 수정된 세션
-    /// 파일이 스캔에서 빠지며 주간 합계·번레이트가 며칠간 과소집계된다. min 으로 그 경계를 흡수한다.
-    /// (OpenCode/Hermes 경로엔 이미 `now-7일` 하한이 있었으나 Claude/Codex/Gemini 경로엔 없어
-    /// 드리프트했다 — 네 프로바이더가 이 단일 소스를 공유하게 통일.)
-    static func enrichmentScanStart(now: Date) -> Date {
-        min(startOfMonth(now), startOfWeek(now), now.addingTimeInterval(-blockWindow))
+    /// 함정: monthStart 만 하한으로 쓰면 **월초**에 이번 주 시작(weekStart)이나 21일 롤링 시작이 지난달로
+    /// 넘어가고 자정 직후엔 5h 블록이 어제로 넘어가, 지난달에 수정된 세션 파일이 스캔에서 빠지며 합계·차트·
+    /// 번레이트가 과소집계된다. 또한 21일 창을 고정 초(`21 * 86400`)로 빼면 25시간인 DST fall-back 날 밤에
+    /// 첫 표시 날짜의 새벽(00:00~00:59) 세션이 잘린다. 달력 기준 첫 표시 날짜 자정을 포함한 min 으로 경계를 흡수한다.
+    static func enrichmentScanStart(now: Date, calendar: Calendar = .current) -> Date {
+        min(startOfMonth(now, calendar: calendar),
+            startOfWeek(now, calendar: calendar),
+            now.addingTimeInterval(-blockWindow),
+            now.addingTimeInterval(-LocalUsageReader.recentUseWindow),
+            startOfRollingWindow(days: maxDailyTrendWindowDays, from: now, calendar: calendar))
     }
 
     static func monthKey(_ date: Date) -> String {
@@ -1306,12 +2181,21 @@ enum LocalUsageReader {
 
     static func todayKey() -> String { localDayFormatter().string(from: Date()) }
 
-    static func localDayFormatter() -> DateFormatter {
+    static func localDayFormatter(timeZone: TimeZone = .current) -> DateFormatter {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = .current
+        f.timeZone = timeZone
         f.locale = Locale(identifier: "en_US_POSIX")
         return f
+    }
+
+    /// Calculate whole calendar days between two "yyyy-MM-dd" keys. Positive when `to` is later than `from`.
+    static func dayDifference(from: String, to: String, timeZone: TimeZone = .current) -> Int? {
+        let fmt = localDayFormatter(timeZone: timeZone)
+        guard let d1 = fmt.date(from: from), let d2 = fmt.date(from: to) else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        return cal.dateComponents([.day], from: d1, to: d2).day
     }
 
     /// 파싱 상한 — 실사용(수십억)의 10만 배라 정상 사용량을 자르지 않는다.

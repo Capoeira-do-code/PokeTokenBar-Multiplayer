@@ -1,5 +1,6 @@
 import SwiftUI
 
+@MainActor
 struct TradeHeading: View {
     let symbol: String
     let title: String
@@ -20,6 +21,7 @@ struct TradeHeading: View {
     }
 }
 
+@MainActor
 struct SharedTradeCode: View {
     @Environment(CompanionStore.self) private var companion
     let code: String

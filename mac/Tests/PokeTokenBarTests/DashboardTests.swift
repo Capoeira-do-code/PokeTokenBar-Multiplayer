@@ -234,6 +234,8 @@ extension DashboardTests {
         try render(PopoverView().environment(empty), file: "empty-bag", scheme: .light)
         nav.tab = .collection
         try render(PopoverView(), file: "collection", scheme: .dark)
+        nav.openSettings(.credits)
+        try render(PopoverView(), file: "credits", scheme: .light)
         nav.openSettings(.devices)
         try render(PopoverView(), file: "devices", scheme: .dark)
         nav.openSettings(.general)

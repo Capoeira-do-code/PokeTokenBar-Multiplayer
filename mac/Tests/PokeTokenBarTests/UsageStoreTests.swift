@@ -76,9 +76,25 @@ private final class SequenceClaudeLimits: ClaudeLimitsProviding, @unchecked Send
     }
 }
 
+private final class ScriptedCursorLimits: CursorLimitsProviding, @unchecked Sendable {
+    private var results: [Result<CursorRateLimitStatus?, Error>]
+    init(_ results: [Result<CursorRateLimitStatus?, Error>]) { self.results = results }
+    func fetch() async throws -> CursorRateLimitStatus? {
+        try (results.count > 1 ? results.removeFirst() : results[0]).get()
+    }
+}
+
 private struct FakeCodexLimits: CodexLimitsProviding {
     var status: CodexRateLimitStatus?
     func fetch() async throws -> CodexRateLimitStatus? { status }
+}
+
+private struct FakeAntigravityLimits: AntigravityLimitsProviding {
+    var status: AntigravityRateLimitStatus?
+    func fetch(allowKeychainPrompt: Bool) async throws -> AntigravityRateLimitStatus {
+        guard let status else { throw LimitsError.keychainInteractionNotAllowed }
+        return status
+    }
 }
 
 /// 호출마다 allowKeychainPrompt 값을 기록 — 자동/수동 경로가 올바른 플래그를 쓰는지 회귀 검증용.
@@ -91,6 +107,38 @@ private final class RecordingClaudeLimits: ClaudeLimitsProviding, @unchecked Sen
         guard let status else { throw LimitsError.keychainInteractionNotAllowed }
         return status
     }
+}
+
+/// 세션 키 저장소 스텁 — 실제 파일을 건드리지 않는다.
+private final class StubSessionKeys: SessionKeyManaging, @unchecked Sendable {
+    nonisolated(unsafe) var stored: SessionKeyCredential?
+    nonisolated(unsafe) var discovered: [SessionKeyOrganization]
+    nonisolated(unsafe) var cleared = false
+    nonisolated(unsafe) var saves: [SessionKeyCredential] = []
+
+    init(credential: SessionKeyCredential?, organizations: [SessionKeyOrganization] = []) {
+        stored = credential
+        discovered = organizations
+    }
+    func credential() -> SessionKeyCredential? { stored }
+    func organizations(sessionKey: String) async throws -> [SessionKeyOrganization] { discovered }
+    func save(key: String, organizationID: String?) throws {
+        let credential = SessionKeyCredential(key: key, organizationID: organizationID)
+        stored = credential
+        saves.append(credential)
+    }
+    func clear() { stored = nil; cleared = true }
+}
+
+private func sessionOrg(_ id: String, hasUsage: Bool) -> SessionKeyOrganization {
+    SessionKeyOrganization(id: id, name: id.uppercased(), hasUsageData: hasUsage,
+                           limits: claudeLimits(fiveHourUtil: hasUsage ? 7 : 0))
+}
+
+/// 디스플레이 슬립 상태 스텁 — 테스트가 "화면은 켜졌는데 screensDidWake 는 안 온" 상황을 만든다.
+private final class DisplayState: @unchecked Sendable {
+    nonisolated(unsafe) var asleep: Bool
+    init(asleep: Bool) { self.asleep = asleep }
 }
 
 private final class FakeStatusProvider: ProviderStatusProviding, @unchecked Sendable {
@@ -152,19 +200,35 @@ final class UsageStoreTests: XCTestCase {
     private func makeStore(
         providers: [any UsageProvider],
         claude: LimitStatus? = nil,
-        codex: CodexRateLimitStatus? = nil
+        codex: CodexRateLimitStatus? = nil,
+        antigravity: AntigravityRateLimitStatus? = nil
     ) -> UsageStore {
         UsageStore(providers: providers,
                    claudeLimitsProvider: FakeClaudeLimits(status: claude),
                    codexLimitsProvider: FakeCodexLimits(status: codex),
+                   antigravityLimitsProvider: FakeAntigravityLimits(status: antigravity),
                    autoRefresh: false,
                    defaults: testDefaults)
+    }
+
+    func testPollingTimersDoNotRetainTheStore() {
+        for suspended in [false, true] {
+            weak var released: UsageStore?
+            autoreleasepool {
+                let store = makeStore(providers: [])
+                if suspended { store.suspendPolling() }
+                released = store
+            }
+            XCTAssertNil(released)
+        }
     }
 
     private func makeStatusStore(_ stub: FakeStatusProvider) -> UsageStore {
         let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
         return UsageStore(providers: [claude], claudeLimitsProvider: FakeClaudeLimits(status: nil),
-                          codexLimitsProvider: FakeCodexLimits(status: nil), statusProvider: stub,
+                          codexLimitsProvider: FakeCodexLimits(status: nil),
+                          antigravityLimitsProvider: FakeAntigravityLimits(status: nil),
+                          statusProvider: stub,
                           autoRefresh: false, defaults: testDefaults)
     }
 
@@ -178,6 +242,7 @@ final class UsageStoreTests: XCTestCase {
         let store = UsageStore(providers: [p],
                                claudeLimitsProvider: FakeClaudeLimits(status: nil),
                                codexLimitsProvider: FakeCodexLimits(status: nil),
+                               antigravityLimitsProvider: FakeAntigravityLimits(status: nil),
                                statusProvider: FakeStatusProvider([:]),
                                autoRefresh: false, defaults: testDefaults)
         // A: 첫 refresh — fetchDaily 의 gate 에 걸려 in-flight 로 멈춘다.
@@ -192,6 +257,86 @@ final class UsageStoreTests: XCTestCase {
         for _ in 0..<500 { if await p.dailyCalls >= 2 { break }; await Task.yield() }
         let calls = await p.dailyCalls
         XCTAssertGreaterThanOrEqual(calls, 2, "겹친 refresh 는 완료 후 1회 재실행돼야 한다(드롭 금지)")
+    }
+
+    // MARK: 디스플레이 슬립 폴링 정지 자가 복구 (#350)
+
+    private func makeSleepStore(displays: DisplayState,
+                                provider: FakeUsageProvider? = nil) -> UsageStore {
+        let p = provider ?? FakeUsageProvider(id: "claude_code", displayName: "Claude Code",
+                                              daily: todayDaily(1_000))
+        return UsageStore(providers: [p],
+                          claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                          codexLimitsProvider: FakeCodexLimits(status: nil),
+                          antigravityLimitsProvider: FakeAntigravityLimits(status: nil),
+                          statusProvider: FakeStatusProvider([:]),
+                          autoRefresh: false, defaults: testDefaults,
+                          displaysAsleep: { displays.asleep })
+    }
+
+    /// [회귀 #350] screensDidSleep 뒤 screensDidWake 를 놓치면 폴링 타이머가 영영 안 돌아와, 자정에
+    /// 기록된 빈 스냅샷(menuTitle "0", providers [])이 재시작 전까지 굳었다. 정지 중에는 저빈도
+    /// 점검이 돌아 화면이 실제로 켜져 있으면 폴링을 되살려야 한다.
+    func testSuspendedPollingProbeResumesWhenDisplaysAreAwake() async {
+        let displays = DisplayState(asleep: true)
+        let store = makeSleepStore(displays: displays)
+        store.suspendPolling()
+        XCTAssertTrue(store.isPollingSuspended)
+        XCTAssertFalse(store.isPollingTimerScheduled, "정지 중엔 폴링 타이머가 없어야 한다(배터리)")
+        XCTAssertTrue(store.isSuspendedProbeScheduled, "정지 중엔 복구 점검 타이머가 있어야 한다")
+
+        displays.asleep = false   // 화면은 켜졌지만 screensDidWake 는 오지 않았다
+        await store.runSuspendedPollingProbe()
+
+        XCTAssertFalse(store.isPollingSuspended, "화면이 켜져 있으면 점검이 폴링을 되살려야 한다")
+        XCTAssertTrue(store.isPollingTimerScheduled)
+        XCTAssertFalse(store.isSuspendedProbeScheduled, "복구 뒤 점검 타이머는 정리돼야 한다")
+        XCTAssertEqual(store.todayTotalTokens, 1_000, "복구 직후 1회 갱신으로 스냅샷이 채워져야 한다")
+    }
+
+    func testSuspendedPollingProbeStaysSuspendedWhileDisplaysSleep() async {
+        let displays = DisplayState(asleep: true)
+        let store = makeSleepStore(displays: displays)
+        store.suspendPolling()
+        await store.runSuspendedPollingProbe()
+        XCTAssertTrue(store.isPollingSuspended, "화면이 꺼져 있는 동안은 계속 정지해야 한다")
+        XCTAssertFalse(store.isPollingTimerScheduled)
+        XCTAssertTrue(store.isSuspendedProbeScheduled)
+    }
+
+    /// 시스템 wake(didWake)는 오고 screensDidWake 만 빠진 경우 — 점검 주기를 기다리지 않고 바로 복구.
+    func testSystemWakeResumesSuspendedPollingWhenDisplaysAreAwake() async {
+        let displays = DisplayState(asleep: true)
+        let store = makeSleepStore(displays: displays)
+        store.suspendPolling()
+        displays.asleep = false
+        await store.handleSystemWake()
+        XCTAssertFalse(store.isPollingSuspended)
+        XCTAssertTrue(store.isPollingTimerScheduled)
+        XCTAssertEqual(store.todayTotalTokens, 1_000)
+    }
+
+    /// 어떤 경로든(네트워크 재연결·수동 새로고침·날짜 변경) refresh 가 돌 때 화면이 켜져 있으면
+    /// 정지 상태를 바로잡는다 — 점검·wake 와 무관한 단독 경로.
+    func testRefreshWhileDisplaysAwakeClearsAStaleSuspension() async {
+        let displays = DisplayState(asleep: true)
+        let store = makeSleepStore(displays: displays)
+        store.suspendPolling()
+        displays.asleep = false
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertFalse(store.isPollingSuspended)
+        XCTAssertTrue(store.isPollingTimerScheduled)
+        XCTAssertFalse(store.isSuspendedProbeScheduled)
+    }
+
+    /// 화면이 꺼진 채 도는 refresh(자정 NSCalendarDayChanged 등)는 정지를 풀지 않는다.
+    func testRefreshWhileDisplaysAsleepKeepsPollingSuspended() async {
+        let displays = DisplayState(asleep: true)
+        let store = makeSleepStore(displays: displays)
+        store.suspendPolling()
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.isPollingSuspended)
+        XCTAssertFalse(store.isPollingTimerScheduled)
     }
 
     // MARK: Keychain 프롬프트 경로 분리 (회귀)
@@ -228,15 +373,27 @@ final class UsageStoreTests: XCTestCase {
         XCTAssertFalse(store.floatingPetEnabled, "옵트인 기능 — 기본은 꺼짐")
         XCTAssertEqual(store.floatingPetSize, 96)
         XCTAssertTrue(store.floatingPetBubbleAlerts, "bubble alerts default on when pet is later enabled")
+        XCTAssertTrue(store.floatingPetAgentActivity, "inert until an agent hook sends a URL")
 
         store.floatingPetEnabled = true
         store.floatingPetSize = 144
         store.floatingPetBubbleAlerts = false
+        store.floatingPetAgentActivity = false
 
         let reloaded = makeStore(providers: [claude])   // 같은 suite 재로딩 = 앱 재시작
         XCTAssertTrue(reloaded.floatingPetEnabled)
         XCTAssertEqual(reloaded.floatingPetSize, 144)
         XCTAssertFalse(reloaded.floatingPetBubbleAlerts)
+        XCTAssertFalse(reloaded.floatingPetAgentActivity)
+    }
+
+    /// Always facing back is a display preference: default off, persisted like the floating pet settings.
+    func testAlwaysFacesBackDefaultsOffAndPersists() {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let store = makeStore(providers: [claude])
+        XCTAssertFalse(store.alwaysFacesBack)
+        store.alwaysFacesBack = true
+        XCTAssertTrue(makeStore(providers: [claude]).alwaysFacesBack, "persists across restarts")
     }
 
     /// Bubble picker is pure: critical beats warn; within a tier higher utilization wins (stable choice).
@@ -523,6 +680,45 @@ final class UsageStoreTests: XCTestCase {
         XCTAssertTrue(three[1].contains("Claude"))           // 아랫줄=한도
     }
 
+    func testMenuLinesWithGrowthAllCombinations() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code",
+                                       daily: todayDaily(1_200_000, cost: 3.45))
+        let store = makeStore(providers: [claude],
+                              claude: claudeLimits(fiveHourUtil: 40, resetsAt: "2099-01-01T00:00:00Z"))
+        await store.refresh(scheduleEmptyRetry: false)
+        let token = TokenFormatter.compact(store.todayTotalTokens)
+        let cost = store.todayUsageCost.text(L(store.localizationLanguage), compact: true)
+        for mask in 0..<16 {
+            store.showTokensInMenu = mask & 1 != 0
+            store.showCostInMenu = mask & 2 != 0
+            store.showLimitInMenu = mask & 4 != 0
+            let growth = mask & 8 != 0 ? "Growth 42%" : nil
+            let lines = store.menuLines(growthText: growth)
+            var expected: [String] = []
+            if store.showTokensInMenu { expected.append(token) }
+            if store.showCostInMenu { expected.append(cost) }
+            if let growth { expected.append(growth) }
+            if store.showLimitInMenu { expected.append("Claude 40%") }
+            XCTAssertEqual(lines.flatMap { $0.components(separatedBy: " · ") }, expected, "mask=\(mask)")
+            XCTAssertLessThanOrEqual(lines.count, 2, "mask=\(mask)")
+            if store.showLimitInMenu {
+                XCTAssertEqual(lines.last, "Claude 40%", "limits retain a separate line")
+            }
+            if expected.count <= 2 { XCTAssertEqual(lines, expected) }
+        }
+    }
+
+    func testGrowthSettingPersistsAndSavedGrowthIsAvailableBeforeUsageLoads() {
+        let store = makeStore(providers: [])
+        XCTAssertFalse(store.showGrowthInMenu)
+        XCTAssertEqual(store.menuLines, ["—"])
+        XCTAssertEqual(store.menuLines(growthText: "Hatch 42%"), ["Hatch 42%"])
+        store.showGrowthInMenu = true
+        XCTAssertTrue(makeStore(providers: []).showGrowthInMenu)
+        store.showGrowthInMenu = false
+        XCTAssertFalse(makeStore(providers: []).showGrowthInMenu)
+    }
+
     // MARK: 한도 표시 방식 (used / remaining)
 
     /// 표시 변환 순수 판정 — remaining = 100−사용률, 0 하한(사용률 100 초과 시 음수 금지), 경계 포함.
@@ -562,6 +758,15 @@ final class UsageStoreTests: XCTestCase {
         s1.limitDisplayMode = .remaining
         let s2 = makeStore(providers: [])
         XCTAssertEqual(s2.limitDisplayMode, .remaining, "같은 defaults 재로드 → 유지")
+    }
+
+    /// 설정 영속 — 기본은 powerSaver(이 설정 이전의 고정 캡과 동일), 선택은 재시작 후 유지.
+    func testAnimationQualityPersistsAcrossRestart() {
+        let s1 = makeStore(providers: [])
+        XCTAssertEqual(s1.animationQuality, .powerSaver, "기본값 = powerSaver(기존 동작 보존)")
+        s1.animationQuality = .smooth
+        let s2 = makeStore(providers: [])
+        XCTAssertEqual(s2.animationQuality, .smooth, "같은 defaults 재로드 → 유지")
     }
 
     // MARK: 집계
@@ -729,6 +934,61 @@ final class UsageStoreTests: XCTestCase {
         XCTAssertTrue(store.isLimitWarning)   // fiveHourForecast(beforeReset:true)
     }
 
+    /// After a 401 the popover shows a "log in to Cursor again" notice. Logging out of Cursor
+    /// (no session token) or setting `CURSOR_USAGE_API=0` makes `fetch()` return nil without
+    /// throwing — there is nothing left to re-authenticate, so the notice must go away.
+    func testCursorAuthExpiredClearsWhenThereIsNoCursorLoginAnymore() async {
+        let cursor = ScriptedCursorLimits([.failure(LimitsError.httpStatus(401)), .success(nil)])
+        let store = UsageStore(providers: [],
+                               claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               antigravityLimitsProvider: FakeAntigravityLimits(status: nil),
+                               cursorLimitsProvider: cursor,
+                               autoRefresh: false,
+                               defaults: testDefaults)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.cursorLimitsAuthExpired)
+
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertNil(store.cursorLimits)
+        XCTAssertFalse(store.cursorLimitsAuthExpired)
+    }
+
+    /// The Settings sliders overlap (warn 50…95, crit 80…100). If warn could sit at or above
+    /// crit, a window between them would raise a *critical* alert below the warning line and
+    /// the warning tier could never fire. Moving either slider pushes the other one past it.
+    func testWarningStaysBelowCritical() {
+        let store = makeStore(providers: [])
+        store.critThreshold = 80
+        store.warnThreshold = 95
+        XCTAssertEqual(store.warnThreshold, 95)
+        XCTAssertEqual(store.critThreshold, 100, "raising warn pushes crit above it")
+
+        store.critThreshold = 80
+        XCTAssertEqual(store.critThreshold, 80)
+        XCTAssertEqual(store.warnThreshold, 75, "lowering crit pushes warn below it")
+
+        store.warnThreshold = 60
+        XCTAssertEqual(store.critThreshold, 80, "an already ordered pair is left alone")
+        XCTAssertEqual(testDefaults.double(forKey: "warnThreshold"), 60)
+        XCTAssertEqual(testDefaults.double(forKey: "critThreshold"), 80)
+    }
+
+    func testStoredThresholdsLoadInOrder() {
+        testDefaults.set(95.0, forKey: "warnThreshold")
+        testDefaults.set(80.0, forKey: "critThreshold")
+        let store = makeStore(providers: [])
+        XCTAssertLessThan(store.warnThreshold, store.critThreshold)
+        XCTAssertEqual(store.critThreshold, 80)
+        XCTAssertEqual(store.warnThreshold, 75)
+
+        var tiers: [String: Int] = [:]
+        let alerts = UsageStore.evaluateLimitAlerts(
+            windows: [(key: "k", name: "5h", utilization: 77)],
+            warn: store.warnThreshold, crit: store.critThreshold, tiers: &tiers)
+        XCTAssertEqual(alerts.map(\.isCritical), [false], "77% is a warning, not a critical alert")
+    }
+
     // MARK: burn tier
 
     func testBurnTierThresholds() async {
@@ -779,9 +1039,8 @@ final class UsageStoreTests: XCTestCase {
         XCTAssertEqual(store.burnTier, .fast, "자정 직후에도 활성 블록으로 burn 반영(idle 아님)")
     }
 
-    /// 오늘·최근 미사용(활성 블록 없음)인데 주/월 기록만 있으면 캐리어를 만들지 않는다 —
-    /// weekTotal 이 항상 non-nil 이라 탭이 뜨던 회귀 방지("안 썼는데 왜 뜨지").
-    func testNoCarrierForWeekMonthOnlyWithoutActiveBlock() async {
+    /// Positive historical usage remains visible even before today's first token.
+    func testCarrierForWeekMonthOnlyWithoutActiveBlock() async {
         let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: nil)
         codex.enrichment = ProviderEnrichment(
             activeBlock: nil, blocksOK: true,   // 최근 5h 사용 없음 → 블록 없음
@@ -790,11 +1049,182 @@ final class UsageStoreTests: XCTestCase {
             periodsOK: true)
         let store = makeStore(providers: [codex])
         await store.refresh(scheduleEmptyRetry: false)
-        XCTAssertFalse(store.snapshots.contains { $0.providerID == "codex" },
-                       "오늘·최근 미사용 프로바이더는 탭이 뜨면 안 됨")
+        XCTAssertTrue(store.snapshots.contains { $0.providerID == "codex" })
+        XCTAssertEqual(store.todayTotalTokens, 0)
+        XCTAssertTrue(store.todayTokensByProvider.isEmpty)
+        XCTAssertEqual(store.weekTotalTokens, 50_000_000)
+        XCTAssertEqual(store.monthTotalTokens, 80_000_000)
+        XCTAssertEqual(store.burnTier, .idle)
     }
 
-    func testPeriodsIncludeQuietProvidersWithoutCreatingTabsOrDuplicateCosts() async {
+    func testIdleHistoryPersistsAcrossRefreshAndEnrichmentFailure() async {
+        let provider = FakeUsageProvider(id: "future_tool", displayName: "Future Tool")
+        var history = todayDaily(12_000)
+        history.date = LocalUsageReader.localDayFormatter().string(from: Calendar.current.date(byAdding: .day, value: -1, to: Date())!)
+        provider.enrichment = ProviderEnrichment(
+            activeBlock: nil, blocksOK: true,
+            weekTotal: PeriodUsage(period: "w", totalTokens: 12_000, totalCost: 0),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 12_000, totalCost: 0),
+            monthDaily: [history, todayDaily(0)], periodsOK: true)
+        let store = makeStore(providers: [provider])
+
+        for _ in 0..<2 {
+            await store.refresh(scheduleEmptyRetry: false)
+            XCTAssertEqual(store.monthDailyTotals.map(\.totalTokens), [12_000, 0])
+            XCTAssertEqual(store.dailyLedger.tokens(on: history.date), 12_000)
+            XCTAssertEqual(store.todayTotalTokens, 0)
+            XCTAssertTrue(store.todayTokensByProvider.isEmpty)
+        }
+
+        provider.enrichment = ProviderEnrichment()
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.weekTotalTokens, 12_000)
+        XCTAssertEqual(store.monthTotalTokens, 12_000)
+        XCTAssertEqual(store.monthDailyTotals.map(\.totalTokens), [12_000, 0])
+
+        // A successful empty scan is authoritative; it must not retain a ghost provider.
+        provider.enrichment = ProviderEnrichment(blocksOK: true, periodsOK: true)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.snapshots.isEmpty)
+        XCTAssertEqual(store.dailyLedger.tokens(on: history.date), 12_000)
+    }
+
+    func testIdleCarrierRequiresPositiveHistoricalValue() async {
+        for source in ["week", "month", "series", "empty", "failed"] {
+            let provider = FakeUsageProvider(id: "future_tool", displayName: "Future Tool")
+            var day = todayDaily(source == "series" ? 12_000 : 0)
+            day.date = LocalUsageReader.localDayFormatter().string(from: Calendar.current.date(byAdding: .day, value: -1, to: Date())!)
+            provider.enrichment = ProviderEnrichment(
+                blocksOK: true,
+                weekTotal: PeriodUsage(period: "w", totalTokens: source == "week" ? 12_000 : 0, totalCost: 0),
+                monthTotal: PeriodUsage(period: "m", totalTokens: source == "month" ? 12_000 : 0, totalCost: 0),
+                monthDaily: [day], periodsOK: source != "failed")
+            let store = makeStore(providers: [provider])
+            await store.refresh(scheduleEmptyRetry: false)
+            XCTAssertEqual(store.snapshots.count, ["empty", "failed"].contains(source) ? 0 : 1, source)
+            XCTAssertEqual(store.todayTotalTokens, 0, source)
+        }
+    }
+
+    /// Provider enrichment must not turn a zero-token parser artifact into a visible tab.
+    /// LocalUsageReader normally rejects this at the source; the store keeps the UI boundary strict
+    /// for every current and future provider implementation.
+    func testNoCarrierForZeroTokenActiveBlock() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: nil)
+        claude.enrichment = ProviderEnrichment(
+            activeBlock: BlockUsage(
+                id: "synthetic", startTime: "2026-09-18T15:54:00Z",
+                endTime: "2026-09-18T20:54:00Z", isActive: true,
+                totalTokens: 0, costUSD: 0, tokensPerMinute: 0),
+            blocksOK: true,
+            weekTotal: PeriodUsage(period: "w", totalTokens: 0, totalCost: 0),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 0, totalCost: 0),
+            periodsOK: true)
+        let store = makeStore(providers: [claude])
+
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertFalse(store.snapshots.contains { $0.providerID == "claude_code" })
+    }
+
+    /// [회귀 #336] Official limits are an account property, but the popover only reaches them through
+    /// a snapshot. Calendar week/month totals reset at their boundaries, so a provider used three days
+    /// ago (Friday → Monday, or across the 1st) has week = month = 0 and lost its tab and limits.
+    func testCarrierForProviderUsedWithinRecentWindowAcrossCalendarBoundaries() async {
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: nil)
+        codex.enrichment = ProviderEnrichment(
+            activeBlock: nil, blocksOK: true,
+            weekTotal: PeriodUsage(period: "w", totalTokens: 0, totalCost: 0),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 0, totalCost: 0),
+            monthDaily: [todayDaily(0)], periodsOK: true,
+            lastUsage: Date().addingTimeInterval(-3 * 86_400))
+        let store = makeStore(providers: [codex], codex: codexLimits(primaryUsed: 81))
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertTrue(store.snapshots.contains { $0.providerID == "codex" },
+                      "recent use keeps the tab (and its limits) on idle days")
+        XCTAssertEqual(store.todayTotalTokens, 0, "a carrier never adds to today's total")
+        XCTAssertTrue(store.todayTokensByProvider.isEmpty)
+        XCTAssertEqual(store.burnTier, .idle)
+
+        // The next refresh starts from the carrier in phase 1 and must keep it there too.
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.snapshots.contains { $0.providerID == "codex" })
+    }
+
+    /// Sulk input: unknown only before the first complete refresh; afterwards unreadable providers are
+    /// ignored (not a veto) and the newest `lastUsage` among the rest decides.
+    func testTimeSinceLastUsageIsUnknownOnlyBeforeTheFirstRefresh() async throws {
+        let now = Date()
+        let older = FakeUsageProvider(id: "codex", displayName: "Codex", daily: todayDaily(1))
+        let newer = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1))
+        func enrichment(lastUsage: Date?, periodsOK: Bool = true) -> ProviderEnrichment {
+            ProviderEnrichment(activeBlock: nil, blocksOK: true,
+                               weekTotal: PeriodUsage(period: "w", totalTokens: 1, totalCost: 0),
+                               monthTotal: PeriodUsage(period: "m", totalTokens: 1, totalCost: 0),
+                               monthDaily: [todayDaily(1)], periodsOK: periodsOK, lastUsage: lastUsage)
+        }
+        older.enrichment = enrichment(lastUsage: now.addingTimeInterval(-50 * 3600))
+        newer.enrichment = enrichment(lastUsage: now.addingTimeInterval(-30 * 3600))
+        let store = makeStore(providers: [older, newer])
+        XCTAssertNil(store.timeSinceLastUsage(now: now), "nothing scanned yet: unknown, never idle")
+
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(try XCTUnwrap(store.timeSinceLastUsage(now: now)), 30 * 3600, accuracy: 1)
+
+        // The newer provider becomes unreadable: its carried-over time is ignored, the older one decides.
+        newer.enrichment = enrichment(lastUsage: nil, periodsOK: false)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(try XCTUnwrap(store.timeSinceLastUsage(now: now)), 50 * 3600, accuracy: 1,
+                       "an unreadable provider does not veto sulking")
+
+        // One provider fails while the other reported 4 h ago: that is idle enough to sulk.
+        older.enrichment = enrichment(lastUsage: now.addingTimeInterval(-4 * 3600))
+        await store.refresh(scheduleEmptyRetry: false)
+        let idle = try XCTUnwrap(store.timeSinceLastUsage(now: now))
+        XCTAssertEqual(idle, 4 * 3600, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(idle, PokemonBalance.sulkAfterIdle)
+
+        // Every provider fails after the first refresh: nothing reports, so it is long idle.
+        older.enrichment = enrichment(lastUsage: nil, periodsOK: false)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.timeSinceLastUsage(now: now), LocalUsageReader.recentUseWindow)
+
+        // A complete scan that found no usage at all means the same.
+        older.enrichment = enrichment(lastUsage: nil)
+        newer.enrichment = enrichment(lastUsage: nil)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.timeSinceLastUsage(now: now), LocalUsageReader.recentUseWindow)
+    }
+
+    func testNoCarrierForProviderIdleBeyondRecentWindow() async {
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: nil)
+        codex.enrichment = ProviderEnrichment(
+            activeBlock: nil, blocksOK: true,
+            weekTotal: PeriodUsage(period: "w", totalTokens: 0, totalCost: 0),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 0, totalCost: 0),
+            periodsOK: true,
+            lastUsage: Date().addingTimeInterval(-(LocalUsageReader.recentUseWindow + 3_600)))
+        let store = makeStore(providers: [codex])
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.snapshots.isEmpty, "a provider unused for over a week stays hidden")
+    }
+
+    /// Carriers are appended in phase-2 task completion order; tabs must not reshuffle each refresh.
+    func testSnapshotOrderFollowsProviderRegistrationOrder() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: nil)
+        claude.enrichment = ProviderEnrichment(
+            activeBlock: nil, blocksOK: true,
+            weekTotal: PeriodUsage(period: "w", totalTokens: 0, totalCost: 0),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 0, totalCost: 0),
+            periodsOK: true, lastUsage: Date().addingTimeInterval(-86_400))
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: todayDaily(5_000))
+        let store = makeStore(providers: [claude, codex])
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["claude_code", "codex"])
+    }
+
+    func testPeriodsIncludeQuietProvidersWithoutDuplicateTabsOrCosts() async {
         let quiet = FakeUsageProvider(id: "quiet", displayName: "Quiet")
         let flat = FakeUsageProvider(id: "flat", displayName: "Flat", reportsCost: false)
         quiet.enrichment = ProviderEnrichment(
@@ -804,16 +1234,17 @@ final class UsageStoreTests: XCTestCase {
         let store = makeStore(providers: [quiet, flat])
         store.statusChecksEnabled = false
         await store.refresh(scheduleEmptyRetry: false)
-        XCTAssertTrue(store.snapshots.isEmpty)
-        XCTAssertTrue(store.showsPeriodCost)
-        XCTAssertFalse(store.showsCost)
+        // Since 2.5.8, history-only providers also appear in the activity tabs.
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["quiet", "flat"])
+        XCTAssertTrue(store.showsCost)
+        XCTAssertEqual(store.todayCostTotal, 0)
         XCTAssertEqual(store.weekTotalTokens, 1400)
         XCTAssertEqual(store.monthTotalTokens, 4600)
         XCTAssertEqual(store.weekCostTotal, 2)
         XCTAssertEqual(store.monthCostTotal, 5)
         quiet.daily = todayDaily(100)
         await store.refresh(scheduleEmptyRetry: false)
-        XCTAssertEqual(store.snapshots.count, 1)
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["quiet", "flat"])
         XCTAssertEqual(store.weekTotalTokens, 1400)
         XCTAssertEqual(store.monthCostTotal, 5)
         quiet.enrichment = ProviderEnrichment(periodsOK: true)
@@ -873,6 +1304,165 @@ final class UsageStoreTests: XCTestCase {
 
     // MARK: 세션 만료(401) UX
 
+    /// 키를 넣은 사용자가 한도를 영영 못 본다.
+    func testKeychainDisabledStillFetchesLimitsWhenSessionKeyIsConfigured() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let limits = RecordingClaudeLimits(status: claudeLimits(fiveHourUtil: 10))
+        testDefaults.set(true, forKey: "disableKeychainAccess")
+        let store = UsageStore(providers: [claude],
+                               claudeLimitsProvider: limits,
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               sessionKeys: StubSessionKeys(credential: .init(key: "sk", organizationID: "org")),
+                               autoRefresh: false,
+                               defaults: testDefaults)
+
+        XCTAssertTrue(store.sessionKeyConfigured, "저장된 키는 기동 시 인식돼야 한다")
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertTrue(store.limitsAvailable, "세션 키가 있으면 Keychain 토글과 무관하게 한도가 떠야 한다")
+        XCTAssertEqual(limits.promptFlags, [false], "그래도 프롬프트 경로는 쓰지 않는다")
+    }
+
+    /// 키가 없으면 기존 동작 그대로 — 토글이 켜져 있으면 조회 자체를 하지 않는다(팝업 원천 차단).
+    func testKeychainDisabledSkipsLimitsWithoutSessionKey() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let limits = RecordingClaudeLimits(status: claudeLimits(fiveHourUtil: 10))
+        testDefaults.set(true, forKey: "disableKeychainAccess")
+        let store = UsageStore(providers: [claude],
+                               claudeLimitsProvider: limits,
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               sessionKeys: StubSessionKeys(credential: nil),
+                               autoRefresh: false,
+                               defaults: testDefaults)
+
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertTrue(limits.promptFlags.isEmpty, "키가 없고 토글이 켜져 있으면 한도 조회를 아예 하지 않는다")
+        XCTAssertFalse(store.limitsAvailable)
+    }
+
+    /// 붙여넣기 → 검증 → 저장. 사용 중인 조직을 자동으로 골라야 한다(목록의 첫 번째가 아니라).
+    func testSaveSessionKeyValidatesAndPicksOrgWithUsage() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: nil,
+                                   organizations: [sessionOrg("org-idle", hasUsage: false),
+                                                   sessionOrg("org-active", hasUsage: true)])
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: claudeLimits(fiveHourUtil: 7)),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+
+        await store.saveSessionKey("  sk-ant-sid02-\(String(repeating: "a", count: 60))\n")
+
+        XCTAssertNil(store.sessionKeyError)
+        XCTAssertTrue(store.sessionKeyConfigured)
+        XCTAssertEqual(store.sessionKeySelectedOrgID, "org-active", "값이 있는 조직을 골라야 한다")
+        XCTAssertEqual(keys.saves.last?.key.hasSuffix("aaa"), true, "공백·줄바꿈은 잘라서 저장한다")
+        XCTAssertEqual(store.sessionKeyOrganizations.count, 2, "드롭다운용 후보는 남겨둔다")
+    }
+
+    /// 형식이 틀리면 저장하지 않고 안내만 띄운다 — 잘못된 키로 폴링을 시작하면 매번 401 을 맞는다.
+    func testSaveSessionKeyRejectsMalformedInputWithoutStoring() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: nil, organizations: [sessionOrg("org", hasUsage: true)])
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+
+        store.localizationLanguage = .ko   // 스토어가 만든 문구를 비교하므로 언어를 고정한다
+        await store.saveSessionKey("not-a-session-key")
+
+        XCTAssertFalse(store.sessionKeyConfigured)
+        XCTAssertTrue(keys.saves.isEmpty, "형식 검증을 통과하지 못한 값은 저장하지 않는다")
+        XCTAssertEqual(store.sessionKeyError, L(.ko).sessionKeyMalformedError)
+    }
+
+    /// 키에 보이는 조직이 없으면(전부 403) 저장하지 않는다 — 저장해도 한도를 못 본다.
+    func testSaveSessionKeyRejectsKeyWithNoVisibleOrganization() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: nil, organizations: [])
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+
+        store.localizationLanguage = .ko   // 스토어가 만든 문구를 비교하므로 언어를 고정한다
+        await store.saveSessionKey("sk-ant-sid02-\(String(repeating: "a", count: 60))")
+
+        XCTAssertFalse(store.sessionKeyConfigured)
+        XCTAssertTrue(keys.saves.isEmpty)
+        XCTAssertEqual(store.sessionKeyError, L(.ko).sessionKeyNoOrgError)
+    }
+
+    func testClearSessionKeyResetsStateAndStorage() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: .init(key: "sk", organizationID: "org-active"),
+                                   organizations: [sessionOrg("org-active", hasUsage: true)])
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: claudeLimits(fiveHourUtil: 7)),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+        XCTAssertTrue(store.sessionKeyConfigured)
+
+        store.clearSessionKey()
+
+        XCTAssertTrue(keys.cleared)
+        XCTAssertFalse(store.sessionKeyConfigured)
+        XCTAssertNil(store.sessionKeySelectedOrgID)
+        XCTAssertTrue(store.sessionKeyOrganizations.isEmpty)
+    }
+
+    /// 자동 선택이 틀렸을 때 사용자가 조직을 바꾼다 — 같은 키로 조직만 갈아끼워 저장해야 한다.
+    func testSelectSessionOrganizationSwitchesOrgKeepingTheKey() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: .init(key: "sk-ant-sid02-abc", organizationID: "org-a"))
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: claudeLimits(fiveHourUtil: 7)),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+
+        await store.selectSessionOrganization("org-b")
+
+        XCTAssertEqual(keys.saves.last?.organizationID, "org-b")
+        XCTAssertEqual(keys.saves.last?.key, "sk-ant-sid02-abc", "키는 그대로 유지돼야 한다")
+        XCTAssertEqual(store.sessionKeySelectedOrgID, "org-b")
+    }
+
+    /// 재시작 후에는 후보 목록이 비어 있다 — 설정을 열 때 다시 채워야 조직을 바꿀 수 있다.
+    func testRefreshSessionOrganizationsRepopulatesAfterRestart() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: .init(key: "sk-ant-sid02-abc", organizationID: "org-b"),
+                                   organizations: [sessionOrg("org-a", hasUsage: false),
+                                                   sessionOrg("org-b", hasUsage: true)])
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: claudeLimits(fiveHourUtil: 7)),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+        XCTAssertTrue(store.sessionKeyOrganizations.isEmpty, "기동 직후에는 후보를 모른다(네트워크 미조회)")
+
+        await store.refreshSessionOrganizations()
+
+        XCTAssertEqual(store.sessionKeyOrganizations.map(\.id), ["org-a", "org-b"])
+        XCTAssertEqual(store.sessionKeySelectedOrgID, "org-b", "저장된 선택을 그대로 반영해야 한다")
+    }
+
+    /// 키가 없으면 네트워크를 치지 않는다 — 설정을 여는 것만으로 조회가 나가면 안 된다.
+    func testRefreshSessionOrganizationsDoesNothingWithoutKey() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let keys = StubSessionKeys(credential: nil, organizations: [sessionOrg("org-a", hasUsage: true)])
+        let store = UsageStore(providers: [claude],
+                              claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                              codexLimitsProvider: FakeCodexLimits(status: nil),
+                              sessionKeys: keys, autoRefresh: false, defaults: testDefaults)
+
+        await store.refreshSessionOrganizations()
+
+        XCTAssertTrue(store.sessionKeyOrganizations.isEmpty)
+    }
+
+    // MARK: 플로팅 펫 설정 (기본값 + 영속)
+
     func testLimitsAuthExpiredSetOn401AndClearedOnSuccess() async {
         let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))
         let seq = SequenceClaudeLimits(errors: [LimitsError.httpStatus(401)],
@@ -884,6 +1474,71 @@ final class UsageStoreTests: XCTestCase {
         XCTAssertTrue(store.limitsAuthExpired, "401 → 세션 만료 안내 상태")
         await store.refresh(scheduleEmptyRetry: false)   // 이번엔 성공
         XCTAssertFalse(store.limitsAuthExpired, "성공 시 해제")
+    }
+
+    /// 그 팝업을 띄운다. 그래서 만료의 **출처**를 남긴다.
+    func testSessionKeyExpiryIsDistinguishedFromOAuthExpiry() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))
+        let store = UsageStore(providers: [claude],
+                               claudeLimitsProvider: SequenceClaudeLimits(errors: [LimitsError.sessionKeyInvalid]),
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               autoRefresh: false, defaults: testDefaults)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.limitsAuthExpiry, .sessionKey, "세션 키 401 → 세션 키 만료로 식별돼야 한다")
+        XCTAssertTrue(store.limitsAuthExpired, "기존 불리언 계약은 그대로 유지")
+    }
+
+    /// OAuth 401 은 세션 키 만료로 오인되면 안 된다 — 반대 방향 오분류 가드.
+    func testOAuthExpiryIsNotReportedAsSessionKeyExpiry() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))
+        let store = UsageStore(providers: [claude],
+                               claudeLimitsProvider: SequenceClaudeLimits(errors: [LimitsError.httpStatus(401)]),
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               autoRefresh: false, defaults: testDefaults)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.limitsAuthExpiry, .oauth, "OAuth 401 → OAuth 만료")
+    }
+
+    /// 만료 출처는 성공하면 사라져야 한다 — 남으면 한도가 정상인데 만료 배너가 계속 뜬다.
+    func testSessionKeyExpiryClearsOnSuccess() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))
+        let seq = SequenceClaudeLimits(errors: [LimitsError.sessionKeyInvalid],
+                                       success: claudeLimits(fiveHourUtil: 12, resetsAt: "2099-01-01T00:00:00Z"))
+        let store = UsageStore(providers: [claude], claudeLimitsProvider: seq,
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               autoRefresh: false, defaults: testDefaults)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.limitsAuthExpiry, .sessionKey)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertNil(store.limitsAuthExpiry, "성공 시 해제")
+    }
+
+    /// [회귀] 설정 화면의 세션 키 배지는 `sessionKeyConfigured` 만 보고 그려졌다 — 그 값은 키가
+    /// 만료돼도 true 라, 팝오버에서 "만료"를 보고 설정에 들어가면 여전히 "설정됨"이라 적혀 있었다.
+    /// 사용자가 "뭘 해야 하지"에서 막히던 지점이라 만료를 배지가 읽을 수 있는 상태로 노출한다.
+    func testSessionKeyExpiredIsVisibleWhileKeyIsStillStored() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))
+        let store = UsageStore(providers: [claude],
+                               claudeLimitsProvider: SequenceClaudeLimits(errors: [LimitsError.sessionKeyInvalid]),
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               sessionKeys: StubSessionKeys(credential: .init(key: "sk", organizationID: "org")),
+                               autoRefresh: false, defaults: testDefaults)
+        XCTAssertFalse(store.sessionKeyExpired, "만료 전에는 평상시 배지")
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.sessionKeyConfigured, "키는 여전히 저장돼 있다 — 지우는 건 사용자 몫")
+        XCTAssertTrue(store.sessionKeyExpired, "그래도 배지는 '만료됨' 이어야 한다")
+    }
+
+    /// 키를 넣은 적 없는 사용자의 OAuth 만료가 세션 키 배지를 건드리면 안 된다.
+    func testOAuthExpiryDoesNotMarkSessionKeyExpired() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))
+        let store = UsageStore(providers: [claude],
+                               claudeLimitsProvider: SequenceClaudeLimits(errors: [LimitsError.httpStatus(401)]),
+                               codexLimitsProvider: FakeCodexLimits(status: nil),
+                               sessionKeys: StubSessionKeys(credential: nil),
+                               autoRefresh: false, defaults: testDefaults)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertFalse(store.sessionKeyExpired)
     }
 
     func testLimitsAuthExpiredNotSetOnNon401() async {
@@ -1034,5 +1689,483 @@ final class UsageStoreTests: XCTestCase {
         XCTAssertFalse(store.showsCost)
         XCTAssertEqual(store.menuLines, [TokenFormatter.compact(50_000)],
                        "Cursor-only must not render $0.00 / $0.0 in the menu bar")
+    }
+}
+
+// MARK: 메뉴바 한도 색
+
+private func claudeFiveHour(_ utilization: Double, resetsIn: TimeInterval?, now: Date) -> LimitStatus {
+    let reset = resetsIn.map { "\"\(ISO8601DateFormatter().string(from: now.addingTimeInterval($0)))\"" } ?? "null"
+    let json = "{\"five_hour\":{\"utilization\":\(utilization),\"resets_at\":\(reset)}}"
+    return try! JSONDecoder().decode(LimitStatus.self, from: Data(json.utf8))
+}
+
+/// A plan without a 5-hour session limit, as `oauth/usage` sends it: `five_hour` is null and
+/// `limits[]` has no `session` entry. `fiveHour` adds a session window back for the precedence case.
+private func claudeWeekly(_ utilization: Double, resetsIn: TimeInterval, fiveHour: Double? = nil,
+                          now: Date) -> LimitStatus {
+    let iso = ISO8601DateFormatter()
+    let weeklyReset = iso.string(from: now.addingTimeInterval(resetsIn))
+    let session = fiveHour.map {
+        "{\"utilization\":\($0),\"resets_at\":\"\(iso.string(from: now.addingTimeInterval(2.5 * 3600)))\"}"
+    } ?? "null"
+    let json = """
+    {"five_hour":\(session),
+     "seven_day":{"utilization":\(utilization),"resets_at":"\(weeklyReset)"},
+     "limits":[{"kind":"weekly_all","group":"weekly","percent":\(utilization),"resets_at":"\(weeklyReset)"}]}
+    """
+    return try! JSONDecoder().decode(LimitStatus.self, from: Data(json.utf8))
+}
+
+private func codexPrimary(_ usedPercent: Int, resetsIn: TimeInterval, now: Date) -> CodexRateLimitStatus {
+    let reset = Int(now.addingTimeInterval(resetsIn).timeIntervalSince1970)
+    let json = "{\"rateLimits\":{\"primary\":{\"usedPercent\":\(usedPercent),\"windowDurationMins\":300,\"resetsAt\":\(reset)}}}"
+    return try! JSONDecoder().decode(CodexRateLimitStatus.self, from: Data(json.utf8))
+}
+
+extension UsageStoreTests {
+    /// Half of each 5-hour window has passed: Claude 40% is on pace (−10), Codex 70% is fast (+20).
+    private func halfwayStore(now: Date) async -> UsageStore {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: todayDaily(1_000))
+        let store = makeStore(providers: [claude, codex],
+                              claude: claudeFiveHour(40, resetsIn: 2.5 * 3600, now: now),
+                              codex: codexPrimary(70, resetsIn: 2.5 * 3600, now: now))
+        store.showTokensInMenu = false
+        store.showCostInMenu = false
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        return store
+    }
+
+    func testMenuLimitPartsCarryThePaceOfTheirOwnWindow() async throws {
+        let now = Date()
+        let store = await halfwayStore(now: now)
+        let parts = store.menuLimitParts(now: now)
+        XCTAssertEqual(parts.map(\.text), ["Claude 40%", "Codex 70%"])
+        XCTAssertEqual(try XCTUnwrap(parts[0].pace), 0.5, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(parts[1].pace), 0.5, accuracy: 0.01)
+        XCTAssertEqual(store.menuTitle, "Claude 40% · Codex 70%", "the text itself is unchanged")
+    }
+
+    func testMenuLimitColorRunsFollowTheMode() async {
+        let now = Date()
+        let store = await halfwayStore(now: now)
+        XCTAssertEqual(store.menuLimitColorMode, .gauge, "matching the gauges is the default")
+        XCTAssertEqual(store.menuLimitColorRuns(now: now),
+                       [.init(text: "Claude 40%", tier: .onPace), .init(text: "Codex 70%", tier: .over)])
+
+        store.menuLimitColorMode = .attention
+        XCTAssertEqual(store.menuLimitColorRuns(now: now), [.init(text: "Codex 70%", tier: .over)],
+                       "on pace keeps the system color")
+
+        store.menuLimitColorMode = .off
+        XCTAssertEqual(store.menuLimitColorRuns(now: now), [])
+    }
+
+    /// Without a reset time there is no pace, so the item takes the absolute threshold colors (warn 80, crit 95).
+    func testMenuLimitItemsWithoutAPaceUseTheThresholdColors() async {
+        let now = Date()
+        for (utilization, expected) in [(50.0, PaceTier.onPace), (85, .over), (96, .wayOver)] {
+            let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+            let store = makeStore(providers: [claude], claude: claudeFiveHour(utilization, resetsIn: nil, now: now))
+            store.showLimitInMenu = true
+            await store.refresh(scheduleEmptyRetry: false)
+            XCTAssertNil(store.menuLimitParts(now: now).first?.pace)
+            XCTAssertEqual(store.menuLimitColorRuns(now: now).map(\.tier), [expected], "utilization=\(utilization)")
+        }
+    }
+
+    /// The number follows "remaining", the color follows actual usage — the same split as the popover row.
+    func testMenuLimitColorIsJudgedFromUsageInRemainingMode() async {
+        let now = Date()
+        let store = await halfwayStore(now: now)
+        store.limitDisplayMode = .remaining
+        XCTAssertEqual(store.menuLimitColorRuns(now: now),
+                       [.init(text: "Claude 60%", tier: .onPace), .init(text: "Codex 30%", tier: .over)])
+    }
+
+    // MARK: Tracked providers (opt-out)
+
+    func testDisabledProviderLeavesTabsTotalsAndLimits() async {
+        testDefaults.set(["codex"], forKey: UsageStore.disabledProvidersKey)
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(100))
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: todayDaily(50))
+        let store = makeStore(providers: [claude, codex],
+                              claude: claudeLimits(fiveHourUtil: 40),
+                              codex: codexLimits(primaryUsed: 40))
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["claude_code"])
+        XCTAssertEqual(store.todayTokensByProvider, ["claude_code": 100])
+        XCTAssertNil(store.codexLimits, "a disabled provider's limits must not feed alerts or candies")
+        XCTAssertNotNil(store.limits)
+        XCTAssertEqual(store.registeredProviderIDs, ["claude_code", "codex"], "Settings still lists it")
+    }
+
+    /// Phase 2 appends a carrier for a provider with history but no usage today (#336). That path is
+    /// what kept an unused provider's tab forever, so it must honor the switch too.
+    func testDisabledProviderWithOnlyHistoryGetsNoCarrierTab() async {
+        testDefaults.set(["codex"], forKey: UsageStore.disabledProvidersKey)
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(100))
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: nil)
+        codex.enrichment = ProviderEnrichment(
+            weekTotal: PeriodUsage(period: "w", totalTokens: 900, totalCost: 0),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 3_000, totalCost: 0),
+            periodsOK: true, lastUsage: Date())
+        let store = makeStore(providers: [claude, codex])
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["claude_code"])
+        XCTAssertEqual(store.monthTotalTokens, 0)
+    }
+
+    func testDisablingClaudeClearsItsLimits() async {
+        testDefaults.set(["claude_code"], forKey: UsageStore.disabledProvidersKey)
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: todayDaily(50))
+        let store = makeStore(providers: [codex], claude: claudeLimits(fiveHourUtil: 90))
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertNil(store.limits)
+        XCTAssertTrue(store.additionalLimits.isEmpty)
+    }
+
+    func testProviderSwitchDropsTabAtOnceAndPersists() async {
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(100))
+        let codex = FakeUsageProvider(id: "codex", displayName: "Codex", daily: todayDaily(50))
+        let store = makeStore(providers: [claude, codex])
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.snapshots.count, 2)
+
+        store.setProviderEnabled("codex", false)
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["claude_code"], "tab goes before the next poll")
+        XCTAssertFalse(makeStore(providers: [claude, codex]).isProviderEnabled("codex"))
+
+        store.setProviderEnabled("codex", true)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.snapshots.map(\.providerID), ["claude_code", "codex"])
+        XCTAssertTrue(makeStore(providers: [claude, codex]).isProviderEnabled("codex"))
+    }
+
+    func testMenuLimitColorModePersists() {
+        let store = makeStore(providers: [])
+        store.menuLimitColorMode = .attention
+        XCTAssertEqual(makeStore(providers: []).menuLimitColorMode, .attention)
+    }
+
+    func testDailyTrendWindowDefaultsTo14DaysAndPersists() {
+        let store = makeStore(providers: [])
+        XCTAssertEqual(store.dailyTrendWindow, .d14, "Default daily trend window must be 14 days")
+
+        store.dailyTrendWindow = .d7
+        XCTAssertEqual(store.dailyTrendWindow, .d7)
+
+        let reloaded = makeStore(providers: [])
+        XCTAssertEqual(reloaded.dailyTrendWindow, .d7, "Daily trend window selection must persist in defaults")
+    }
+
+    func testDailyTrendTotalsFollowsActiveWindow() async {
+        let fake = FakeUsageProvider(id: "fake", displayName: "Fake")
+        fake.daily = DailyUsage(date: "2026-10-15", inputTokens: 0, outputTokens: 100,
+                                cacheCreationTokens: 0, cacheReadTokens: 0, totalTokens: 100, totalCost: 0)
+        var en = ProviderEnrichment()
+        en.recentDaily = [DailyUsage(date: "2026-10-15", inputTokens: 0, outputTokens: 100,
+                                     cacheCreationTokens: 0, cacheReadTokens: 0, totalTokens: 100, totalCost: 0)]
+        en.monthDaily = [DailyUsage(date: "2026-10-01", inputTokens: 0, outputTokens: 500,
+                                    cacheCreationTokens: 0, cacheReadTokens: 0, totalTokens: 500, totalCost: 0)]
+        en.periodsOK = true
+        fake.enrichment = en
+
+        let store = makeStore(providers: [fake])
+        await store.refresh()
+
+        store.dailyTrendWindow = .d14
+        XCTAssertEqual(store.dailyTrendTotals.first?.totalTokens, 100)
+
+        store.dailyTrendWindow = .month
+        XCTAssertEqual(store.dailyTrendTotals.first?.totalTokens, 500)
+    }
+
+    /// Plans without a session limit (Ultra) send `five_hour: null`: the menu bar falls back to the
+    /// weekly window instead of dropping Claude, and the pace comes from the 7-day span.
+    func testMenuShowsTheWeeklyLimitWhenThePlanHasNoSessionLimit() async throws {
+        let now = Date()
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let store = makeStore(providers: [claude], claude: claudeWeekly(66, resetsIn: 3.5 * 24 * 3600, now: now))
+        store.showTokensInMenu = false
+        store.showCostInMenu = false
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+
+        let parts = store.menuLimitParts(now: now)
+        XCTAssertEqual(parts.map(\.text), ["Claude 66%"])
+        XCTAssertEqual(try XCTUnwrap(parts.first?.pace), 0.5, accuracy: 0.01)
+        XCTAssertEqual(store.menuTitle, "Claude 66%")
+
+        store.limitDisplayMode = .remaining
+        XCTAssertEqual(store.menuLimitParts(now: now).map(\.text), ["Claude 34%"])
+    }
+
+    /// With both windows, the menu bar keeps showing the 5-hour session.
+    func testMenuPrefersTheSessionLimitOverTheWeeklyOne() async {
+        let now = Date()
+        let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(1_000))
+        let store = makeStore(providers: [claude],
+                              claude: claudeWeekly(66, resetsIn: 3.5 * 24 * 3600, fiveHour: 40, now: now))
+        store.showTokensInMenu = false
+        store.showCostInMenu = false
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.menuLimitParts(now: now).map(\.text), ["Claude 40%"])
+    }
+
+    func testHeadlineWindowPicksTheSessionThenTheWeeklyWindow() throws {
+        let now = Date()
+        let both = try XCTUnwrap(claudeWeekly(66, resetsIn: 3600, fiveHour: 40, now: now).headlineWindow)
+        XCTAssertEqual(both.window.utilization, 40)
+        XCTAssertEqual(both.span, LimitWindowSpan.fiveHour)
+
+        let weeklyOnly = try XCTUnwrap(claudeWeekly(66, resetsIn: 3600, now: now).headlineWindow)
+        XCTAssertEqual(weeklyOnly.window.utilization, 66)
+        XCTAssertEqual(weeklyOnly.span, LimitWindowSpan.sevenDay)
+
+        let empty = try JSONDecoder().decode(LimitStatus.self, from: Data(#"{"five_hour":null,"seven_day":null}"#.utf8))
+        XCTAssertNil(empty.headlineWindow)
+    }
+}
+
+private final class ScriptedOpenCodeGoLimits: OpenCodeGoLimitsProviding, @unchecked Sendable {
+    private var results: [Result<OpenCodeGoRateLimitStatus?, Error>]
+    private(set) var fetchCount = 0
+    init(_ results: [Result<OpenCodeGoRateLimitStatus?, Error>]) { self.results = results }
+    func fetch() async throws -> OpenCodeGoRateLimitStatus? {
+        fetchCount += 1
+        return try (results.count > 1 ? results.removeFirst() : results[0]).get()
+    }
+}
+
+private func openCodeGoRolling(_ percent: Double, resetsIn: TimeInterval, now: Date) -> OpenCodeGoRateLimitStatus {
+    let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(resetsIn))
+    return OpenCodeGoRateLimitStatus(rolling: OpenCodeGoWindow(status: "ok", percent: percent, resetsAt: reset))
+}
+
+extension UsageStoreTests {
+    private func makeOpenCodeStore(_ limits: ScriptedOpenCodeGoLimits, usedToday: Bool = true) -> UsageStore {
+        let openCode = FakeUsageProvider(id: "opencode", displayName: "OpenCode",
+                                         daily: usedToday ? todayDaily(1_000) : nil)
+        return UsageStore(providers: [openCode],
+                          claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                          codexLimitsProvider: FakeCodexLimits(status: nil),
+                          antigravityLimitsProvider: FakeAntigravityLimits(status: nil),
+                          openCodeGoLimitsProvider: limits,
+                          autoRefresh: false,
+                          defaults: testDefaults)
+    }
+
+    func testDisabledOpenCodeGoSkipsLimitsFetch() async {
+        testDefaults.set(["opencode"], forKey: UsageStore.disabledProvidersKey)
+        let limits = ScriptedOpenCodeGoLimits([.success(openCodeGoRolling(36, resetsIn: 3600, now: Date()))])
+        let store = makeOpenCodeStore(limits)
+
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertEqual(limits.fetchCount, 0)
+        XCTAssertNil(store.openCodeGoLimits)
+        XCTAssertFalse(store.openCodeGoLimitsAuthExpired)
+    }
+
+    func testDisablingOpenCodeGoClearsLoadedLimitsAndAuthNotice() async {
+        let limits = ScriptedOpenCodeGoLimits([
+            .success(openCodeGoRolling(36, resetsIn: 3600, now: Date())),
+            .failure(LimitsError.httpStatus(401)),
+        ])
+        let store = makeOpenCodeStore(limits)
+        await store.refresh(scheduleEmptyRetry: false)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(limits.fetchCount, 2)
+        XCTAssertEqual(store.openCodeGoLimits?.rolling?.percent, 36)
+        XCTAssertTrue(store.openCodeGoLimitsAuthExpired)
+
+        store.setProviderEnabled("opencode", false)
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertEqual(limits.fetchCount, 2)
+        XCTAssertNil(store.openCodeGoLimits)
+        XCTAssertFalse(store.openCodeGoLimitsAuthExpired)
+        XCTAssertFalse(store.openCodeGoLimitsStale)
+    }
+
+    /// A rejected key shows the "reconnect" notice; once the key is gone (`fetch` → nil) it clears.
+    func testOpenCodeGoAuthExpiredClearsWhenThereIsNoKeyAnymore() async {
+        let store = makeOpenCodeStore(ScriptedOpenCodeGoLimits([.failure(LimitsError.httpStatus(401)), .success(nil)]))
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.openCodeGoLimitsAuthExpired)
+
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertNil(store.openCodeGoLimits)
+        XCTAssertFalse(store.openCodeGoLimitsAuthExpired)
+    }
+
+    func testOpenCodeGoLimitsLoadAndCountAsReady() async {
+        let now = Date()
+        let store = makeOpenCodeStore(ScriptedOpenCodeGoLimits([.success(openCodeGoRolling(36, resetsIn: 3600, now: now))]))
+        XCTAssertFalse(store.limitsReady)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.openCodeGoLimits?.rolling?.percent, 36)
+        XCTAssertNotNil(store.openCodeGoLimitsUpdatedAt)
+        XCTAssertTrue(store.limitsReady)
+        XCTAssertFalse(store.openCodeGoLimitsStale)
+    }
+
+    /// 2.5h into the 5h window: the menu item carries the rolling percent and its pace.
+    func testMenuShowsTheRunningOpenCodeGoWindow() async throws {
+        let now = Date()
+        let store = makeOpenCodeStore(ScriptedOpenCodeGoLimits([.success(openCodeGoRolling(36, resetsIn: 2.5 * 3600, now: now))]))
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        let parts = store.menuLimitParts(now: now)
+        XCTAssertEqual(parts.map(\.text), ["OpenCode 36%"])
+        XCTAssertEqual(try XCTUnwrap(parts.first?.pace), 0.5, accuracy: 0.01)
+    }
+
+    /// The server keeps the last window's percent after its reset passed: the menu must say 0%, not 36%.
+    func testMenuShowsZeroForAnEndedOpenCodeGoWindow() async {
+        let now = Date()
+        let store = makeOpenCodeStore(ScriptedOpenCodeGoLimits([.success(openCodeGoRolling(36, resetsIn: -60, now: now))]))
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        let parts = store.menuLimitParts(now: now)
+        XCTAssertEqual(parts.map(\.text), ["OpenCode 0%"])
+        XCTAssertNil(parts.first?.pace)
+    }
+
+    /// Like the other providers, the menu item appears only on days OpenCode was used.
+    func testMenuSkipsOpenCodeGoWhenOpenCodeWasNotUsedToday() async {
+        let now = Date()
+        let store = makeOpenCodeStore(ScriptedOpenCodeGoLimits([.success(openCodeGoRolling(36, resetsIn: 3600, now: now))]),
+                                      usedToday: false)
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.menuLimitParts(now: now).map(\.text), [])
+    }
+}
+
+private final class ScriptedGrokLimits: GrokLimitsProviding, @unchecked Sendable {
+    private var results: [Result<GrokCreditStatus?, Error>]
+    private(set) var fetchCount = 0
+    init(_ results: [Result<GrokCreditStatus?, Error>]) { self.results = results }
+    func fetch() async throws -> GrokCreditStatus? {
+        fetchCount += 1
+        return try (results.count > 1 ? results.removeFirst() : results[0]).get()
+    }
+}
+
+private func grokWeek(_ percent: Double, endsIn: TimeInterval, now: Date) -> GrokCreditStatus {
+    let f = ISO8601DateFormatter()
+    let end = now.addingTimeInterval(endsIn)
+    return GrokCreditStatus(currentPeriod: .init(type: "USAGE_PERIOD_TYPE_WEEKLY",
+                                                 start: f.string(from: end.addingTimeInterval(-7 * 86400)),
+                                                 end: f.string(from: end)),
+                            creditUsagePercent: percent)
+}
+
+extension UsageStoreTests {
+    private func makeGrokStore(_ limits: ScriptedGrokLimits, usedToday: Bool = true) -> UsageStore {
+        let grok = FakeUsageProvider(id: "grok", displayName: "Grok", daily: usedToday ? todayDaily(1_000) : nil)
+        return UsageStore(providers: [grok],
+                          claudeLimitsProvider: FakeClaudeLimits(status: nil),
+                          codexLimitsProvider: FakeCodexLimits(status: nil),
+                          antigravityLimitsProvider: FakeAntigravityLimits(status: nil),
+                          grokLimitsProvider: limits,
+                          autoRefresh: false,
+                          defaults: testDefaults)
+    }
+
+    func testDisabledGrokSkipsLimitsFetch() async {
+        testDefaults.set(["grok"], forKey: UsageStore.disabledProvidersKey)
+        let limits = ScriptedGrokLimits([.success(grokWeek(12, endsIn: 86400, now: Date()))])
+        let store = makeGrokStore(limits)
+
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertEqual(limits.fetchCount, 0)
+        XCTAssertNil(store.grokLimits)
+        XCTAssertFalse(store.grokLimitsAuthExpired)
+    }
+
+    func testDisablingGrokClearsLoadedLimitsAndAuthNotice() async {
+        let limits = ScriptedGrokLimits([
+            .success(grokWeek(12, endsIn: 86400, now: Date())),
+            .failure(LimitsError.httpStatus(401)),
+        ])
+        let store = makeGrokStore(limits)
+        await store.refresh(scheduleEmptyRetry: false)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(limits.fetchCount, 2)
+        XCTAssertEqual(store.grokLimits?.creditUsagePercent, 12)
+        XCTAssertTrue(store.grokLimitsAuthExpired)
+
+        store.setProviderEnabled("grok", false)
+        await store.refresh(scheduleEmptyRetry: false)
+
+        XCTAssertEqual(limits.fetchCount, 2)
+        XCTAssertNil(store.grokLimits)
+        XCTAssertFalse(store.grokLimitsAuthExpired)
+        XCTAssertFalse(store.grokLimitsStale)
+    }
+
+    /// A rejected token keeps the last status (dimmed, with the notice); a later success clears the notice,
+    /// and a logout (`fetch` → nil) clears both.
+    func testGrokAuthExpiredKeepsTheLastStatusUntilTheLoginIsBack() async {
+        let now = Date()
+        let store = makeGrokStore(ScriptedGrokLimits([
+            .success(grokWeek(12, endsIn: 86400, now: now)),
+            .failure(LimitsError.httpStatus(401)),
+            .success(grokWeek(14, endsIn: 86400, now: now)),
+            .success(nil),
+        ]))
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.limitsReady)
+        XCTAssertFalse(store.grokLimitsAuthExpired)
+
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.grokLimitsAuthExpired)
+        XCTAssertEqual(store.grokLimits?.creditUsagePercent, 12, "the last status stays visible")
+
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertFalse(store.grokLimitsAuthExpired)
+        XCTAssertEqual(store.grokLimits?.creditUsagePercent, 14)
+
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertNil(store.grokLimits)
+        XCTAssertFalse(store.grokLimitsAuthExpired)
+    }
+
+    /// Half the week has passed: the menu item carries the credit percent and the week's pace.
+    func testMenuShowsTheGrokCreditPeriodWithItsPace() async throws {
+        let now = Date()
+        let store = makeGrokStore(ScriptedGrokLimits([.success(grokWeek(12, endsIn: 3.5 * 86400, now: now))]))
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        let parts = store.menuLimitParts(now: now)
+        XCTAssertEqual(parts.map(\.text), ["Grok 12%"])
+        XCTAssertEqual(try XCTUnwrap(parts.first?.pace), 0.5, accuracy: 0.01)
+    }
+
+    func testMenuShowsZeroForAnEndedGrokPeriod() async {
+        let now = Date()
+        let store = makeGrokStore(ScriptedGrokLimits([.success(grokWeek(80, endsIn: -60, now: now))]))
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        let parts = store.menuLimitParts(now: now)
+        XCTAssertEqual(parts.map(\.text), ["Grok 0%"])
+        XCTAssertNil(parts.first?.pace)
+    }
+
+    func testMenuSkipsGrokWhenGrokWasNotUsedToday() async {
+        let now = Date()
+        let store = makeGrokStore(ScriptedGrokLimits([.success(grokWeek(12, endsIn: 86400, now: now))]), usedToday: false)
+        store.showLimitInMenu = true
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.menuLimitParts(now: now).map(\.text), [])
     }
 }

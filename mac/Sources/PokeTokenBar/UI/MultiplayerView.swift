@@ -3,6 +3,7 @@ import PokeTokenBarKit
 
 /// The trade window stays alive across popover dismissals. A draft belongs
 /// to just one connection and must never leak into a later session.
+@MainActor
 struct MultiplayerView: View {
     @Environment(CompanionStore.self) private var companion
     @Environment(MultiplayerStore.self) private var multiplayer
@@ -93,6 +94,7 @@ struct MultiplayerView: View {
                 .frame(maxWidth: inTrade ? .infinity : 580, alignment: .leading)
                 .padding(.horizontal, inTrade ? 16 : 22).padding(.vertical, inTrade ? 12 : 20)
                 .frame(maxWidth: .infinity)
+                .reservesScrollerLane()
             }
             .id(trade.committed ? "done" : locked ? "review" : connected ? "edit" : "lobby")
             if inTrade {
@@ -208,6 +210,7 @@ struct MultiplayerView: View {
                         }
                     }
                 }
+                .reservesScrollerLane()
             }.frame(height: 115).id(needle)
             .overlay {
                 if filtered.isEmpty {

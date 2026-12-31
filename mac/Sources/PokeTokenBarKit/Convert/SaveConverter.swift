@@ -77,15 +77,18 @@ public enum SaveConverter {
                                     caughtAt: String(caughtMs ?? 0), finalID: finalID,
                                     line: chain, nature: NativeJSON.string(entry, "nature"),
                                     shiny: shiny, duplicateIndex: collection.count)
-            collection.append(TradePokemon(
-                id: id, baseSpeciesID: baseID, currentSpeciesID: finalID, finalSpeciesID: finalID,
-                evolutionPath: chain, plannedPath: chain,
-                stageIndex: max(0, chain.count - 1), isShiny: shiny,
-                nature: NativeJSON.stringOrNil(entry, "nature"),
-                rarity: PortableRarity.fromMac(NativeJSON.string(entry, "rarity", "common")),
-                caughtAtMs: caughtMs, originalTrainerID: identity.trainerID,
-                originalPlatform: .macOS, graduated: true,
-                names: NativeJSON.intKeyedNames(entry["names"])))
+            // A released companion remains in the Pokédex, but is no longer owned.
+            if entry["releasedAt"] == nil {
+                collection.append(TradePokemon(
+                    id: id, baseSpeciesID: baseID, currentSpeciesID: finalID, finalSpeciesID: finalID,
+                    evolutionPath: chain, plannedPath: chain,
+                    stageIndex: max(0, chain.count - 1), isShiny: shiny,
+                    nature: NativeJSON.stringOrNil(entry, "nature"),
+                    rarity: PortableRarity.fromMac(NativeJSON.string(entry, "rarity", "common")),
+                    caughtAtMs: caughtMs, originalTrainerID: identity.trainerID,
+                    originalPlatform: .macOS, graduated: true,
+                    names: NativeJSON.intKeyedNames(entry["names"])))
+            }
             for species in chain {
                 let existing = dex[species]
                 dex[species] = PortableDexRecord(

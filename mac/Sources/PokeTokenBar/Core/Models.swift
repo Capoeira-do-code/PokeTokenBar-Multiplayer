@@ -10,6 +10,10 @@ struct DailyUsage: Decodable, Sendable {
     var cacheReadTokens: Int
     var totalTokens: Int
     var totalCost: Double
+    var costCoverage: CostCoverage = .source
+    var usageCost: UsageCost { UsageCost(amount: totalCost, coverage: costCoverage) }
+    /// totalTokens per source model when the provider reports it (nil otherwise).
+    var models: [String: Int]?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -26,10 +30,14 @@ struct DailyUsage: Decodable, Sendable {
             ?? (inputTokens + outputTokens + cacheCreationTokens + cacheReadTokens)
         totalCost = try c.decodeIfPresent(Double.self, forKey: .totalCost)
             ?? c.decodeIfPresent(Double.self, forKey: .costUSD) ?? 0
+        costCoverage = try c.decodeIfPresent(CostCoverage.self, forKey: .costCoverage)
+            ?? (totalTokens == 0 ? .empty : (totalCost > 0 ? .estimate : .unavailable))
+        models = try c.decodeIfPresent([String: Int].self, forKey: .models)
     }
 
     init(date: String, inputTokens: Int, outputTokens: Int,
-         cacheCreationTokens: Int, cacheReadTokens: Int, totalTokens: Int, totalCost: Double) {
+         cacheCreationTokens: Int, cacheReadTokens: Int, totalTokens: Int, totalCost: Double,
+         models: [String: Int]? = nil, costCoverage: CostCoverage = .source) {
         self.date = date
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
@@ -37,11 +45,14 @@ struct DailyUsage: Decodable, Sendable {
         self.cacheReadTokens = cacheReadTokens
         self.totalTokens = totalTokens
         self.totalCost = totalCost
+        self.costCoverage = costCoverage
+        self.models = models
     }
 
     private enum CodingKeys: String, CodingKey {
+        case costCoverage
         case date, period, inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens
-        case cachedInputTokens, totalTokens, totalCost, costUSD
+        case cachedInputTokens, totalTokens, totalCost, costUSD, models
     }
 }
 
@@ -65,19 +76,22 @@ struct BlockUsage: Decodable, Sendable {
     var isActive: Bool
     var totalTokens: Int
     var costUSD: Double
+    var costCoverage: CostCoverage = .source
+    var usageCost: UsageCost { UsageCost(amount: costUSD, coverage: costCoverage) }
     /// ccusage blocks 의 burnRate.tokensPerMinute — 한도 소진 예측과 companion 표시 상태에 사용
     var tokensPerMinute: Double?
 
     var endDate: Date? { ISO8601Parser.date(from: endTime) }
 
     init(id: String, startTime: String, endTime: String, isActive: Bool,
-         totalTokens: Int, costUSD: Double, tokensPerMinute: Double?) {
+         totalTokens: Int, costUSD: Double, tokensPerMinute: Double?, costCoverage: CostCoverage = .source) {
         self.id = id
         self.startTime = startTime
         self.endTime = endTime
         self.isActive = isActive
         self.totalTokens = totalTokens
         self.costUSD = costUSD
+        self.costCoverage = costCoverage
         self.tokensPerMinute = tokensPerMinute
     }
 
@@ -89,6 +103,8 @@ struct BlockUsage: Decodable, Sendable {
         isActive = try c.decodeIfPresent(Bool.self, forKey: .isActive) ?? false
         totalTokens = try c.decodeIfPresent(Int.self, forKey: .totalTokens) ?? 0
         costUSD = try c.decodeIfPresent(Double.self, forKey: .costUSD) ?? 0
+        costCoverage = try c.decodeIfPresent(CostCoverage.self, forKey: .costCoverage)
+            ?? (totalTokens == 0 ? .empty : (costUSD > 0 ? .estimate : .unavailable))
         if let burn = try? c.decodeIfPresent(BurnRate.self, forKey: .burnRate) {
             tokensPerMinute = burn.tokensPerMinute
         }
@@ -99,6 +115,7 @@ struct BlockUsage: Decodable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case costCoverage
         case id, startTime, endTime, isActive, totalTokens, costUSD, burnRate
     }
 }
@@ -121,6 +138,8 @@ struct PeriodUsage: Decodable, Sendable {
     var period: String
     var totalTokens: Int
     var totalCost: Double
+    var costCoverage: CostCoverage = .source
+    var usageCost: UsageCost { UsageCost(amount: totalCost, coverage: costCoverage) }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -136,21 +155,26 @@ struct PeriodUsage: Decodable, Sendable {
             ?? (input + output + cacheW + cacheR)
         totalCost = try c.decodeIfPresent(Double.self, forKey: .totalCost)
             ?? c.decodeIfPresent(Double.self, forKey: .costUSD) ?? 0
+        costCoverage = try c.decodeIfPresent(CostCoverage.self, forKey: .costCoverage)
+            ?? (totalTokens == 0 ? .empty : (totalCost > 0 ? .estimate : .unavailable))
     }
 
-    init(period: String, totalTokens: Int, totalCost: Double) {
+    init(period: String, totalTokens: Int, totalCost: Double, costCoverage: CostCoverage = .source) {
         self.period = period
         self.totalTokens = totalTokens
         self.totalCost = totalCost
+        self.costCoverage = costCoverage
     }
 
     init(period: String, daily: [DailyUsage]) {
         self.period = period
         totalTokens = daily.reduce(0) { $0 + $1.totalTokens }
         totalCost = daily.reduce(0) { $0 + $1.totalCost }
+        costCoverage = daily.reduce(into: .empty) { $0.merge($1.costCoverage) }
     }
 
     private enum CodingKeys: String, CodingKey {
+        case costCoverage
         case week, month, period, inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens
         case cachedInputTokens, totalTokens, totalCost, costUSD
     }
@@ -174,6 +198,31 @@ struct MonthlyReport: Decodable, Sendable {
     private enum CodingKeys: String, CodingKey { case monthly }
 }
 
+// MARK: - 한도 창 길이
+
+/// 한도 창의 길이 — 페이스(균등 소진) 기준선을 그리려면 리셋 시각만으론 부족하고 창 길이가 있어야 한다.
+/// 프로바이더마다 길이를 알리는 방식이 다르므로(Codex=명시 분 수, Antigravity=창 이름, Claude=kind·필드명)
+/// 변환을 여기 한 곳에 모은다 — 프로바이더 분기가 UI 로 새지 않게 하는 확장 규약.
+enum LimitWindowSpan {
+    static let fiveHour: TimeInterval = 5 * 3600
+    static let sevenDay: TimeInterval = 7 * 24 * 3600
+
+    /// 분 단위 창 길이. 0 이하는 길이로 쓸 수 없어 nil.
+    static func fromMinutes(_ minutes: Int?) -> TimeInterval? {
+        guard let minutes, minutes > 0 else { return nil }
+        return TimeInterval(minutes) * 60
+    }
+
+    /// oauth `limits[]` 의 kind. weekly_scoped(모델별 주간)도 창 길이는 주간과 같다.
+    static func fromKind(_ kind: String?) -> TimeInterval? {
+        switch kind {
+        case "session": return fiveHour
+        case "weekly_all", "weekly_scoped": return sevenDay
+        default: return nil
+        }
+    }
+}
+
 // MARK: - OAuth limits (api.anthropic.com/api/oauth/usage)
 
 struct LimitWindow: Decodable, Sendable {
@@ -184,6 +233,9 @@ struct LimitWindow: Decodable, Sendable {
         guard let resetsAt else { return nil }
         return ISO8601Parser.date(from: resetsAt)
     }
+
+    /// No running window: the API sends 0% without a reset date until the account's next message.
+    var hasNotStarted: Bool { utilization == 0 && resetDate == nil }
 
     private enum CodingKeys: String, CodingKey {
         case utilization
@@ -201,6 +253,13 @@ struct LimitStatus: Decodable, Sendable {
     /// CodingKeys 에 없어 디코드 시 무시되고, OAuthLimitsProvider.fetch 가 채운다.
     var subscriptionType: String?
     var rateLimitTier: String?
+    /// profile endpoint 가 알려주는 현재 플랜 이름("Ultra" 등) — usage 응답이 아니라
+    /// OAuthProfileCache 가 주입한다. 이름은 서버가 정하고, 앱은 그대로 보여준다.
+    var planDisplayName: String?
+    /// 토큰의 실제 주인 — usage 응답이 아니라 profile endpoint(OAuthProfileCache)에서 주입한다.
+    /// 같은 기기에서 두 계정이 하나의 Keychain 항목을 덮어쓸 때 어느 계정의 한도인지 구분하는 라벨.
+    var accountEmail: String?
+    var accountOrganizationName: String?
 
     private enum CodingKeys: String, CodingKey {
         case fiveHour = "five_hour"
@@ -210,17 +269,41 @@ struct LimitStatus: Decodable, Sendable {
         case limits
     }
 
-    /// subscriptionType(max/pro/free) + rateLimitTier 배수를 합친 표시 문자열.
-    /// 예: subscriptionType="max", rateLimitTier="default_claude_max_20x" → "Max 20x".
-    /// 배수는 등급과 무관하게 tier 에 배수 토큰이 있을 때만 붙는다(Max 전용 분기 아님).
+    /// 플랜 표시 문자열. profile endpoint 가 이름을 알려주면(`plan_display_name`) 그대로 쓰고,
+    /// 없거나 실패하면 subscriptionType + rateLimitTier 로 조립한다.
+    /// 조립 규칙: Claude 가 Max 티어 이름을 바꿨다 — Max 5x → Max, Max 20x → Ultra. 자격증명의
+    /// subscriptionType/rateLimitTier 토큰은 그대로라(tier 는 여전히 default_claude_max_5x/20x)
+    /// 표시 단계에서만 새 이름으로 옮긴다.
+    /// 예: ("max","default_claude_max_20x") → "Ultra".
+    /// 배수는 등급과 무관하게 tier 에 배수 토큰이 있을 때만 붙는다(Max 전용 분기 아님) — Max 의
+    /// 미지 배수는 "Max 10x" 로 남겨, 새 등급이 생겨도 배수 숫자를 감추지 않는다.
     /// tier 에 배수 토큰이 없으면 등급명만("Pro"/"Free"), 구독 정보가 없으면 nil.
     var planDisplay: String? {
+        if let name = planDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
         guard let subscriptionType, !subscriptionType.isEmpty else { return nil }
         let base = subscriptionType.prefix(1).uppercased() + subscriptionType.dropFirst()
-        if let tier = rateLimitTier, let multiplier = Self.tierMultiplier(from: tier) {
-            return "\(base) \(multiplier)"
+        guard let tier = rateLimitTier, let multiplier = Self.tierMultiplier(from: tier) else {
+            return base
         }
-        return base
+        guard subscriptionType.lowercased() == "max" else { return "\(base) \(multiplier)" }
+        switch multiplier {
+        case "5x": return "Max"
+        case "20x": return "Ultra"
+        default: return "Max \(multiplier)"
+        }
+    }
+
+    /// 계정 라벨 — "email · 조직명". 개인 플랜의 자동 생성 조직명("<email>'s Organization")은
+    /// 이메일과 중복 정보라 생략한다(조직명에 이메일이 포함되는지로 판정). 이메일 없으면 nil —
+    /// 조직명만으로는 어느 로그인인지 특정되지 않아 부분 라벨을 만들지 않는다.
+    var accountDisplay: String? {
+        guard let accountEmail, !accountEmail.isEmpty else { return nil }
+        guard let org = accountOrganizationName, !org.isEmpty, !org.contains(accountEmail) else {
+            return accountEmail
+        }
+        return "\(accountEmail) · \(org)"
     }
 
     /// rateLimitTier 끝의 배수 토큰("20x"/"5x") 추출 — "_" 로 나눠 숫자+x 형태를 찾는다.
@@ -230,6 +313,14 @@ struct LimitStatus: Decodable, Sendable {
             let digits = part.dropLast()
             if !digits.isEmpty, digits.allSatisfy(\.isNumber) { return String(part) }
         }
+        return nil
+    }
+
+    /// 메뉴바처럼 좁은 표면이 대표로 보여 줄 창 — 5시간 세션이 있으면 그것, 없으면 주간.
+    /// 세션 한도가 없는 플랜(Ultra)은 `five_hour: null` 을 보낸다. 5h 고정이면 메뉴바에서 Claude 가 사라진다.
+    var headlineWindow: (window: LimitWindow, span: TimeInterval)? {
+        if let fiveHour, fiveHour.utilization != nil { return (fiveHour, LimitWindowSpan.fiveHour) }
+        if let sevenDay, sevenDay.utilization != nil { return (sevenDay, LimitWindowSpan.sevenDay) }
         return nil
     }
 
@@ -268,6 +359,8 @@ struct OAuthLimitEntry: Decodable, Sendable {
         return ISO8601Parser.date(from: resetsAt)
     }
 
+    var windowSpan: TimeInterval? { LimitWindowSpan.fromKind(kind) }
+
     private enum CodingKeys: String, CodingKey {
         case kind, group, percent, severity, scope
         case resetsAt = "resets_at"
@@ -286,6 +379,8 @@ struct CodexRateLimitWindow: Decodable, Sendable {
         guard let resetsAt else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(resetsAt))
     }
+
+    var windowSpan: TimeInterval? { LimitWindowSpan.fromMinutes(windowDurationMins) }
 
     var displayName: String {
         switch windowDurationMins {
@@ -367,6 +462,371 @@ struct CodexRateLimitStatus: Decodable, Sendable {
     }
 }
 
+// MARK: - Antigravity Quota Summary (CloudCode PredictionService)
+
+public struct AntigravityQuotaBucket: Decodable, Sendable {
+    public var bucketId: String
+    public var displayName: String
+    public var window: String? // "5h", "weekly"
+    public var resetTime: String?
+    public var description: String?
+    public var remainingFraction: Double
+
+    public var resetDate: Date? {
+        guard let resetTime else { return nil }
+        return ISO8601Parser.date(from: resetTime)
+    }
+
+    /// 사용률 (0.0 ~ 100.0%) — remainingFraction(0.0~1.0)을 역산
+    public var usedPercent: Double {
+        max(0.0, min(100.0, (1.0 - remainingFraction) * 100.0))
+    }
+
+    public var is5HourWindow: Bool {
+        window == "5h" || bucketId.contains("5h")
+    }
+
+    public var isWeeklyWindow: Bool {
+        window == "weekly" || bucketId.contains("weekly")
+    }
+
+    /// 행 제목(`L.antigravityWindow`)과 같은 판정을 쓴다 — 이름과 마커가 다른 창을 가리키면 안 된다.
+    public var windowSpan: TimeInterval? {
+        if is5HourWindow { return LimitWindowSpan.fiveHour }
+        if isWeeklyWindow { return LimitWindowSpan.sevenDay }
+        return nil
+    }
+
+    public init(
+        bucketId: String,
+        displayName: String,
+        window: String? = nil,
+        resetTime: String? = nil,
+        description: String? = nil,
+        remainingFraction: Double
+    ) {
+        self.bucketId = bucketId
+        self.displayName = displayName
+        self.window = window
+        self.resetTime = resetTime
+        self.description = description
+        self.remainingFraction = remainingFraction
+    }
+}
+
+public struct AntigravityQuotaGroup: Decodable, Sendable {
+    public var displayName: String
+    public var description: String?
+    public var buckets: [AntigravityQuotaBucket]
+
+    public var fiveHourBucket: AntigravityQuotaBucket? {
+        buckets.first(where: { $0.is5HourWindow })
+    }
+
+    public var weeklyBucket: AntigravityQuotaBucket? {
+        buckets.first(where: { $0.isWeeklyWindow })
+    }
+
+    public init(
+        displayName: String,
+        description: String? = nil,
+        buckets: [AntigravityQuotaBucket] = []
+    ) {
+        self.displayName = displayName
+        self.description = description
+        self.buckets = buckets
+    }
+
+    private enum CodingKeys: String, CodingKey { case displayName, description, buckets }
+
+    /// Upstream `remaining` is a protobuf oneof and `remainingFraction` is sometimes omitted.
+    /// Such a bucket is unknown, not exhausted: drop it instead of failing the whole response
+    /// (which froze every Antigravity bar at its previous value).
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        description = try container.decodeIfPresent(String.self, forKey: .description)
+        buckets = (try container.decodeIfPresent([LossyBucket].self, forKey: .buckets) ?? [])
+            .compactMap(\.bucket)
+    }
+
+    private struct LossyBucket: Decodable {
+        let bucket: AntigravityQuotaBucket?
+        init(from decoder: Decoder) throws {
+            bucket = try? AntigravityQuotaBucket(from: decoder)
+        }
+    }
+}
+
+public struct AntigravityRateLimitStatus: Decodable, Sendable {
+    public var groups: [AntigravityQuotaGroup]
+    public var description: String?
+
+    public var hasVisibleLimit: Bool {
+        !groups.isEmpty && groups.contains(where: { !$0.buckets.isEmpty })
+    }
+
+    /// 메뉴바 표기·경고 판정용 — 전체 그룹 중 최대 5h 사용률
+    public var maxPrimaryUsedPercent: Double? {
+        groups.compactMap { $0.fiveHourBucket?.usedPercent }.max()
+    }
+
+    public var geminiGroup: AntigravityQuotaGroup? {
+        groups.first(where: { $0.displayName.localizedCaseInsensitiveContains("gemini") })
+    }
+
+    public var thirdPartyGroup: AntigravityQuotaGroup? {
+        groups.first(where: {
+            $0.displayName.localizedCaseInsensitiveContains("claude")
+            || $0.displayName.localizedCaseInsensitiveContains("gpt")
+            || $0.displayName.localizedCaseInsensitiveContains("3p")
+        })
+    }
+
+    public init(groups: [AntigravityQuotaGroup] = [], description: String? = nil) {
+        self.groups = groups
+        self.description = description
+    }
+}
+
+// MARK: - Cursor dashboard limits (api2.cursor.sh Connect RPC)
+
+public struct CursorPlanUsage: Decodable, Sendable {
+    public var totalSpend: Int?
+    public var includedSpend: Int?
+    public var bonusSpend: Int?
+    public var remaining: Int?
+    public var limit: Int?
+    public var autoPercentUsed: Double?
+    public var apiPercentUsed: Double?
+    public var totalPercentUsed: Double?
+
+    public var usedPercent: Double? {
+        if let totalPercentUsed { return totalPercentUsed }
+        guard let limit, limit > 0, let includedSpend else { return nil }
+        return Double(includedSpend) / Double(limit) * 100
+    }
+
+    public var remainingDollars: Double? {
+        guard let remaining else { return nil }
+        return Double(remaining) / 100
+    }
+
+    public var limitDollars: Double? {
+        guard let limit else { return nil }
+        return Double(limit) / 100
+    }
+
+    public init(
+        totalSpend: Int? = nil,
+        includedSpend: Int? = nil,
+        bonusSpend: Int? = nil,
+        remaining: Int? = nil,
+        limit: Int? = nil,
+        autoPercentUsed: Double? = nil,
+        apiPercentUsed: Double? = nil,
+        totalPercentUsed: Double? = nil
+    ) {
+        self.totalSpend = totalSpend
+        self.includedSpend = includedSpend
+        self.bonusSpend = bonusSpend
+        self.remaining = remaining
+        self.limit = limit
+        self.autoPercentUsed = autoPercentUsed
+        self.apiPercentUsed = apiPercentUsed
+        self.totalPercentUsed = totalPercentUsed
+    }
+}
+
+public struct CursorRateLimitStatus: Decodable, Sendable {
+    public var billingCycleStart: String?
+    public var billingCycleEnd: String?
+    public var planUsage: CursorPlanUsage?
+    public var displayMessage: String?
+
+    public var hasVisibleLimit: Bool {
+        guard let usage = planUsage else { return false }
+        if let limit = usage.limit, limit > 0 { return true }
+        return usage.totalPercentUsed != nil
+    }
+
+    public var billingCycleEndDate: Date? {
+        guard let billingCycleEnd else { return nil }
+        return Self.epochDate(billingCycleEnd)
+    }
+
+    public init(
+        billingCycleStart: String? = nil,
+        billingCycleEnd: String? = nil,
+        planUsage: CursorPlanUsage? = nil,
+        displayMessage: String? = nil
+    ) {
+        self.billingCycleStart = billingCycleStart
+        self.billingCycleEnd = billingCycleEnd
+        self.planUsage = planUsage
+        self.displayMessage = displayMessage
+    }
+
+    static func epochDate(_ raw: String) -> Date? {
+        guard let epoch = Double(raw) else { return nil }
+        if epoch > 1e12 { return Date(timeIntervalSince1970: epoch / 1000) }
+        if epoch > 1e9 { return Date(timeIntervalSince1970: epoch) }
+        return nil
+    }
+}
+
+// MARK: - OpenCode Go limits (opencode.ai/zen/go/v1/usage)
+
+/// One OpenCode Go window. The server reports a percentage of the dollar allowance, not dollars.
+public struct OpenCodeGoWindow: Decodable, Sendable, Equatable {
+    /// Raw server status (`"ok"` observed). Kept as text so an unknown value cannot fail the decode.
+    public var status: String?
+    public var percent: Double?
+    public var resetsAt: String?
+
+    public init(status: String? = nil, percent: Double? = nil, resetsAt: String? = nil) {
+        self.status = status
+        self.percent = percent
+        self.resetsAt = resetsAt
+    }
+
+    public var resetDate: Date? {
+        guard let resetsAt else { return nil }
+        return ISO8601Parser.date(from: resetsAt)
+    }
+
+    /// The server keeps the last window until the next request opens a new one, so a reset time in the
+    /// past means the window already ended: nothing of it is used any more.
+    func hasEnded(now: Date) -> Bool {
+        guard let reset = resetDate else { return false }
+        return reset <= now
+    }
+
+    /// Percentage that still counts at `now` — 0 once the window has ended.
+    func utilization(now: Date) -> Double? {
+        guard let percent else { return nil }
+        return hasEnded(now: now) ? 0 : max(0, percent)
+    }
+
+    /// Reset time to show, or nil once it has passed.
+    func activeReset(now: Date) -> Date? {
+        hasEnded(now: now) ? nil : resetDate
+    }
+}
+
+public struct OpenCodeGoRateLimitStatus: Decodable, Sendable, Equatable {
+    public var rolling: OpenCodeGoWindow?
+    public var weekly: OpenCodeGoWindow?
+    public var monthly: OpenCodeGoWindow?
+
+    public init(rolling: OpenCodeGoWindow? = nil, weekly: OpenCodeGoWindow? = nil, monthly: OpenCodeGoWindow? = nil) {
+        self.rolling = rolling
+        self.weekly = weekly
+        self.monthly = monthly
+    }
+
+    public var hasVisibleLimit: Bool {
+        [rolling, weekly, monthly].contains { $0?.percent != nil }
+    }
+
+    private enum RootKeys: String, CodingKey { case usage }
+    private enum UsageKeys: String, CodingKey { case rolling, weekly, monthly }
+
+    public init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: RootKeys.self)
+        let usage = try root.nestedContainer(keyedBy: UsageKeys.self, forKey: .usage)
+        rolling = try? usage.decodeIfPresent(OpenCodeGoWindow.self, forKey: .rolling)
+        weekly = try? usage.decodeIfPresent(OpenCodeGoWindow.self, forKey: .weekly)
+        monthly = try? usage.decodeIfPresent(OpenCodeGoWindow.self, forKey: .monthly)
+    }
+}
+
+// MARK: - Grok credit limits (cli-chat-proxy.grok.com/v1/billing?format=credits)
+
+/// The Grok subscription's credit allowance for the current usage period, as the Grok CLI `/usage`
+/// modal shows it. The server reports percentages, not credits.
+public struct GrokCreditStatus: Decodable, Sendable, Equatable {
+    public struct Period: Decodable, Sendable, Equatable {
+        /// `USAGE_PERIOD_TYPE_WEEKLY` observed. Kept as text so an unknown value cannot fail the decode.
+        public var type: String?
+        public var start: String?
+        public var end: String?
+
+        public init(type: String? = nil, start: String? = nil, end: String? = nil) {
+            self.type = type
+            self.start = start
+            self.end = end
+        }
+    }
+
+    public struct ProductUsage: Decodable, Sendable, Equatable {
+        public var product: String?
+        public var usagePercent: Double?
+
+        public init(product: String? = nil, usagePercent: Double? = nil) {
+            self.product = product
+            self.usagePercent = usagePercent
+        }
+    }
+
+    public var currentPeriod: Period?
+    public var creditUsagePercent: Double?
+    public var productUsage: [ProductUsage]
+
+    public init(currentPeriod: Period? = nil, creditUsagePercent: Double? = nil, productUsage: [ProductUsage] = []) {
+        self.currentPeriod = currentPeriod
+        self.creditUsagePercent = creditUsagePercent
+        self.productUsage = productUsage
+    }
+
+    public var hasVisibleLimit: Bool { creditUsagePercent != nil }
+
+    public var periodStart: Date? { currentPeriod?.start.flatMap(ISO8601Parser.date(from:)) }
+    public var periodEnd: Date? { currentPeriod?.end.flatMap(ISO8601Parser.date(from:)) }
+
+    public var isWeekly: Bool { currentPeriod?.type == "USAGE_PERIOD_TYPE_WEEKLY" }
+    public var isMonthly: Bool { currentPeriod?.type == "USAGE_PERIOD_TYPE_MONTHLY" }
+
+    /// Length of the period, for the pace marker.
+    public var periodSpan: TimeInterval? {
+        guard let start = periodStart, let end = periodEnd, end > start else { return nil }
+        return end.timeIntervalSince(start)
+    }
+
+    /// A kept status can outlive its period (the token expired, so no newer status arrived).
+    /// Once the period has ended, none of it counts any more.
+    func hasEnded(now: Date) -> Bool {
+        guard let end = periodEnd else { return false }
+        return end <= now
+    }
+
+    func utilization(now: Date) -> Double? {
+        guard let creditUsagePercent else { return nil }
+        return hasEnded(now: now) ? 0 : max(0, creditUsagePercent)
+    }
+
+    func activeReset(now: Date) -> Date? {
+        hasEnded(now: now) ? nil : periodEnd
+    }
+
+    /// Per-product shares of the allowance, in server order, without products that used nothing.
+    func usedProducts(now: Date) -> [ProductUsage] {
+        guard !hasEnded(now: now) else { return [] }
+        return productUsage.filter { ($0.usagePercent ?? 0) > 0 && $0.product != nil }
+    }
+
+    private enum RootKeys: String, CodingKey { case config }
+    private enum ConfigKeys: String, CodingKey { case currentPeriod, creditUsagePercent, productUsage }
+
+    public init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: RootKeys.self)
+        let config = try root.nestedContainer(keyedBy: ConfigKeys.self, forKey: .config)
+        currentPeriod = try? config.decodeIfPresent(Period.self, forKey: .currentPeriod)
+        creditUsagePercent = try? config.decodeIfPresent(Double.self, forKey: .creditUsagePercent)
+        productUsage = (try? config.decodeIfPresent([ProductUsage].self, forKey: .productUsage)) ?? []
+    }
+}
+
 // MARK: - Provider snapshot
 
 struct ProviderSnapshot: Sendable, Identifiable {
@@ -376,35 +836,80 @@ struct ProviderSnapshot: Sendable, Identifiable {
     var activeBlock: BlockUsage?
     var weekTotal: PeriodUsage?
     var monthTotal: PeriodUsage?
+    /// This month's day-by-day totals (month start → today, empty days as zeros), or `nil` when
+    /// the provider cannot produce a series. Defaulted so existing call sites stay unchanged.
+    var monthDaily: [DailyUsage]? = nil
+    /// Rolling recent day-by-day totals (21 days → today), or `nil`.
+    var recentDaily: [DailyUsage]? = nil
     var fetchedAt: Date
     /// Mirrors `UsageProvider.reportsCost`. Default keeps existing call sites unchanged.
     var reportsCost: Bool = true
+    /// Mirrors `ProviderEnrichment.lastUsage`.
+    var lastUsage: Date? = nil
 
     var id: String { providerID }
     var todayTotalTokens: Int { today?.totalTokens ?? 0 }
+}
+
+enum DailyTrendWindow: String, CaseIterable, Identifiable, Sendable {
+    case d7 = "7d"
+    case d14 = "14d"
+    case d21 = "21d"
+    case month = "month"
+
+    var id: String { rawValue }
+
+    var dayCount: Int? {
+        switch self {
+        case .d7: return 7
+        case .d14: return 14
+        case .d21: return 21
+        case .month: return nil
+        }
+    }
 }
 
 // MARK: - ISO8601 with fractional seconds
 
 enum ISO8601Parser {
     /// resets_at 은 마이크로초("...034464+00:00") 또는 밀리초("....303Z") 형태 — 둘 다 처리.
-    /// ISO8601DateFormatter 는 non-Sendable 이라 호출마다 생성 (파싱 빈도 낮음).
     static func date(from string: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: string) { return d }
-        // 소수점 자릿수가 3자리가 아니면 3자리로 절단 후 재시도
-        if let dotIndex = string.firstIndex(of: ".") {
-            let afterDot = string.index(after: dotIndex)
-            if let tzIndex = string[afterDot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
-                let frac = String(string[afterDot..<tzIndex]).prefix(3)
-                let padded = String(frac).padding(toLength: 3, withPad: "0", startingAt: 0)
-                let rebuilt = String(string[..<dotIndex]) + "." + padded + String(string[tzIndex...])
-                if let d = fractional.date(from: rebuilt) { return d }
-            }
+        shared.date(from: string)
+    }
+
+    private static let shared = LockedParser()
+
+    /// This is also the per-line timestamp parser for every local session log, so it runs
+    /// millions of times on a large history. Allocating an `ISO8601DateFormatter` per call was
+    /// the dominant cost of a cold scan. The formatters are non-Sendable and callers (the
+    /// provider caches) run concurrently, so one shared pair is kept behind a lock.
+    private final class LockedParser: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter
+        private let plain: ISO8601DateFormatter
+
+        init() {
+            fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            plain = ISO8601DateFormatter()
+            plain.formatOptions = [.withInternetDateTime]
         }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: string)
+
+        func date(from string: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let d = fractional.date(from: string) { return d }
+            // 소수점 자릿수가 3자리가 아니면 3자리로 절단 후 재시도
+            if let dotIndex = string.firstIndex(of: ".") {
+                let afterDot = string.index(after: dotIndex)
+                if let tzIndex = string[afterDot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
+                    let frac = String(string[afterDot..<tzIndex]).prefix(3)
+                    let padded = String(frac).padding(toLength: 3, withPad: "0", startingAt: 0)
+                    let rebuilt = String(string[..<dotIndex]) + "." + padded + String(string[tzIndex...])
+                    if let d = fractional.date(from: rebuilt) { return d }
+                }
+            }
+            return plain.date(from: string)
+        }
     }
 }

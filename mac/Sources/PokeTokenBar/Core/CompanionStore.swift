@@ -9,6 +9,13 @@ import UserNotifications
 final class CompanionStore {
     private(set) var state = CompanionState()
     private(set) var displayState: CompanionStateKind = .egg
+    /// Time since the last token usage while `displayState == .sulk`, else 0.
+    private(set) var sulkIdle: TimeInterval = 0
+    /// Mirror of `UsageStore.alwaysFacesBack` (set by `AppDelegate.updateCompanion`): a display preference.
+    var alwaysFacesBack = false
+    /// The companion shows its back sprite on every surface: while sulking, or always when asked to.
+    /// An egg has no back to show.
+    var facesBack: Bool { state.active != nil && (alwaysFacesBack || displayState == .sulk) }
     private(set) var currentLine: EvoLine?
     private(set) var representativeSubject = RepresentativeSubject(speciesID: nil, isShiny: false)
     private(set) var isHatching = false
@@ -38,25 +45,65 @@ final class CompanionStore {
     func consumeMintFeedback() { mintFeedbackNature = nil }
 
     private let provider: any PokeProviding
+    private var dexNameRequests: [Int: Task<EvoLine, Error>] = [:]
+    private let detailProvider: (any PokemonDetailProviding)?
     private let clock: () -> Date
     private let fileURL: URL
     private var rng: any RandomNumberGenerator
     private let dittoDisguiseRollingEnabled: Bool
+    private(set) var pokemonDetailsByID: [Int: PokemonDetails] = [:]
+    private(set) var loadingPokemonDetailIDs: Set<Int> = []
+    private(set) var failedPokemonDetailIDs: Set<Int> = []
+    private let defaults: UserDefaults
     /// 세션 내 활성 개체 교체 감지용. await 뒤 이전 개체의 결과가 새 개체를 덮지 않게 한다.
     private var activeGeneration = 0
+    private var lastAutoSnapshotDate: Date?
+    private(set) var availableSnapshots: [SaveSnapshot] = []
+
+    // MARK: 난이도 배율 (설정 — UserDefaults)
+    //
+    // 세이브(CompanionState)가 아니라 UserDefaults 에 둔다. 이건 진행 상황이 아니라 취향 설정이고
+    // (설정창의 다른 슬라이더와 같은 자리), 세이브에 넣으면 남의 세이브를 불러올 때 내 난이도가 조용히
+    // 바뀌며 SaveTransfer 의 관대 디코딩·검증까지 새 수치 필드를 떠안는다.
+
+    /// 성장 배율 — 알 부화 임계 + 진화/졸업 임계에 곱한다. 낮을수록 빨리 자란다.
+    /// 사탕 XP(RareCandy.xp)는 스케일하지 않는다 — 함께 곱하면 서로 상쇄돼 사탕만 난이도를 안 탄다.
+    private(set) var growthDifficulty: Double
+    /// 상점 배율 — 아이템·알 가격에 곱한다. 낮을수록 싸다.
+    private(set) var shopDifficulty: Double
 
     init(provider: any PokeProviding = PokeAPIClient.shared,
+         detailProvider: (any PokemonDetailProviding)? = nil,
          clock: @escaping () -> Date = Date.init,
          fileURL: URL? = nil,
          rng: any RandomNumberGenerator = SystemRandomNumberGenerator(),
-         dittoDisguiseRollingEnabled: Bool = AppEnv.isBundledApp) {
+         dittoDisguiseRollingEnabled: Bool = AppEnv.isBundledApp,
+         defaults: UserDefaults = .standard) {
         self.provider = provider
+        self.detailProvider = detailProvider ?? (provider as? any PokemonDetailProviding)
         self.clock = clock
         self.fileURL = fileURL ?? Self.defaultURL()
         self.rng = rng
         self.dittoDisguiseRollingEnabled = dittoDisguiseRollingEnabled
+        self.defaults = defaults
+        let storedGrowth = defaults.object(forKey: "growthDifficulty") as? Double ?? PokemonBalance.defaultDifficulty
+        // Previous releases accepted 0.01%–2000%. Reprice their banked progress before
+        // persisting the narrower range, otherwise an upgrade silently changes completion.
+        let previousGrowth = storedGrowth.isFinite ? min(20, max(0.0001, storedGrowth)) : 1
+        growthDifficulty = PokemonBalance.clampDifficulty(storedGrowth)
+        shopDifficulty = PokemonBalance.clampDifficulty(
+            defaults.object(forKey: "shopDifficulty") as? Double ?? PokemonBalance.defaultDifficulty)
         load()
+        if previousGrowth != growthDifficulty {
+            rescaleBankedGrowth(from: previousGrowth, to: growthDifficulty)
+            save()
+        }
+        defaults.set(growthDifficulty, forKey: "growthDifficulty")
+        defaults.set(shopDifficulty, forKey: "shopDifficulty")
+        migratePokemonProfilesIfNeeded()
+        seedDexCompletionsIfNeeded()
         refreshRepresentativeSubject()
+        refreshSnapshots()
         if state.active != nil { displayState = .idle }
     }
 
@@ -64,44 +111,103 @@ final class CompanionStore {
         // 상태 파일 위치. 기본은 Application Support/PokeTokenBar. `PTB_STATE_DIR` 환경변수가 있으면
         // 그 디렉토리를 쓴다 — 개발/QA 격리용(실제 companion 상태를 건드리지 않고 데모 상태로 실행).
         // 프로덕션은 이 변수가 없어 무영향.
-        // 공백만 있는 값은 무시(URL(fileURLWithPath:)가 CWD 상대경로로 해석되는 것 방지).
-        let override = (ProcessInfo.processInfo.environment["PTB_STATE_DIR"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let dir: URL
-        if !override.isEmpty {
-            dir = URL(fileURLWithPath: override, isDirectory: true)
-        } else {
-            dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("PokeTokenBar")
-        }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("companion-state.json")
+        AppStatePaths.directory().appendingPathComponent("companion-state.json")
     }
 
     // MARK: 파생값 (UI)
 
     var language: AppLanguage { state.language }
     func setLanguage(_ lang: AppLanguage) { state.language = lang; save() }
+
+    // MARK: 난이도 — 저장할 때만 적용
+
+    /// Keep the earned fraction of this egg/stage. These are progression credits,
+    /// not actual usage: lifetime tokens, provider ledgers and wallet never change here.
+    func setGrowthDifficulty(_ value: Double) {
+        let clamped = PokemonBalance.clampDifficulty(value)
+        guard clamped != growthDifficulty else { return }
+        rescaleBankedGrowth(from: growthDifficulty, to: clamped)
+        growthDifficulty = clamped
+        defaults.set(clamped, forKey: "growthDifficulty")
+        // Do not evolve, graduate or hatch just because Settings changed.
+        save()
+    }
+
+    private func rescaleBankedGrowth(from old: Double, to new: Double) {
+        func rescaled(_ credits: Int, base: Int) -> Int {
+            // Calculate the old threshold without the new range clamp during migration.
+            let oldThreshold = max(1, Int((Double(base) * old).rounded()))
+            let newThreshold = max(1, Int((Double(base) * new).rounded()))
+            let value = Double(credits) / Double(oldThreshold) * Double(newThreshold)
+            let rounded = Int(min(Double(SaveTransfer.maxTokenValue), max(0, value.rounded(.down))))
+            // Rounding must never turn an incomplete stage into a completed one.
+            return credits < oldThreshold ? min(newThreshold - 1, rounded) : rounded
+        }
+        if var active = state.active {
+            active.usedAtStage = rescaled(active.usedAtStage, base: active.phaseThreshold)
+            state.active = active
+        } else {
+            state.eggUsage = rescaled(state.eggUsage, base: PokemonBalance.eggHatchThreshold)
+        }
+    }
+
+    /// 상점 배율 변경 — 가격은 순수 읽기(파생값)라 재평가할 상태가 없다.
+    func setShopDifficulty(_ value: Double) {
+        let clamped = PokemonBalance.clampDifficulty(value)
+        guard clamped != shopDifficulty else { return }
+        shopDifficulty = clamped
+        defaults.set(clamped, forKey: "shopDifficulty")
+    }
+
+    /// 난이도를 반영한 알 부화 임계. 첫 실행 안내 문구도 이 값을 보여준다.
+    var eggHatchThreshold: Int {
+        PokemonBalance.scaled(PokemonBalance.eggHatchThreshold, by: growthDifficulty)
+    }
+
+    /// 난이도를 반영한 단계 임계. **`PokemonBalance.phaseThreshold` 를 직접 부르지 않는다** —
+    /// 배율을 빠뜨린 호출부가 생기면 그 경로만 조용히 기본 난이도로 돌아간다.
+    private func stageThreshold(for mon: MonState) -> Int {
+        PokemonBalance.scaled(mon.phaseThreshold, by: growthDifficulty)
+    }
+
+    /// 상점 표시·결제에 쓰는 실제 가격 — 기본가 × 상점 난이도. 미판매면 nil.
+    func price(of kind: ItemKind) -> Int? {
+        kind.shopPrice.map { PokemonBalance.scaled($0, by: shopDifficulty) }
+    }
+
+    /// 알을 포함한 상점 한 줄의 실제 가격.
+    func price(of entry: ShopEntry) -> Int {
+        PokemonBalance.scaled(entry.price, by: shopDifficulty)
+    }
     /// 앱 전체 UI 문자열 — language 변경 시 자동 재렌더.
     var l: L { L(language) }
 
     var hasActive: Bool { state.active != nil }
     var rarity: Rarity? { state.active?.rarity }
-    var currentIsShiny: Bool {
-        guard let a = state.active else { return false }
-        if a.dittoDisguise != nil && !a.dittoRevealed { return false }   // 위장 중엔 이로치 숨김(리빌 때 공개)
-        return a.isShiny
+    var currentIsShiny: Bool { state.active?.displaysShiny ?? false }   // 위장 중엔 이로치 숨김(리빌 때 공개)
+    /// 새 알(리롤) 구매 시 실수로 놓아주지 않도록 2단계 확인이 필요한 고가치 개체인지 판정.
+    /// 이로치(shiny)이거나 전설(legendary)인 경우에만 2단계 경고를 띄운다.
+    /// 희귀(rare)는 고급/희귀 알의 반복 리롤 피로도(alert fatigue)를 방지하기 위해 일반 확인만 거친다.
+    /// 위장 중인 메타몽은 `currentIsShiny`(=false)와 `rarity`(=.common)의 불변식을 그대로 따라
+    /// 리빌 전 정체를 누설하지 않는다.
+    var isHighValueCompanion: Bool {
+        currentIsShiny || rarity == .legendary
     }
     var currentNature: PokemonNature? { state.active?.nature }
+    var growthMultiplier: Int? {
+        state.active?.hasGrowthBoost == true ? PokemonBalance.repeatGrowthMultiplier : nil
+    }
 
     /// 메뉴바와 플로팅 펫이 그릴 대표 종과 색. nil 선택은 기존 동작(현재 개체/알)을 보존한다.
     /// 저장된 값이라 상시 렌더링 경로가 도감 전체를 다시 접거나 불필요한 상태를 관찰하지 않는다.
     struct RepresentativeSubject: Equatable, Sendable {
         let speciesID: Int?
         let isShiny: Bool
+        var form: PokemonForm? = nil
     }
 
     var representativeSpeciesID: Int? { state.representativeSpeciesID }
+    var representativeForm: PokemonForm? { state.representativeForm }
 
     /// 관련 상태가 바뀌어 저장되는 경계에서만 갱신한다. 고정 종 하나의 이로치 여부만 조회하므로
     /// 이름 해석·정렬을 포함한 `dexSpecies` 계산을 메뉴바/플로팅 펫 렌더마다 반복하지 않는다.
@@ -109,9 +215,11 @@ final class CompanionStore {
         let next: RepresentativeSubject
         if let selected = state.representativeSpeciesID {
             next = RepresentativeSubject(speciesID: selected,
-                                         isShiny: state.ownsShinySpecies(selected))
+                isShiny: state.ownsShinySpecies(selected, form: state.representativeForm),
+                form: PokemonForm.resolved(speciesID: selected, form: state.representativeForm))
         } else {
-            next = RepresentativeSubject(speciesID: currentSpeciesID, isShiny: currentIsShiny)
+            next = RepresentativeSubject(speciesID: currentSpeciesID, isShiny: currentIsShiny,
+                                         form: currentForm)
         }
         if representativeSubject != next { representativeSubject = next }
     }
@@ -119,22 +227,40 @@ final class CompanionStore {
     /// nil 은 자동 추적. 도감에 없는 id 는 저장하지 않는다 — UI 밖 호출이나 손상된 입력도 같은
     /// 불변식을 지키며, 실패한 요청이 기존 선택을 조용히 해제하지 않도록 false 만 반환한다.
     @discardableResult
-    func setRepresentativeSpeciesID(_ id: Int?) -> Bool {
-        if let id, !state.ownsSpecies(id) { return false }
+    func setRepresentativeSpeciesID(_ id: Int?, form: PokemonForm? = nil) -> Bool {
+        if let id, !state.ownsSpecies(id, form: form) { return false }
         state.representativeSpeciesID = id
+        state.representativeForm = PokemonForm.resolved(speciesID: id ?? 0, form: form)
         save()
         return true
+    }
+
+    func isRepresentative(_ species: DexSpecies) -> Bool {
+        state.representativeSpeciesID == species.id
+            && (species.form == nil || state.representativeForm == species.form)
+    }
+
+    /// Settings describe the selected form, even though the main Pokédex aggregates the species.
+    var representativeDexSpecies: DexSpecies? {
+        guard let selected = representativeSpeciesID else { return nil }
+        let candidates = PokemonForm.hasForms(speciesID: selected) ? formSpecies(speciesID: selected) : dexSpecies
+        return candidates.first { isRepresentative($0) }
     }
 
     // 알 인큐베이션 (active 없을 때)
     var isEgg: Bool { state.active == nil }
     var eggStarted: Bool { state.eggUsage > 0 }
-    var eggProgress: Double { min(1, max(0, Double(state.eggUsage) / Double(PokemonBalance.eggHatchThreshold))) }
-    var eggTokensToHatch: Int { max(0, PokemonBalance.eggHatchThreshold - state.eggUsage) }
+    var eggProgress: Double { min(1, max(0, Double(state.eggUsage) / Double(eggHatchThreshold))) }
+    var eggTokensToHatch: Int { max(0, eggHatchThreshold - state.eggUsage) }
+    /// 알이 부화 준비(100%)가 되었으나 PokéAPI 요청/후보 선택 실패로 다음 갱신을 기다리는 상태.
+    private(set) var isHatchRetryDelayed = false
 
     var displayName: String {
         guard let active = state.active else { return "Token Egg" }
-        if let currentLine { return currentLine.localizedName(active.currentID, state.language) }
+        if let currentLine {
+            return formDisplayName(currentLine.localizedName(active.currentID, state.language),
+                                   speciesID: active.currentID, form: currentForm)
+        }
         let species = active.currentID
         for entry in state.dex.reversed() {
             if let names = entry.names?[species], let name = state.language.resolveName(names) {
@@ -144,6 +270,9 @@ final class CompanionStore {
         return "#\(species)"
     }
     var currentSpeciesID: Int? { state.active?.currentID }
+    var currentForm: PokemonForm? {
+        PokemonForm.resolved(speciesID: currentSpeciesID ?? 0, form: state.active?.form)
+    }
     var isFinalStage: Bool {
         guard let a = state.active, let line = currentLine else { return false }
         return line.tree.node(withID: a.currentID)?.children.isEmpty ?? true
@@ -154,11 +283,20 @@ final class CompanionStore {
     }
     var threshold: Int {
         guard let a = state.active else { return 1 }
-        return PokemonBalance.phaseThreshold(rarity: a.rarity, totalForms: a.totalForms, stageIndex: a.stageIndex)
+        return stageThreshold(for: a)
     }
     var progress: Double {
         guard let a = state.active, threshold > 0 else { return 0 }
         return min(1, max(0, Double(a.usedAtStage) / Double(threshold)))
+    }
+    /// Follow the companion being raised, even when a Pokédex representative is pinned.
+    var menuGrowthText: String {
+        let total = isEgg ? eggHatchThreshold : threshold
+        let credits = isEgg ? state.eggUsage : (state.active?.usedAtStage ?? 0)
+        let used = min(max(0, credits), total)
+        // Match Home's integer flooring without losing exact boundaries to Double rounding.
+        let percent = total > 0 ? used * 100 / total : 0
+        return l.menuGrowthProgress(percent, isEgg: isEgg)
     }
     var tokensToNext: Int { guard let a = state.active else { return 0 }; return max(0, threshold - a.usedAtStage) }
 
@@ -205,11 +343,44 @@ final class CompanionStore {
             caughtAt: nil,
             isShiny: currentIsShiny,   // 위장 메타몽은 리빌 전까지 이로치를 숨긴다(판정 단일 소스)
             nature: active.nature,
+            profile: active.profile,
             names: currentLine.map { line in
                 Dictionary(uniqueKeysWithValues:
                     active.pathIDs.compactMap { id in line.names[id].map { (id, $0) } })
-            }
+            },
+            form: active.form,
+            prayers: active.prayers
         )
+    }
+
+    /// 놓아준 개체의 영구 기록 — 알을 새로 사서 육성을 포기하는 순간 만든다.
+    ///
+    /// **도달한 형태만 담는다**(`pathIDs.prefix(stageIndex + 1)`). 도감이 육성 중 보여주던 범위와
+    /// 같아야 놓아준 뒤에도 칸 구성이 그대로 유지된다 — `plannedPathIDs` 나 `pathIDs` 전체를 쓰면
+    /// 도달한 적 없는 진화형까지 보유로 잡힌다(`dexSpecies` 가 같은 prefix 규칙을 쓴다).
+    ///
+    /// 이로치는 `currentIsShiny` — 위장 중인 메타몽은 리빌 전까지 숨긴다(`activeDexEntry` 와 단일 판정).
+    /// `caughtAt` 은 놓아준 시각이다: 포획 로그가 그 값으로 정렬하므로 기록이 남은 시점과 일치해야 한다.
+    private func releasedDexEntry(from a: MonState) -> DexEntry {
+        // stageIndex 가 음수·범위 밖이어도 최소 한 형태는 남긴다(손상 상태 파일 방어 — MonState.currentID 와 같은 태도).
+        let reached = Array(a.pathIDs.prefix(max(1, a.stageIndex + 1)))
+        let chain = reached.isEmpty ? [a.baseID] : reached
+        let now = clock()
+        return DexEntry(
+            id: a.id,
+            baseID: a.baseID,
+            finalID: chain.last ?? a.baseID,
+            chainOrder: chain,
+            rarity: a.rarity,
+            caughtAt: now,
+            isShiny: currentIsShiny,
+            nature: a.nature,
+            profile: a.profile,
+            names: currentLine.map { line in
+                Dictionary(uniqueKeysWithValues:
+                    chain.compactMap { id in line.names[id].map { (id, $0) } })
+            },
+            releasedAt: now, form: a.form, prayers: a.prayers)
     }
 
     var dexEntries: [DexEntry] {
@@ -240,17 +411,56 @@ final class CompanionStore {
     /// 희귀도별 포획 로그 개수(요약 헤더용) — 개체 수 기준. 도감(종 단위)은 dexSpecies 를 쓴다.
     func dexCount(_ rarity: Rarity) -> Int { dexEntries.lazy.filter { $0.rarity == rarity }.count }
 
-    /// 도감 한 칸 — 종 1개로 접힌 수집 기록. 같은 라인을 여러 번 키워도 종은 한 칸이다.
+    enum DexSortOption: String, CaseIterable, Identifiable, Sendable {
+        case numberAsc
+        case numberDesc
+        case nameAsc
+        case nameDesc
+        case rarityDesc
+
+        var id: String { rawValue }
+    }
+
+    enum CatchLogSortOption: String, CaseIterable, Identifiable, Sendable {
+        case recentFirst
+        case oldestFirst
+        case numberAsc
+        case numberDesc
+        case nameAsc
+        case nameDesc
+        case rarityDesc
+
+        var id: String { rawValue }
+    }
+
+    /// 도감 한 칸 — 메인 목록은 종별, 폼이 있는 종의 상세 목록은 폼별로 중복 기록을 합친다.
     /// **종 정보만 담는다** — 성격·획득 횟수처럼 개체에 딸린 것은 포획 로그가 개체 단위로 보여준다.
-    struct DexSpecies: Identifiable, Sendable {
+    struct DexSpecies: Sendable {
         let id: Int                     // speciesID = 도감 번호(정렬 키)
         let name: String
         let rarity: Rarity
         let isShiny: Bool               // 이 종을 이로치로 보유한 적이 있는가
-        /// 이 칸의 근거가 **지금 키우는 개체뿐**이다 — 졸업 기록이 없어 아직 확정이 아니다.
-        /// 알을 새로 사면 개체가 폐기되고(dex 미변경) 이 칸은 사라지며, 메타몽이 리빌하면 위장했던
-        /// 종이 빠진다. 영구 기록과 같은 모양으로 두면 종 수가 줄어드는 게 결함으로 보이므로 뷰가 표식을 단다.
+        /// 이 종이 현재 키우는 개체의 **현재 형태**인가. 지나온 진화 단계에는 서지 않는다.
         let isRaising: Bool
+        var form: PokemonForm? = nil
+        var names: [String: String]? = nil
+        var hasNormal = false
+
+        /// Species IDs remain Pokédex numbers; selection also includes the form.
+        var collectionID: String {
+            guard let form else { return String(id) }
+            return "\(id)-\(form.rawValue)"
+        }
+    }
+
+    private struct DexKey: Hashable {
+        let speciesID: Int
+        let form: PokemonForm?
+
+        init(_ speciesID: Int, form: PokemonForm?, groupForms: Bool) {
+            self.speciesID = speciesID
+            self.form = groupForms ? PokemonForm.resolved(speciesID: speciesID, form: form) : nil
+        }
     }
 
     /// 종 하나가 모으는 것 — 누적 전용. 병렬 딕셔너리를 여러 개 두면 키 집합이 서로 어긋날 수 있고
@@ -261,9 +471,7 @@ final class CompanionStore {
         let rarity: Rarity
         var names: [String: String]?
         var isShiny = false
-        /// 졸업 기록에서 온 적이 있는가 — 한 번이라도 true 면 이 종은 영구 보존분이라 사라지지 않는다.
-        /// 같은 라인을 다시 키우는 중이어도(현재 개체와 겹쳐도) 표식 대상이 아니다.
-        var isGraduated = false
+        var hasNormal = false
     }
 
     /// 도감 목록 — 보유 종만, 도감 번호 오름차순.
@@ -272,45 +480,336 @@ final class CompanionStore {
     /// `plannedPathIDs`(사전 선택된 전체 경로)는 미도달 단계를 포함하므로 절대 쓰지 않는다 — 쓰면
     /// 아직 진화하지 않은 종이 보유로 잡힌다.
     var dexSpecies: [DexSpecies] {
+        collectedDexSpecies(groupForms: false)
+    }
+
+    /// Sprite → Pokédex detail link targets (species number → dex cell `collectionID`). Only species
+    /// in the dex have a key, so eggs, unreached evolutions and uncaught species are not clickable.
+    /// The main dex does not split forms (the form is picked on the detail page), so a
+    /// species number maps to exactly one cell.
+    var dexLinkTargets: [Int: String] {
+        dexSpecies.reduce(into: [:]) { links, species in links[species.id] = species.collectionID }
+    }
+
+    /// Collected form summaries for the detail picker; missing forms remain visible but disabled.
+    func formSpecies(speciesID: Int) -> [DexSpecies] {
+        guard PokemonForm.hasForms(speciesID: speciesID) else { return [] }
+        return collectedDexSpecies(groupForms: true).filter { $0.id == speciesID }
+    }
+
+    // MARK: 세대(지역) 도감 완성 추적
+
+    /// Owned species reduced to the (dex number, shiny) pairs the generation math needs.
+    private var ownedDexForProgress: [(id: Int, isShiny: Bool)] {
+        dexSpecies.map { (id: $0.id, isShiny: $0.isShiny) }
+    }
+
+    /// Per-region owned/total progress, in National Dex order. Drives the Pokédex generation chips.
+    var dexCompletions: [DexCompletion] {
+        DexProgress.regionCompletions(owned: ownedDexForProgress)
+    }
+
+    /// National (Gen 1–5) progress for the Pokédex header.
+    var nationalDexProgress: (owned: Int, shinyOwned: Int, total: Int) {
+        DexProgress.nationalProgress(owned: ownedDexForProgress)
+    }
+
+    /// Every completion badge currently earned — derived, never persisted (ownership only grows).
+    var earnedDexBadges: [DexBadge] {
+        DexProgress.earnedBadges(owned: ownedDexForProgress,
+                                 unownFormsCollected: state.collectedForms(speciesID: PokemonForm.unownSpeciesID).count)
+    }
+
+    /// Fire a one-time completion notification for every badge earned since the last check.
+    /// Idempotent: a badge already in `notifiedDexCompletions` never re-fires. Does not persist on its
+    /// own — `save()` calls it just before encoding, so the recorded keys are written in the same pass.
+    /// Guarded on seeding so pre-feature completions are announced by `seedDexCompletionsIfNeeded`, not here.
+    func checkDexCompletions() {
+        guard state.dexCompletionsSeeded else { return }
+        let newly = DexProgress.newlyEarnedBadges(earned: earnedDexBadges,
+                                                  alreadyNotified: state.notifiedDexCompletions)
+        for badge in newly {
+            let (title, body) = dexCompletionNotification(badge)
+            notifyCompanionEvent(title, body)
+            state.notifiedDexCompletions.insert(badge.notificationKey)
+        }
+    }
+
+    /// On first run after this feature ships, record already-earned badges as announced *without*
+    /// firing — a player who finished a region months ago should not get a notification burst.
+    private func seedDexCompletionsIfNeeded() {
+        guard !state.dexCompletionsSeeded else { return }
+        state.dexCompletionsSeeded = true
+        let keys = earnedDexBadges.map(\.notificationKey)
+        // A fresh or just-reset save owns nothing — don't rewrite the state file just to seed an empty
+        // set (that would clobber the "corrupt original moved aside, not recreated" invariant). The
+        // seeded flag then persists on the next natural save; re-seeding meanwhile is idempotent.
+        guard !keys.isEmpty else { return }
+        state.notifiedDexCompletions.formUnion(keys)
+        save()
+    }
+
+    private func dexCompletionNotification(_ badge: DexBadge) -> (title: String, body: String) {
+        switch badge {
+        case .region(let r):
+            return (l.notifDexRegionCompleteTitle(l.regionName(r)), l.notifDexRegionCompleteBody(l.regionName(r)))
+        case .regionShiny(let r):
+            return (l.notifDexRegionShinyCompleteTitle(l.regionName(r)), l.notifDexRegionShinyCompleteBody(l.regionName(r)))
+        case .unown:
+            return (l.notifDexUnownCompleteTitle, l.notifDexUnownCompleteBody)
+        case .national:
+            return (l.notifDexNationalCompleteTitle, l.notifDexNationalCompleteBody)
+        case .nationalShiny:
+            return (l.notifDexNationalShinyCompleteTitle, l.notifDexNationalShinyCompleteBody)
+        }
+    }
+
+    private func collectedDexSpecies(groupForms: Bool) -> [DexSpecies] {
         // 종별 누적을 한 번에 훑는다(뷰가 body 에서 1회 소비 — 메모이즈 없이 충분).
-        var acc: [Int: DexAccumulator] = [:]
+        var acc: [DexKey: DexAccumulator] = [:]
         for entry in state.dex {
             for id in entry.chainOrder {
-                var a = acc[id] ?? DexAccumulator(rarity: entry.rarity)
+                let key = DexKey(id, form: entry.form, groupForms: groupForms)
+                var a = acc[key] ?? DexAccumulator(rarity: entry.rarity)
                 if let n = entry.names?[id] { a.names = n }   // 이름 없는 구버전 항목이 덮어쓰지 않게
-                if entry.isShiny { a.isShiny = true }
-                a.isGraduated = true
-                acc[id] = a
+                if entry.isShiny { a.isShiny = true } else { a.hasNormal = true }
+                acc[key] = a
             }
         }
         if let active = state.active {
             // 도달분만 — stageIndex 가 pathIDs 범위 안임은 두 입구가 보장한다:
             // MonState.init(from:) 의 clamp, 그리고 SaveTransfer 의 가져오기 정규화.
             for id in active.pathIDs.prefix(active.stageIndex + 1) {
-                var a = acc[id] ?? DexAccumulator(rarity: active.rarity)
+                let key = DexKey(id, form: active.form, groupForms: groupForms)
+                var a = acc[key] ?? DexAccumulator(rarity: active.rarity)
                 if let n = currentLine?.names[id] { a.names = n }
-                if currentIsShiny { a.isShiny = true }   // 위장 중 숨김 규칙 재사용
-                acc[id] = a
+                if currentIsShiny { a.isShiny = true } else { a.hasNormal = true }   // 위장 중 숨김 규칙 재사용
+                acc[key] = a
             }
         }
-        return acc.sorted { $0.key < $1.key }.map { id, a in
-            DexSpecies(
-                id: id,
-                name: a.names.flatMap { state.language.resolveName($0) } ?? "#\(id)",
+        return acc.sorted {
+            ($0.key.speciesID, PokemonForm.sortOrder($0.key.form, speciesID: $0.key.speciesID))
+                < ($1.key.speciesID, PokemonForm.sortOrder($1.key.form, speciesID: $1.key.speciesID))
+        }.map { key, a in
+            let name = a.names.flatMap { state.language.resolveName($0) } ?? "#\(key.speciesID)"
+            return DexSpecies(
+                id: key.speciesID,
+                name: groupForms ? formDisplayName(name, speciesID: key.speciesID, form: key.form) : name,
                 rarity: a.rarity,
                 isShiny: a.isShiny,
-                isRaising: !a.isGraduated)
+                isRaising: key.speciesID == state.active?.currentID && (!groupForms || key.form == currentForm),
+                form: key.form,
+                names: a.names,
+                hasNormal: a.hasNormal)
         }
     }
 
-    /// 이름이 없는 구버전 졸업 항목의 체인 이름을 채운다(도감 격자 진입 시 1회).
+    /// Resolves the primary localized name of an individual final species for sorting and display.
+    func dexEntryName(_ entry: DexEntry) -> String {
+        let targetID = entry.finalID
+        if let stored = entry.names?[targetID], let localized = state.language.resolveName(stored) {
+            return localized
+        }
+        for id in entry.chainOrder.reversed() {
+            if let stored = entry.names?[id], let localized = state.language.resolveName(stored) {
+                return localized
+            }
+        }
+        return "#\(targetID)"
+    }
+
+    /// The one search rule shared by the Pokédex grid and the Catch Log, so the two screens cannot
+    /// drift apart. A query matches a Pokédex number (`25` or `#25`) or part of any stored name
+    /// in any language, ignoring case and diacritics ("flabebe" finds Flabébé).
+    struct DexSearchMatcher: Sendable {
+        private let query: String
+        private let number: Int?
+
+        /// `nil` for a blank query, which filters nothing out.
+        init?(_ rawQuery: String) {
+            let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            query = trimmed
+            number = Int(trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed)
+        }
+
+        func matches(_ species: DexSpecies) -> Bool {
+            matches(ids: [species.id], names: [species.name] + (species.names.map { Array($0.values) } ?? []))
+        }
+
+        /// An individual matches through any species of its chain, like its evolution line in the log row.
+        func matches(_ entry: DexEntry) -> Bool {
+            matches(ids: [entry.baseID, entry.finalID] + entry.chainOrder,
+                    names: entry.names?.values.flatMap(\.values) ?? [])
+        }
+
+        private func matches(ids: [Int], names: [String]) -> Bool {
+            if let number, ids.contains(number) { return true }
+            // Partial numbers keep working: "25" also finds #125, "#25" finds #25 and #250.
+            if ids.contains(where: { "#\($0)".contains(query) }) { return true }
+            return names.contains { $0.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        }
+    }
+
+    /// Filters and sorts DexSpecies for the Pokédex grid.
+    func filteredDexSpecies(
+        query: String = "",
+        rarity: Rarity? = nil,
+        shinyOnly: Bool = false,
+        region: PokedexRegion? = nil,
+        sort: DexSortOption = .numberAsc
+    ) -> [DexSpecies] {
+        var result = dexSpecies
+        if let rarity {
+            result = result.filter { $0.rarity == rarity }
+        }
+        if let region {
+            result = result.filter { region.dexRange.contains($0.id) }
+        }
+        if shinyOnly {
+            result = result.filter { $0.isShiny }
+        }
+        if let matcher = DexSearchMatcher(query) {
+            result = result.filter { matcher.matches($0) }
+        }
+        return sortDexSpecies(result, by: sort)
+    }
+
+    /// Sorts DexSpecies by the given option.
+    func sortDexSpecies(_ species: [DexSpecies], by sort: DexSortOption) -> [DexSpecies] {
+        switch sort {
+        case .numberAsc:
+            return species.sorted { $0.id < $1.id }
+        case .numberDesc:
+            return species.sorted { $0.id > $1.id }
+        case .nameAsc:
+            return species.sorted {
+                let cmp = $0.name.localizedCompare($1.name)
+                return cmp == .orderedAscending ? true : (cmp == .orderedSame ? $0.id < $1.id : false)
+            }
+        case .nameDesc:
+            return species.sorted {
+                let cmp = $0.name.localizedCompare($1.name)
+                return cmp == .orderedDescending ? true : (cmp == .orderedSame ? $0.id < $1.id : false)
+            }
+        case .rarityDesc:
+            return species.sorted {
+                if $0.rarity.sortRank != $1.rarity.sortRank {
+                    return $0.rarity.sortRank > $1.rarity.sortRank
+                }
+                return $0.id < $1.id
+            }
+        }
+    }
+
+    /// Filters and sorts DexEntry records for the Catch Log.
+    func filteredDexEntries(
+        query: String = "",
+        rarity: Rarity? = nil,
+        shinyOnly: Bool = false,
+        sort: CatchLogSortOption = .recentFirst
+    ) -> [DexEntry] {
+        var result = dexEntries
+        if let rarity {
+            result = result.filter { $0.rarity == rarity }
+        }
+        if shinyOnly {
+            result = result.filter { $0.isShiny }
+        }
+        if let matcher = DexSearchMatcher(query) {
+            result = result.filter { matcher.matches($0) }
+        }
+        return sortDexEntries(result, by: sort)
+    }
+
+    /// Sorts DexEntry records by the given option.
+    func sortDexEntries(_ entries: [DexEntry], by sort: CatchLogSortOption) -> [DexEntry] {
+        switch sort {
+        case .recentFirst:
+            let active = entries.first(where: { isActiveDexEntry($0) })
+            let graduated = entries.filter { !isActiveDexEntry($0) }.sorted {
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 > d1 }
+                return $0.id < $1.id
+            }
+            return (active.map { [$0] } ?? []) + graduated
+        case .oldestFirst:
+            let active = entries.first(where: { isActiveDexEntry($0) })
+            let graduated = entries.filter { !isActiveDexEntry($0) }.sorted {
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 < d1 }
+                return $0.id < $1.id
+            }
+            return graduated + (active.map { [$0] } ?? [])
+        case .numberAsc:
+            return entries.sorted {
+                if $0.finalID != $1.finalID {
+                    return $0.finalID < $1.finalID
+                }
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 > d1 }
+                return $0.id < $1.id
+            }
+        case .numberDesc:
+            return entries.sorted {
+                if $0.finalID != $1.finalID {
+                    return $0.finalID > $1.finalID
+                }
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 > d1 }
+                return $0.id < $1.id
+            }
+        case .nameAsc:
+            return entries.sorted {
+                let name1 = dexEntryName($0)
+                let name2 = dexEntryName($1)
+                let cmp = name1.localizedCompare(name2)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 > d1 }
+                return $0.id < $1.id
+            }
+        case .nameDesc:
+            return entries.sorted {
+                let name1 = dexEntryName($0)
+                let name2 = dexEntryName($1)
+                let cmp = name1.localizedCompare(name2)
+                if cmp != .orderedSame {
+                    return cmp == .orderedDescending
+                }
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 > d1 }
+                return $0.id < $1.id
+            }
+        case .rarityDesc:
+            return entries.sorted {
+                if $0.rarity.sortRank != $1.rarity.sortRank {
+                    return $0.rarity.sortRank > $1.rarity.sortRank
+                }
+                let d0 = $0.caughtAt ?? .distantPast
+                let d1 = $1.caughtAt ?? .distantPast
+                if d0 != d1 { return d0 > d1 }
+                return $0.id < $1.id
+            }
+        }
+    }
+
+    /// Refresh legacy names once, including saves that retained only app-supported languages.
     ///
     /// 격자는 저장된 이름만 읽으므로 백필이 없으면 칸이 종 번호(`#41`)로 남는다. 포획 로그는 행이
     /// 뜰 때 행 단위로 같은 일을 해 왔지만, 로그를 한 번도 안 열면 격자는 계속 번호다.
     /// 라인 조회는 `PokeAPIClient` 가 base 단위로 캐시하므로 같은 라인이 여러 항목이어도 네트워크는 1회.
     /// 오프라인이면 `dexResolveChainNames` 가 저장 없이 폴백만 돌려주므로 다음 진입에서 다시 시도한다.
     func backfillMissingDexNames() async {
-        for entry in state.dex where entry.names == nil {
+        for entry in state.dex where entry.needsNamesRefresh {
             _ = await dexResolveChainNames(entry)   // 성공분만 내부에서 state.dex 에 저장
         }
     }
@@ -322,20 +821,49 @@ final class CompanionStore {
         return names.compactMapValues { state.language.resolveName($0) }
     }
 
-    /// 이름 미저장(구버전) 항목용 — line 을 1회 조회해 체인 전 종의 다국어 이름을 얻고 항목에 백필한다
-    /// (다음부터 네트워크 0). 저장돼 있으면 그대로(fetch 없음). 오프라인이면 종 번호(#id)로 폴백.
+    /// Refresh missing/legacy multilingual names; current versions require no lookup.
+    /// Offline, keep saved names and use species numbers only where no name is available.
     /// 반환은 chainOrder 전 종을 채운 [speciesID: 현재 언어 이름].
+    private func dexNameLine(baseID: Int) async throws -> EvoLine {
+        if let request = dexNameRequests[baseID] { return try await request.value }
+        let provider = self.provider
+        let request = Task { try await provider.line(baseSpeciesID: baseID) }
+        dexNameRequests[baseID] = request
+        defer { dexNameRequests[baseID] = nil }
+        return try await request.value
+    }
+
     func dexResolveChainNames(_ entry: DexEntry) async -> [Int: String] {
-        if let stored = dexStoredChainNames(entry) { return stored }
-        guard let line = try? await provider.line(baseSpeciesID: entry.baseID) else {
-            return Dictionary(uniqueKeysWithValues: entry.chainOrder.map { ($0, "#\($0)") })
+        // Another row of this evolution line may already have refreshed the stored entry.
+        let entry = state.dex.first { $0.id == entry.id } ?? entry
+        if !entry.needsNamesRefresh, let stored = dexStoredChainNames(entry) { return stored }
+        let oldNames = dexStoredChainNames(entry) ?? [:]
+        guard let line = try? await dexNameLine(baseID: entry.baseID) else {
+            return Dictionary(uniqueKeysWithValues: entry.chainOrder.map { ($0, oldNames[$0] ?? "#\($0)") })
         }
-        let chainNames = Dictionary(uniqueKeysWithValues:
-            entry.chainOrder.compactMap { id in line.names[id].map { (id, $0) } })
-        if !chainNames.isEmpty, let idx = state.dex.firstIndex(where: { $0.id == entry.id }) {
-            state.dex[idx].names = chainNames   // 백필 저장
-            save()
+        // Preserve usable older names if a response is partial. Only a complete chain gets
+        // the new version, so partial/offline responses remain eligible for retry.
+        func refreshed(_ original: DexEntry) -> DexEntry {
+            var result = original
+            var merged = original.names ?? [:]
+            for id in original.chainOrder {
+                if let incoming = line.names[id], !incoming.isEmpty {
+                    merged[id] = (merged[id] ?? [:]).merging(incoming) { _, new in new }
+                }
+            }
+            result.names = merged.isEmpty ? nil : merged
+            if original.chainOrder.allSatisfy({ line.names[$0]?.isEmpty == false }) {
+                result.namesVersion = DexEntry.currentNamesVersion
+            }
+            return result
         }
+        // One successful lookup also refreshes duplicate catches of the same evolution line.
+        for index in state.dex.indices where state.dex[index].baseID == entry.baseID
+            && state.dex[index].needsNamesRefresh {
+            state.dex[index] = refreshed(state.dex[index])
+        }
+        save()
+        let chainNames = refreshed(entry).names ?? [:]
         return Dictionary(uniqueKeysWithValues: entry.chainOrder.map { id in
             (id, chainNames[id].flatMap { state.language.resolveName($0) } ?? "#\(id)")
         })
@@ -343,13 +871,18 @@ final class CompanionStore {
 
     // MARK: 갱신 (AppDelegate 가 UsageStore 값으로 호출)
 
+    /// `timeSinceLastUsage`: nil when unknown (see `UsageStore.timeSinceLastUsage`); unknown never sulks.
+    /// It comes from the slower enrichment scan, so a rise in today's total seen here counts as usage at once.
     func update(todayTokensByProvider: [String: Int], todayDate: String, monthTotal: Int,
-                burnTier: BurnTier, limitWarning: Bool, hasUsageData: Bool) {
+                burnTier: BurnTier, limitWarning: Bool, hasUsageData: Bool,
+                timeSinceLastUsage: TimeInterval? = nil) {
         let todayTokens = todayTokensByProvider.values.reduce(0, +)
         // `hasUsageData`는 표시용 snapshot 존재 여부이고, 이 map은 오늘 날짜가 확인된
         // provider 데이터만 담는다. stale snapshot이나 today == nil carrier만 있는 refresh는
         // ledger의 기준점을 움직일 수 있는 관측으로 취급하지 않는다.
         let hasCurrentProviderData = hasUsageData && !todayTokensByProvider.isEmpty
+        let idle = effectiveIdle(timeSinceLastUsage: timeSinceLastUsage, todayDate: todayDate,
+                                 todayTokens: todayTokens, hasCurrentProviderData: hasCurrentProviderData)
         if !state.installBaselineSet {
             // 설치 기준선 — 실제 데이터가 도착한 시점의 today 를 baseline 으로(이전 사용량 미카운트).
             // 데이터 도착 전(기동 직후 빈 새로고침)에는 잡지 않는다.
@@ -444,14 +977,15 @@ final class CompanionStore {
         if let until = eventUntil, clock() > until {
             justGraduated = nil; justEvolvedTo = nil; eventUntil = nil
         }
-        // 알 상태 프리패칭 — 종 pre-roll + 라인/스프라이트 예열(부화 순간 딜레이 제거).
-        // 성공할 때까지 매 update 틱마다 재시도(성공 후엔 no-op).
         if state.active == nil, state.installBaselineSet, !isHatching {
-            Task { await ensureEggPrefetch() }
-        }
-        // 알이 부화 임계에 도달하면 부화
-        if state.active == nil, state.eggUsage >= PokemonBalance.eggHatchThreshold, !isHatching {
-            Task { await hatchIfNeeded() }
+            if state.eggUsage >= eggHatchThreshold {
+                // ready egg 는 부화를 우선한다. 같은 틱에 프리패치와 별도 Task 로 경쟁시키면
+                // 프리패치 락을 본 부화가 반환하고 실패 상태도 놓칠 수 있다.
+                Task { await hatchIfNeeded() }
+            } else {
+                // 임계 전에는 종 pre-roll + 라인/스프라이트 예열(부화 순간 딜레이 제거).
+                Task { await ensureEggPrefetch() }
+            }
         }
         // active 인데 라인 미로딩(앱 재시작) → 로드
         if state.active != nil, currentLine == nil, !isHatching {
@@ -460,12 +994,15 @@ final class CompanionStore {
         // 위장 메타몽이 첫 진화 임계 도달 → 리빌(재시작 등 applyUsage 킥을 못 탄 경우 백업 트리거)
         if let a = state.active, a.dittoDisguise != nil, !a.dittoRevealed, currentLine != nil,
            !isHatching, !isRevealingDitto,
-           a.usedAtStage >= PokemonBalance.phaseThreshold(rarity: a.rarity, totalForms: a.totalForms, stageIndex: 0) {
+           a.usedAtStage >= stageThreshold(for: a) {
             Task { await revealDitto() }
         }
         displayState = computeState(burnTier: burnTier, limitWarning: limitWarning,
-                                    hasUsageData: hasUsageData, today: todayTokens)
+                                    hasUsageData: hasUsageData, today: todayTokens,
+                                    timeSinceLastUsage: idle)
+        sulkIdle = displayState == .sulk ? idle ?? 0 : 0
         save()
+        autoSnapshotIfNeeded()
     }
 
     /// 토큰 증분을 현재 포켓몬에 적용 — 임계 도달 시 진화/졸업.
@@ -474,12 +1011,13 @@ final class CompanionStore {
     func applyUsage(_ delta: Int) {
         guard state.active != nil else { return }
         state.active!.usedAtStage += delta
+        reconcileActiveProfileGrowth()
         guard let line = currentLine else { save(); return }
         var guardCount = 0
         while state.active != nil, guardCount < 50 {
             guardCount += 1
             let a = state.active!
-            let thr = PokemonBalance.phaseThreshold(rarity: a.rarity, totalForms: a.totalForms, stageIndex: a.stageIndex)
+            let thr = stageThreshold(for: a)
             guard a.usedAtStage >= thr else { break }
             guard let node = line.tree.node(withID: a.currentID) else { break }
             // 위장체는 부화 때는 다형태지만, 에셋 정규화/마이그레이션 뒤 leaf가 될 수 있다.
@@ -508,15 +1046,24 @@ final class CompanionStore {
                 state.active!.pathIDs = Array(a.pathIDs.prefix(a.stageIndex + 1)) + [next.speciesID]
                 state.active!.stageIndex += 1
                 state.active!.usedAtStage = a.usedAtStage - thr   // 초과분 이월
-                let newName = line.localizedName(next.speciesID, state.language)
+                if let details = pokemonDetailsByID[next.speciesID] {
+                    state.active!.profile?.enrich(with: details)
+                } else if detailProvider != nil {
+                    Task { await self.loadPokemonDetails(speciesID: next.speciesID) }
+                }
+                let oldName = formDisplayName(line.localizedName(a.currentID, state.language),
+                                              speciesID: a.currentID, form: a.form)
+                let newName = formDisplayName(line.localizedName(next.speciesID, state.language),
+                                              speciesID: next.speciesID, form: a.form)
                 justEvolvedTo = newName
                 fireCelebration(.evolve)
                 // 짧은 levelUp 창 — 진화 순간 "…(으)로 진화했어요" 문구 노출(hatch/graduate 와 동일 패턴).
                 // 이게 없으면 computeState 가 .levelUp 을 안 내 statusEvolved 가 도달 불가(dead code)였다.
                 eventUntil = clock().addingTimeInterval(4)
-                notifyCompanionEvent(l.notifEvolveTitle, l.notifEvolveBody(newName))
+                notifyCompanionEvent(l.notifEvolveTitle, l.notifEvolveBody(from: oldName, to: newName))
             }
         }
+        reconcileActiveProfileGrowth()
         save()
     }
 
@@ -583,17 +1130,22 @@ final class CompanionStore {
     }
 
     private func graduate() {
-        guard let a = state.active else { return }
+        guard var a = state.active else { return }
+        a.profile?.advanceGrowth(to: PokemonBalance.graduationTotal(a.rarity), rarity: a.rarity)
+        if let details = pokemonDetailsByID[a.currentID] { a.profile?.enrich(with: details) }
         let finalID = a.currentID
         state.collectedFinals.insert("\(a.baseID):\(finalID)")
-        state.dex.append(DexEntry(baseID: a.baseID, finalID: finalID,
+        state.dex.append(DexEntry(id: a.id,
+                                  baseID: a.baseID, finalID: finalID,
                                   chainOrder: a.pathIDs, rarity: a.rarity, caughtAt: clock(),
                                   isShiny: a.isShiny, nature: a.nature,
+                                  profile: a.profile,
                                   names: currentLine.map { line in   // 체인 각 종의 다국어 이름 저장(표시 즉시)
                                       Dictionary(uniqueKeysWithValues:
                                           a.pathIDs.compactMap { id in line.names[id].map { (id, $0) } })
-                                  }))
-        let name = currentLine?.localizedName(finalID, state.language) ?? ""
+                                  }, form: a.form, prayers: a.prayers))
+        let name = formDisplayName(currentLine?.localizedName(finalID, state.language) ?? "",
+                                   speciesID: finalID, form: a.form)
         justGraduated = name
         notifyCompanionEvent(l.notifGraduateTitle, l.notifGraduateBody(name))
         eventUntil = clock().addingTimeInterval(6)
@@ -602,6 +1154,8 @@ final class CompanionStore {
         activeGeneration += 1
         currentLine = nil
         state.eggUsage = 0   // 새 알은 처음부터 인큐베이션
+        state.resetEggPrayers()
+        isHatchRetryDelayed = false
         // eggTier 는 손대지 않는다 — 여기 도달했다는 건 활성 포켓몬이 있었다는 뜻이라 보증은 이미 nil 이다
         // (부화가 소비, 디스크/불러오기는 sanitized 가 정규화). 소비 지점은 hatchCore 한 곳으로 유지한다.
         // "알을 받는 순간" 즉시 프리패칭 시작 — 다음 부화의 종·라인·스프라이트 예열.
@@ -625,22 +1179,79 @@ final class CompanionStore {
 
     /// 이상한 사탕 사용 가능 — 활성 포켓몬 + 라인 로딩 완료 + 재고>0.
     /// 라인 미로딩(재시작 직후·오프라인)이면 비활성 — 사탕이 진화 없이 적립만 되는 것 방지.
-    var canUseRareCandy: Bool { hasActive && currentLine != nil && rareCandyCount > 0 }
+    var canUseRareCandy: Bool { maxRareCandyUseCount > 0 }
+
+    /// Use the same rounded, difficulty-adjusted thresholds as actual growth.
+    /// Preview the apparent evolution path so hidden identities cannot change the picker.
+    private var rareCandyStageCosts: [Int] {
+        guard var mon = state.active, currentLine != nil else { return [] }
+        if mon.dittoDisguise != nil && !mon.dittoRevealed && mon.usedAtStage >= stageThreshold(for: mon) {
+            // The accepted batch is already saved. Wait for the reveal before accepting another.
+            return []
+        }
+        return (mon.stageIndex..<mon.totalForms).map { stage in
+            mon.stageIndex = stage
+            return stageThreshold(for: mon)
+        }
+    }
+
+    var maxRareCandyUseCount: Int {
+        let remaining = max(0, rareCandyStageCosts.reduce(0, +) - (state.active?.usedAtStage ?? 0))
+        let needed = remaining / RareCandy.xp + (remaining % RareCandy.xp == 0 ? 0 : 1)
+        return min(rareCandyCount, needed)
+    }
+
+    struct RareCandyUsePlan {
+        let count: Int
+        var xp: Int { count * RareCandy.xp }
+        let evolves: Bool
+        let graduates: Bool
+        let carryoverXP: Int
+        let discardedXP: Int
+    }
+
+    func planRareCandyUse(count requested: Int) -> RareCandyUsePlan? {
+        let count = min(max(0, requested), maxRareCandyUseCount)
+        guard count > 0, let mon = state.active else { return nil }
+        let costs = rareCandyStageCosts
+        var remaining = mon.usedAtStage + count * RareCandy.xp
+        var evolves = false
+        for (index, cost) in costs.enumerated() {
+            guard remaining >= cost else { break }
+            remaining -= cost
+            if index == costs.count - 1 {
+                return RareCandyUsePlan(count: count, evolves: evolves, graduates: true,
+                                       carryoverXP: 0, discardedXP: remaining)
+            }
+            evolves = true
+        }
+        return RareCandyUsePlan(count: count, evolves: evolves, graduates: false,
+                               carryoverXP: evolves ? remaining : 0, discardedXP: 0)
+    }
 
     /// 사탕 사용 결과 — UI 피드백 분기용.
     enum CandyUseResult: Equatable { case evolved, graduated, progressed, unavailable }
 
-    /// 이상한 사탕 1개 사용 — 현재 포켓몬에 +RareCandy.xp. applyUsage 재사용으로 이월·진화·졸업·연출 자동.
+    /// Spend only the candies needed by the current growth plan, preserving unused inventory.
     /// 사탕 XP 는 usedAtStage(진화 진행)에만 반영 — usedSinceInstall/오늘 토큰(실사용 통계)엔 안 잡힌다.
     @discardableResult
-    func useRareCandy() -> CandyUseResult {
-        guard canUseRareCandy else { return .unavailable }
-        state.inventory[ItemKind.rareCandy.rawValue] = rareCandyCount - 1
+    func useRareCandy(count: Int = 1) -> CandyUseResult {
+        guard let preview = planRareCandyUse(count: count) else { return .unavailable }
+        var consumed = preview.count
+        if let mon = state.active, mon.dittoDisguise != nil && !mon.dittoRevealed {
+            // Keep the picker indistinguishable from the apparent Pokémon, but preserve whole
+            // candies beyond the surprise reveal. Only the last consumed candy's XP carries over.
+            let remaining = max(0, stageThreshold(for: mon) - mon.usedAtStage)
+            let needed = remaining / RareCandy.xp + (remaining % RareCandy.xp == 0 ? 0 : 1)
+            consumed = min(consumed, needed)
+        }
+        let xp = consumed * RareCandy.xp
+        state.inventory[ItemKind.rareCandy.rawValue] = rareCandyCount - consumed
         let beforeStage = state.active?.stageIndex ?? 0
         // 진화 안 될 때(부분 진행)도 즉시 "+XP" 피드백 — CompanionHeader 가 연출과 별개로 표시.
-        candyFeedbackAmount = RareCandy.xp
+        candyFeedbackAmount = xp
         candyFeedbackSeq += 1
-        applyUsage(RareCandy.xp)   // 내부에서 save() 수행(인벤토리 감소 포함 영속)
+        applyUsage(xp)   // Saves inventory and growth together, with existing evolution effects.
         if state.active == nil { return .graduated }
         if state.active!.stageIndex > beforeStage { return .evolved }
         return .progressed
@@ -687,9 +1298,13 @@ final class CompanionStore {
             }
     }
 
-    /// 상점 표시 순서 — 판매 아이템 + (활성 포켓몬 있을 때) 알 3종을 하나의 가격 오름차순 목록으로 병합.
+    /// 상점 표시 순서 — 판매 아이템 + 알 3종을 하나의 가격 오름차순 목록으로 병합.
     /// 정렬 규칙은 purchasableItems 와 동일: 구매 완료한 보유형은 맨 아래, 나머지는 가격 저렴한 순.
     /// 알은 즉시 액션이라 '보유' 개념이 없어 가격 순서에만 참여한다.
+    ///
+    /// 알은 활성 포켓몬이 없어도(알 상태) 목록에 남는다 — 구매는 `canBuyEgg` 의 `hasActive` 게이트가
+    /// 막고, EggCard 가 비활성 버튼 + 사유 한 줄로 보여준다. 목록에서 통째로 빼면 "상점에 알이 원래
+    /// 없다"로 읽혀서, 게이트는 유지하되 존재는 계속 보이게 한다.
     ///
     /// 등급 알끼리 붙여 '티어 사다리'로 묶어 보이게 하는 안도 검토했으나 채택하지 않았다 — 지금의 순수
     /// 가격 오름차순은 "알이 무조건 맨 아래로 append 돼 더 비싼 부적보다 아래에 놓이던" 표시 회귀를
@@ -697,12 +1312,12 @@ final class CompanionStore {
     /// 카드의 등급 배지로 읽히게 한다.
     var shopEntries: [ShopEntry] {
         var entries: [ShopEntry] = purchasableItems.map { ShopEntry.item($0) }
-        if hasActive { entries += FreshEgg.shopTiers.map { ShopEntry.egg($0) } }
+        entries += FreshEgg.shopTiers.map { ShopEntry.egg($0) }
         return entries.sorted { a, b in
             let aDone = isPurchasedPassive(a)
             let bDone = isPurchasedPassive(b)
             if aDone != bDone { return !aDone }
-            return a.price < b.price
+            return price(of: a) < price(of: b)
         }
     }
 
@@ -714,19 +1329,25 @@ final class CompanionStore {
 
     /// 구매 가능 — 잔액이 그 아이템 가격 이상(상점 미판매면 false). 활성/알 무관(재고는 미리 쌓아둘 수 있음).
     func canBuy(_ kind: ItemKind) -> Bool {
-        guard let price = kind.shopPrice else { return false }
+        guard let price = price(of: kind) else { return false }
         if kind.isPassive && itemCount(kind) > 0 { return false }   // 보유형은 1회만(재구매 불가)
         return availableTokens >= price
     }
 
-    /// 아이템 1개 구매 — 지갑에서 price 차감, 인벤토리 +1. usedSinceInstall(성장·통계)·진화 진행엔
-    /// 무영향(지출 원장만 증가). 잔액 부족/미판매면 no-op(false).
+    /// 한 번에 살 수 있는 최대 개수 — 잔액 ÷ 가격. 보유형은 1회 구매라 최대 1, 이미 보유했거나
+    /// 미판매·잔액 부족이면 0.
+    func maxBuyCount(_ kind: ItemKind) -> Int {
+        guard canBuy(kind), let price = price(of: kind), price > 0 else { return 0 }
+        return kind.isPassive ? 1 : availableTokens / price
+    }
+
+    /// 아이템 count 개 구매 — 지갑에서 price × count 차감, 인벤토리 +count. usedSinceInstall(성장·통계)·
+    /// 진화 진행엔 무영향(지출 원장만 증가). 잔액 부족/미판매/범위 밖 개수면 부분 구매 없이 no-op(false).
     @discardableResult
-    func buy(_ kind: ItemKind) -> Bool {
-        guard let price = kind.shopPrice, availableTokens >= price else { return false }
-        if kind.isPassive && itemCount(kind) > 0 { return false }   // 보유형 중복 구매 방지(방어)
-        state.spentTokens += price
-        state.inventory[kind.rawValue, default: 0] += 1
+    func buy(_ kind: ItemKind, count: Int = 1) -> Bool {
+        guard count >= 1, count <= maxBuyCount(kind), let price = price(of: kind) else { return false }
+        state.spentTokens += price * count
+        state.inventory[kind.rawValue, default: 0] += count
         save()
         return true
     }
@@ -744,32 +1365,43 @@ final class CompanionStore {
     /// 알 구매 가능 — 폐기할 활성 포켓몬이 있고 지갑이 그 티어 가격 이상일 때만.
     /// 알 상태에서도 살 수 있게 하는 안은 채택하지 않았다(기존 새 알과 게이트 통일) — 알끼리 교체하는
     /// 동작을 새로 만들지 않고, 상점의 알은 언제나 "지금 개체를 놓아주고 다시 뽑는다"는 한 가지 의미만 갖는다.
+    /// 항목 자체는 알 상태에서도 상점에 남는다(shopEntries) — 이 게이트는 구매만 막는다.
     func canBuyEgg(_ tier: Rarity?) -> Bool {
         // 파는 티어인지 먼저 확인한다 — 만족 불가능한 보증(전설: capture_rate 로 표현 불가)을 사면
         // 두 롤 경로 모두 후보가 0개라 알이 영영 안 깨지고, 부화가 없으니 보증도 안 풀리며,
         // 새 알 구매는 `hasActive` 에 막혀 되돌릴 수단이 없다. 가격만 계산되면 값이 빠져나가므로
         // 판매 목록을 여기서 강제한다(호출부 하나가 실수하면 토큰이 통째로 사라진다).
         guard FreshEgg.shopTiers.contains(tier) else { return false }
-        return hasActive && availableTokens >= FreshEgg.price(guaranteeing: tier)
+        return hasActive && availableTokens >= price(of: .egg(tier))
     }
 
-    /// 알 구매 — 현재 포켓몬을 폐기하고 처음부터 인큐베이션하는 새 알로. 지갑에서 가격 차감.
-    /// graduate() 의 알-리셋만 미러링하고 dex/collectedFinals(도감·확률 가중)는 손대지 않는다
-    /// → "뽑은 적 없던 것처럼". 성장(usedAtStage)은 소멸(추가 비용).
+    /// 알 구매 — 현재 포켓몬을 놓아주고 처음부터 인큐베이션하는 새 알로. 지갑에서 가격 차감.
+    /// graduate() 의 알-리셋을 미러링하되, 놓아준 개체는 **도감에 남긴다**(`releasedDexEntry`).
+    /// 도감은 "쌓이기만 한다"는 약속을 주는데, 여기가 종이 사라질 수 있던 유일한 경로였다.
+    /// `collectedFinals`(최종체 완성·분기 가중)는 여전히 손대지 않는다 — 끝까지 키운 게 아니다.
+    /// 성장(usedAtStage)은 소멸(추가 비용).
     ///
     /// 여기서 종을 롤하지 않는다 — 롤에는 네트워크가 필요해서 오프라인이면 토큰만 사라진다. 보증만
     /// 상태(`eggTier`)에 적고, 실제 롤은 프리패치/부화 경로가 그 보증을 읽어 수행한다.
     @discardableResult
     func buyEgg(_ tier: Rarity?) -> Bool {
         guard canBuyEgg(tier) else { return false }
-        state.spentTokens += FreshEgg.price(guaranteeing: tier)
-        state.active = nil            // 폐기 (졸업 아님 — dex/collectedFinals 미변경)
-        state.reconcileRepresentativeSelection()   // 미졸업 개체에만 있던 대표 종은 자동 추적으로 복귀
+        state.spentTokens += price(of: .egg(tier))
+        if let a = state.active {
+            state.dex.append(releasedDexEntry(from: a))   // 놓아줌 기록 — 도감에서 종이 사라지지 않게
+        }
+        state.active = nil            // 놓아줌 (졸업 아님 — collectedFinals 는 미변경)
+        // 놓아준 종도 이제 dex 에 있으므로 대표 선택은 유지된다. 손상 상태 파일 등으로 정말 보유가
+        // 끊긴 경우만 자동 추적으로 복귀한다.
+        state.reconcileRepresentativeSelection()
         activeGeneration += 1
         currentLine = nil
         state.eggUsage = 0            // 새 알은 처음부터 인큐베이션(재부화에 5M 필요)
+        state.resetEggPrayers()
+        isHatchRetryDelayed = false
         state.eggTier = tier          // 등급 보증(nil = 보증 없음)
         state.pendingHatchID = nil    // 새 보증으로 처음부터 롤(활성 포켓몬이 있는 동안엔 원래 비어 있다)
+        state.pendingForm = nil
         prefetchedLineID = nil
         justGraduated = nil; justEvolvedTo = nil; eventUntil = nil
         AppLog.write("egg purchased: discarded active, tier=\(tier?.rawValue ?? "none")")
@@ -778,24 +1410,86 @@ final class CompanionStore {
         return true
     }
 
+    /// Pray over the egg. A placebo: it only counts, and never touches an RNG or a roll — the species is
+    /// usually already in `pendingHatchID` (prefetched at purchase) long before anyone prays.
+    func pray() {
+        guard state.active == nil else { return }
+        var record = state.eggPrayers ?? PrayerRecord(count: 0)
+        record.count += 1
+        state.eggPrayers = record
+        save()
+    }
+
     // 보증 없는 기본 알 래퍼 — 기존 호출부/테스트 호환.
     var canBuyFreshEgg: Bool { canBuyEgg(nil) }
     @discardableResult
     func buyFreshEgg() -> Bool { buyEgg(nil) }
 
+    /// Parse an epoch string into a Date, supporting Unix timestamp (seconds or ms) or ISO8601 strings.
+    static func parseEpochDate(_ string: String) -> Date? {
+        if let ts = Double(string) {
+            if ts > 1_000_000_000_000 {
+                return Date(timeIntervalSince1970: ts / 1000.0)
+            } else if ts > 100_000_000 {
+                return Date(timeIntervalSince1970: ts)
+            }
+        }
+        return ISO8601Parser.date(from: string)
+    }
+
+    /// Determines if a new epoch represents an actual window advancement (reset) rather than
+    /// volatile network jitter (e.g. Codex ±1s) or fractional-second differences (Claude microseconds).
+    /// For session windows (≈5h), requires advancing forward by at least 30 minutes.
+    /// For weekly windows (7d), requires advancing forward by at least 24 hours.
+    /// Non-date strings (used in synthetic unit tests) fall back to string inequality.
+    static func isNewEpoch(previous: String, current: String, kind: WindowClass) -> Bool {
+        guard previous != current else { return false }
+        guard let dPrev = parseEpochDate(previous), let dCurr = parseEpochDate(current) else {
+            return true
+        }
+        let delta = dCurr.timeIntervalSince(dPrev)
+        let minAdvance: TimeInterval = kind == .weekly ? 86400 : 1800
+        return delta >= minAdvance
+    }
+
     /// 지급 판정(순수·엣지 트리거) — 한도 창이 100% 를 새로 넘어선 순간에만 지급.
-    /// - 100% 미만 → 맵에서 제거(재무장). resets_at 등 휘발 필드는 key 에 없다(안정 식별자만).
+    /// - 100% 미만 → 맵에서 제거(재무장).
+    /// - 같은 key 라도 epoch(`resets_at`)가 바뀌면 새 창으로 보고 재무장 — 슬립·종료로 &lt;100% 샘플을
+    ///   못 본 채 다시 100%만 관측해도 지급 누락이 없다(#326). key 자체엔 epoch 를 넣지 않는다
+    ///   (알림 dedup 과 같은 이유로 매 fetch 새 키 폭탄 방지).
+    /// - epoch 없는 창(Codex)은 100% 미만 관측으로만 재무장한다.
     /// - 이미 지급한 창(tier≥1)은 재지급 안 함. session=1개·weekly=weeklyGrant.
     /// - 부수효과(인벤토리·알림)와 분리해 xctest 가능. (evaluateLimitAlerts 자매)
     static func evaluateCandyGrants(
-        windows: [CandyWindow], grantTier: inout [String: Int]
+        windows: [CandyWindow],
+        grantTier: inout [String: Int],
+        windowEpoch: inout [String: String]
     ) -> [CandyGrant] {
         var grants: [CandyGrant] = []
         for w in windows {
-            guard w.utilization >= 100 else { grantTier[w.key] = nil; continue }
+            if let epoch = w.epoch {
+                if let previousEpoch = windowEpoch[w.key] {
+                    if isNewEpoch(previous: previousEpoch, current: epoch, kind: w.kind) {
+                        grantTier[w.key] = nil
+                        windowEpoch[w.key] = epoch
+                    }
+                } else {
+                    windowEpoch[w.key] = epoch
+                }
+            }
+            guard w.utilization >= 100 else {
+                grantTier[w.key] = nil
+                if let epoch = w.epoch {
+                    windowEpoch[w.key] = epoch
+                }
+                continue
+            }
             let previous = grantTier[w.key] ?? 0
             guard previous < 1 else { continue }
             grantTier[w.key] = 1
+            if let epoch = w.epoch {
+                windowEpoch[w.key] = epoch
+            }
             let count = w.kind == .weekly ? RareCandy.weeklyGrant : 1
             grants.append(CandyGrant(windowKey: w.key, windowName: w.name, count: count))
         }
@@ -812,27 +1506,53 @@ final class CompanionStore {
             // 이후 다른 프로바이더가 이미 100%인 채 로드되면 소급 지급될 수 있으나, 1회·소수 캔디라
             // 1인 로컬에서 무시(YAGNI). refresh() 는 전 프로바이더 fetch 를 await 후 onRefresh 하므로
             // 정상 경로(둘 다 성공)에선 원자적 시드다.
-            for w in windows where w.utilization >= 100 { state.candyGrantTier[w.key] = 1 }
+            for w in windows where w.utilization >= 100 {
+                state.candyGrantTier[w.key] = 1
+                if let epoch = w.epoch { state.candyWindowEpoch[w.key] = epoch }
+            }
             state.candyFeatureSeeded = true
             save()
             return
         }
-        let before = state.candyGrantTier
-        let grants = Self.evaluateCandyGrants(windows: windows, grantTier: &state.candyGrantTier)
+        let beforeTier = state.candyGrantTier
+        let beforeEpoch = state.candyWindowEpoch
+        var grantTier = state.candyGrantTier
+        var windowEpoch = state.candyWindowEpoch
+        let grants = Self.evaluateCandyGrants(
+            windows: windows,
+            grantTier: &grantTier,
+            windowEpoch: &windowEpoch)
+        state.candyGrantTier = grantTier
+        state.candyWindowEpoch = windowEpoch
         for g in grants {
             state.inventory[ItemKind.rareCandy.rawValue, default: 0] += g.count
             // 지급 자체는 알림 여부와 무관(상태 변경). 알림은 "왜 받는지"(그 창 한도를 다 채운 수고) 명시.
             notifyCompanionEvent(l.notifCandyTitle(item: l.itemName(.rareCandy), count: g.count),
-                                 l.notifCandyBody(window: g.windowName))
+                                 l.notifCandyBody(window: g.windowName), showsOnPet: false)
         }
-        // 지급이 없어도 재무장(창이 100%→아래로 내려가며 grantTier 에서 제거)은 영속해야 한다 —
+        // 지급이 없어도 재무장(util dip / epoch 교체)은 영속해야 한다 —
         // 안 하면 재시작 시 stale tier=1 로 다음 100% 도달이 "이미 지급"으로 오판돼 지급 누락(회귀).
-        if !grants.isEmpty || state.candyGrantTier != before { save() }
+        if !grants.isEmpty
+            || state.candyGrantTier != beforeTier
+            || state.candyWindowEpoch != beforeEpoch {
+            save()
+        }
     }
 
     /// companion 이벤트 시스템 알림(.app + 토글 ON 일 때만). 한도 알림과 독립.
     private var notifSeq = 0
-    private func notifyCompanionEvent(_ title: String, _ body: String) {
+    /// The newest hatch / evolution / graduation / Ditto line; the floating pet pops it once. Recorded before the
+    /// bundled-app guard below so a dev build (no system notifications) shows it too.
+    /// `seq` tells a new event from one already shown, even when two share a clock instant.
+    struct CompanionEvent: Equatable { let seq: Int; let text: String; let at: Date }
+    private(set) var latestEvent: CompanionEvent?
+    private var eventSeq = 0
+
+    private func notifyCompanionEvent(_ title: String, _ body: String, showsOnPet: Bool = true) {
+        if showsOnPet {
+            eventSeq += 1
+            latestEvent = CompanionEvent(seq: eventSeq, text: body, at: clock())
+        }
         guard AppEnv.isBundledApp else { return }
         guard UserDefaults.standard.object(forKey: "companionNotifications") as? Bool ?? true else { return }
         notifSeq += 1
@@ -847,7 +1567,7 @@ final class CompanionStore {
     // MARK: 부화
 
     func hatchIfNeeded() async {
-        guard state.active == nil, !isHatching, state.eggUsage >= PokemonBalance.eggHatchThreshold else { return }
+        guard state.active == nil, !isHatching, state.eggUsage >= eggHatchThreshold else { return }
         // 프리패치가 "종 롤 중"(pending 미확정)일 때만 대기 — 이중 rng 소비 방지.
         // pending 확정 후의 예열(라인/스프라이트)과는 동시 진행해도 안전하다.
         guard state.pendingHatchID != nil || !prefetchInFlight else { return }
@@ -865,17 +1585,17 @@ final class CompanionStore {
         } else {
             base = await chooseBase()
         }
-        guard let base else { return }   // 네트워크 불안정 → 알 유지, 다음 update 틱에 재시도
-        // 세대 검사는 **여기서** 해야 한다. `chooseBase()` 대기 창에서 상태가 통째로 교체되면
-        // (세이브 불러오기) 그 뒤에 진입하는 hatchCore 는 *교체 이후*의 세대를 캡처해 자기 가드가
-        // 무조건 통과한다 — 옛 롤 결과가 불러온 개체를 덮어쓰고 save() 로 디스크에 박힌다.
-        guard activeGeneration == generation, state.active == nil else {
-            AppLog.write("hatch: discarded before core — subject replaced during species roll")
+        guard isCurrentReadyEgg(generation: generation) else {
+            AppLog.write("hatch: discarded before result handling — subject replaced during species roll")
             kickLineLoadIfNeeded()
             return
         }
-        state.pendingHatchID = nil
-        await hatchCore(baseID: base)
+        guard let base else {
+            isHatchRetryDelayed = true
+            return
+        }
+        let pendingForm = state.pendingHatchID == base ? state.pendingForm : nil
+        await hatchCore(baseID: base, generation: generation, form: pendingForm)
     }
 
     /// 부화가 폐기된 뒤 남은 개체(대개 방금 불러온 개체)의 진화 라인을 다시 로드한다.
@@ -892,40 +1612,116 @@ final class CompanionStore {
     private var prefetchInFlight = false
     private var prefetchedLineID: Int?   // 라인·스프라이트 예열 완료한 종(세션 메모리)
 
+    private func isCurrentEgg(generation: Int) -> Bool {
+        activeGeneration == generation && state.active == nil
+    }
+
+    private func isCurrentReadyEgg(generation: Int) -> Bool {
+        isCurrentEgg(generation: generation) && state.eggUsage >= eggHatchThreshold
+    }
+
+    private func markHatchRetryDelayedIfReady(generation: Int) {
+        guard isCurrentReadyEgg(generation: generation) else { return }
+        isHatchRetryDelayed = true
+    }
+
+    private func finishEggPrefetch(generation: Int, shouldHatch: Bool) {
+        prefetchInFlight = false
+        guard shouldHatch, isCurrentReadyEgg(generation: generation) else { return }
+        Task { await self.hatchIfNeeded() }
+    }
+
     /// 알 상태에서 부화를 미리 준비 — ① 종 pre-roll(pendingHatchID, 영속) ② 진화 라인
     /// fetch(provider 캐시 적재) ③ 스프라이트 예열(정적+애니메이션+shiny 애니메이션).
     /// 전부 성공하면 부화 순간 네트워크 0. 실패 지점부터 다음 update 틱에 이어서 재시도.
     private func ensureEggPrefetch() async {
         guard state.active == nil, !isHatching, !prefetchInFlight else { return }
         let generation = activeGeneration
+        var shouldHatch = false
         prefetchInFlight = true
-        defer { prefetchInFlight = false }
+        defer { finishEggPrefetch(generation: generation, shouldHatch: shouldHatch) }
 
         if state.pendingHatchID == nil {
-            guard let id = await chooseBase() else { return }   // 오프라인 → 다음 틱 재시도
+            let selected = await chooseBase()
             // await 사이에 부화가 끝났거나(active != nil) 상태가 통째로 교체됐으면(세이브 불러오기)
             // 이 롤을 버린다 — 안 그러면 불러온 알의 pre-roll 을 남의 롤로 덮어쓴다.
-            guard state.active == nil, activeGeneration == generation else { return }
+            guard isCurrentEgg(generation: generation) else { return }
+            guard let id = selected else {
+                markHatchRetryDelayedIfReady(generation: generation)
+                return
+            }
             state.pendingHatchID = id
+            state.pendingForm = rollLineForm(baseID: id)
             save()
         }
-        guard let id = state.pendingHatchID, prefetchedLineID != id else { return }
-        guard let line = try? await provider.line(baseSpeciesID: id) else { return }   // 라인 예열
+        guard let id = state.pendingHatchID else { return }
+        if prefetchedLineID == id {
+            isHatchRetryDelayed = false
+            shouldHatch = true
+            return
+        }
+        let form = state.pendingForm
+        let line: EvoLine
+        do {
+            line = try await provider.line(baseSpeciesID: id)
+        } catch {
+            markHatchRetryDelayedIfReady(generation: generation)
+            return
+        }
+        guard isCurrentEgg(generation: generation), state.pendingHatchID == id else { return }
         // 스프라이트 예열 — 부화 직후 보일 것들: base 정적+애니메이션, shiny 롤(1/64) 대비 shiny 애니메이션.
         // .app 번들에서만(단위 테스트가 실네트워크에 닿지 않도록 — 알림과 동일한 게이트).
         if AppEnv.isBundledApp {
-            _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: false, shiny: false)
-            _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: true, shiny: false)
-            _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: true, shiny: true)
+            _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: false, shiny: false, form: form)
+            _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: true, shiny: false, form: form)
+            _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: true, shiny: true, form: form)
+            if PokemonForm.hasForms(speciesID: line.baseID) {
+                _ = await SpriteStore.shared.data(speciesID: line.baseID, animated: false, shiny: true, form: form)
+            }
+            await loadFormNames(baseID: line.baseID, form: form)
         }
+        guard isCurrentEgg(generation: generation), state.pendingHatchID == id else { return }
         prefetchedLineID = id
+        isHatchRetryDelayed = false
+        shouldHatch = true
+    }
+
+    /// Draws only for lines with forms, so other species keep their random sequence.
+    private func rollLineForm(baseID: Int) -> PokemonForm? {
+        let forms = PokemonForm.lineForms(baseID: baseID)
+        guard !forms.isEmpty else { return nil }
+        return PokemonForm.roll(rng.next(), among: forms, collected: state.collectedLineForms(baseID: baseID))
+    }
+
+    /// Warms the localized names the hatch, evolution and graduation messages of this line show.
+    private func loadFormNames(baseID: Int, form: PokemonForm?) async {
+        await loadFormNames(PokemonForm.formSpecies(baseID: baseID).compactMap {
+            PokemonForm.nameResource(speciesID: $0, form: form)
+        })
+    }
+
+    /// The raised Pokémon's form names, for its title and its evolution and graduation messages.
+    func loadActiveFormNames() async {
+        guard let active = state.active else { return }
+        await loadFormNames(baseID: active.baseID, form: active.form)
+    }
+
+    func loadFormNames(_ resources: [PokemonNameResource]) async {
+        for resource in Set(resources) {
+            _ = await PokemonNameDisplayStore.shared.load(resource, provider: PokemonNameClient.shared)
+        }
+    }
+
+    func formDisplayName(_ name: String, speciesID: Int, form: PokemonForm?) -> String {
+        PokemonForm.displayName(name, speciesID: speciesID, form: form, language: state.language)
     }
 
     func hatch(baseID: Int) async {
         guard !isHatching else { return }
+        let generation = activeGeneration
         isHatching = true
         defer { isHatching = false }
-        await hatchCore(baseID: baseID)
+        await hatchCore(baseID: baseID, generation: generation)
     }
 
     // MARK: 메타몽 위장/리빌
@@ -935,15 +1731,26 @@ final class CompanionStore {
         rarity == .common && totalForms >= 2 && roll % PokemonOdds.dittoDisguiseDenominator == 0
     }
 
-    /// 이로치 부화 판정(순수) — 미리 뽑은 roll 값 % 분모(부적 보유 48, 없으면 64)==0. (부수효과 없이 xctest)
+    /// 이로치 부화 분모 — 부적 보유 48, 없으면 64. 판정과 알림 문구가 같은 값을 쓰도록 여기가 단일 소스다.
+    nonisolated static func shinyDenominator(charmOwned: Bool) -> UInt64 {
+        charmOwned ? ShinyCharm.shinyDenominator : PokemonOdds.shinyDenominator
+    }
+
+    /// 지금 부화하면 적용될 이로치 분모.
+    var shinyDenominator: UInt64 { Self.shinyDenominator(charmOwned: ownsShinyCharm) }
+
+    /// 이로치 부화 판정(순수) — 미리 뽑은 roll 값 % 분모==0. (부수효과 없이 xctest)
     nonisolated static func rollsShiny(roll: UInt64, charmOwned: Bool) -> Bool {
-        roll % (charmOwned ? ShinyCharm.shinyDenominator : PokemonOdds.shinyDenominator) == 0
+        roll % shinyDenominator(charmOwned: charmOwned) == 0
     }
 
     /// 실제 부화 로직 — isHatching 락은 호출자(hatch / hatchIfNeeded)가 소유·해제한다.
-    private func hatchCore(baseID: Int) async {
-        let generation = activeGeneration
-        guard let line = try? await provider.line(baseSpeciesID: baseID) else {
+    private func hatchCore(baseID: Int, generation: Int, form pendingForm: PokemonForm? = nil) async {
+        let line: EvoLine
+        do {
+            line = try await provider.line(baseSpeciesID: baseID)
+        } catch {
+            markHatchRetryDelayedIfReady(generation: generation)
             AppLog.write("hatch: line fetch failed for base \(baseID) — egg kept, retry next tick")
             return
         }
@@ -961,16 +1768,27 @@ final class CompanionStore {
         if let tier = state.eggTier, line.rarity.sortRank < tier.sortRank {
             AppLog.write("hatch: rolled \(line.rarity) below guaranteed \(tier) — discarded, re-roll next tick")
             state.pendingHatchID = nil
+            state.pendingForm = nil
             prefetchedLineID = nil
+            markHatchRetryDelayedIfReady(generation: generation)
             save()
             return
         }
+        state.pendingHatchID = nil
+        state.pendingForm = nil
+        // A later egg can roll the same species with another form and must warm its own sprite.
+        prefetchedLineID = nil
         currentLine = line
+        isHatchRetryDelayed = false
         // 부화 임계 초과분은 부화체 성장에 이월(낭비 없음).
-        let overflow = max(0, state.eggUsage - PokemonBalance.eggHatchThreshold)
+        let overflow = max(0, state.eggUsage - eggHatchThreshold)
         state.eggUsage = 0
         state.eggTier = nil   // 보증은 이 부화로 소비된다(다음 알은 다시 무보증)
-        // 개체 롤 — shiny(1/64)·성격(25종)은 부화 순간 확정, 진화해도 유지.
+        let prayers = state.eggPrayers   // 부화체에 옮기고 알 쪽은 비운다
+        state.resetEggPrayers()
+        // 개체 롤 — shiny(1/64, 부적 1/48)·성격(25종)은 부화 순간 확정, 진화해도 유지.
+        // 알림 문구는 이 판정과 같은 분모를 보여준다.
+        let shinyOdds = shinyDenominator
         let isShiny = Self.rollsShiny(roll: rng.next(), charmOwned: ownsShinyCharm)
         let nature = PokemonNature.allCases[Int(rng.next() % UInt64(PokemonNature.allCases.count))]
         // 메타몽 위장 롤 — common·≥2형태에 한해 1/128. .app 게이트(&& 단락 → 비앱에선 rng 미소비로
@@ -981,16 +1799,28 @@ final class CompanionStore {
             dittoDisguise = line.baseID
         }
         let evolutionPlan = makeEvolutionPlan(from: line.tree, baseID: line.baseID)
+        var profile = PokemonProfile.generate(seed: rng.next())
+        if let details = pokemonDetailsByID[line.baseID] { profile.enrich(with: details) }
+        let hasGrowthBoost = state.hasCollectedFinal(forBaseID: line.baseID)
+        let form = pendingForm ?? rollLineForm(baseID: line.baseID)
         // 위장 중엔 이로치를 숨긴다 — 부화 알림·연출도 일반체로(정체는 리빌 때 공개).
         let showShiny = isShiny && dittoDisguise == nil
         activeGeneration += 1
-        state.active = MonState(baseID: line.baseID, pathIDs: [line.baseID], plannedPathIDs: evolutionPlan,
+        state.active = MonState(id: profile.instanceID, baseID: line.baseID, pathIDs: [line.baseID], plannedPathIDs: evolutionPlan,
                                 stageIndex: 0, usedAtStage: 0, rarity: line.rarity, totalForms: evolutionPlan.count,
-                                isShiny: isShiny, nature: nature, dittoDisguise: dittoDisguise)
-        AppLog.write("hatch: base=\(line.baseID) rarity=\(line.rarity) shiny=\(isShiny) forms=\(evolutionPlan.count) ditto=\(dittoDisguise != nil)")
-        let name = line.localizedName(line.baseID, state.language)
-        notifyCompanionEvent(showShiny ? l.notifShinyHatchTitle : l.notifHatchTitle,
-                             showShiny ? l.notifShinyHatchBody(name) : l.notifHatchBody(name))
+                                isShiny: isShiny, nature: nature, profile: profile, hasGrowthBoost: hasGrowthBoost,
+                                dittoDisguise: dittoDisguise, form: form, prayers: prayers)
+        AppLog.write("hatch: base=\(line.baseID) rarity=\(line.rarity) shiny=\(isShiny) forms=\(evolutionPlan.count) boost=\(hasGrowthBoost) ditto=\(dittoDisguise != nil)")
+        let name = formDisplayName(line.localizedName(line.baseID, state.language),
+                                   speciesID: line.baseID, form: form)
+        let hatchBody: String
+        if let prayers, prayers.count > 0 {
+            hatchBody = l.notifPrayerHatchBody(name, prayers: prayers.count, shiny: showShiny,
+                                               rarity: line.rarity)
+        } else {
+            hatchBody = showShiny ? l.notifShinyHatchBody(name, odds: shinyOdds) : l.notifHatchBody(name)
+        }
+        notifyCompanionEvent(showShiny ? l.notifShinyHatchTitle : l.notifHatchTitle, hatchBody)
         justEvolvedTo = nil        // 새 부화는 "성장" 문구(진화 아님) — 직전 진화명이 남아 표시되지 않게
         displayState = .levelUp
         eventUntil = clock().addingTimeInterval(4)
@@ -999,6 +1829,7 @@ final class CompanionStore {
         // 마지막 이벤트를 hatch 로 유지한다. 이월로 즉시 졸업한 극단 케이스면 생략(이미 도감행).
         if state.active != nil { fireCelebration(.hatch(shiny: showShiny)) }
         save()
+        if detailProvider != nil { Task { await self.loadPokemonDetails(speciesID: line.baseID) } }
     }
 
     /// 위장 → 리빌: 진화 못 하는 메타몽이 "첫 진화 임계"에서 진화 대신 정체를 드러내는 순간.
@@ -1006,7 +1837,7 @@ final class CompanionStore {
     private func revealDitto() async {
         guard let a = state.active, a.dittoDisguise != nil, !a.dittoRevealed, !isRevealingDitto else { return }
         let generation = activeGeneration
-        let firstEvoThr = PokemonBalance.phaseThreshold(rarity: a.rarity, totalForms: a.totalForms, stageIndex: 0)
+        let firstEvoThr = stageThreshold(for: a)
         guard a.usedAtStage >= firstEvoThr else { return }   // 임계 미달 방어
         isRevealingDitto = true
         defer { isRevealingDitto = false }
@@ -1015,11 +1846,12 @@ final class CompanionStore {
         }
         guard activeGeneration == generation,
               var m = state.active, m.dittoDisguise != nil, !m.dittoRevealed else { return }
-        let latestFirstEvoThr = PokemonBalance.phaseThreshold(rarity: m.rarity, totalForms: m.totalForms, stageIndex: 0)
+        let latestFirstEvoThr = stageThreshold(for: m)
         guard m.usedAtStage >= latestFirstEvoThr else { return }
         let disguiseName = currentLine?.localizedName(m.baseID, state.language) ?? "#\(m.baseID)"
         let carryOver = max(0, m.usedAtStage - latestFirstEvoThr)   // 위장체 첫 진화 초과분 → 메타몽 성장 이월
         // 메타몽으로 전환 — rarity/forms 는 로드한 라인에서, isShiny/nature/dittoDisguise 는 유지.
+        let previousRarity = m.rarity
         m.baseID = dittoLine.baseID
         let evolutionPlan = makeEvolutionPlan(from: dittoLine.tree, baseID: dittoLine.baseID)
         m.pathIDs = [dittoLine.baseID]
@@ -1029,6 +1861,13 @@ final class CompanionStore {
         m.totalForms = evolutionPlan.count
         m.usedAtStage = carryOver
         m.dittoRevealed = true
+        m.form = nil
+        // The hatch boost came from the disguise's line; from now on only a repeat Ditto earns it.
+        m.hasGrowthBoost = state.hasCollectedFinal(forBaseID: dittoLine.baseID)
+        m.profile?.rebaseForSpeciesIdentity(from: previousRarity, to: dittoLine.rarity)
+        if let details = pokemonDetailsByID[dittoLine.baseID] {
+            m.profile?.enrich(with: details)
+        }
         let shiny = m.isShiny
         state.active = m
         state.reconcileRepresentativeSelection()   // 위장 종만 근거였던 선택은 리빌과 함께 제거
@@ -1041,6 +1880,10 @@ final class CompanionStore {
                              shiny ? l.notifShinyDittoRevealBody(disguiseName) : l.notifDittoRevealBody(disguiseName))
         save()
         applyUsage(0)   // 이월분으로 메타몽 졸업 재평가(rare 3B라 보통 즉시 졸업 아님)
+        isRevealingDitto = false   // Details are enrichment, not part of the reveal transaction.
+        if detailProvider != nil {
+            await loadPokemonDetails(speciesID: PokemonOdds.dittoSpeciesID)
+        }
     }
 
     private func loadCurrentLine() async {
@@ -1058,6 +1901,14 @@ final class CompanionStore {
             currentLine = line
             save()   // 마이그레이션 선택을 사용량 재평가 전에 영속화해 재시작마다 다시 롤리지 않는다.
             applyUsage(0)   // 라인 미로딩 동안 적립된 사용량이 임계를 넘었으면 지금 진화 판정
+            // Path normalization can change currentID without entering the regular evolution branch.
+            isHatching = false   // Do not hold the line-load lock across detail HTTP requests.
+            // After a relaunch only the popover loads form names; evolution and graduation
+            // notifications need them before it is opened.
+            if AppEnv.isBundledApp { await loadActiveFormNames() }
+            if let speciesID = state.active?.currentID, detailProvider != nil {
+                await loadPokemonDetails(speciesID: speciesID)
+            }
         }
     }
 
@@ -1079,8 +1930,7 @@ final class CompanionStore {
                 return nil
             }
             let weights = index.map { e in
-                state.collectedFinals.contains(where: { $0.hasPrefix("\(e.id):") })
-                    ? max(1, e.captureRate / 2) : max(1, e.captureRate)
+                CollectionWeight.adjusted(e.captureRate, isCollected: state.hasCollectedFinal(forBaseID: e.id))
             }
             let total = weights.reduce(0, +)
             var r = Int(rng.next() % UInt64(total))
@@ -1121,10 +1971,36 @@ final class CompanionStore {
         return nil
     }
 
-    private func computeState(burnTier: BurnTier, limitWarning: Bool, hasUsageData: Bool, today: Int) -> CompanionStateKind {
+    /// Today's total at the previous refresh, and when a rise in it was last seen. The enrichment scan's
+    /// `lastUsage` lags a refresh behind, so without this the companion would keep its back turned for a
+    /// while after usage resumed. Not persisted: after a launch there is nothing to compare with.
+    private var lastSeenToday: (date: String, total: Int)?
+    private var lastObservedUsage: Date?
+
+    /// `timeSinceLastUsage`, capped by how long ago this store itself saw today's total rise.
+    /// A new day or a first sighting only sets the baseline — it is not usage, so a midnight rollover
+    /// neither un-sulks nor sulks by itself. nil stays nil: unknown is never idle.
+    private func effectiveIdle(timeSinceLastUsage: TimeInterval?, todayDate: String, todayTokens: Int,
+                               hasCurrentProviderData: Bool) -> TimeInterval? {
+        if hasCurrentProviderData {
+            if let seen = lastSeenToday, seen.date == todayDate, todayTokens > seen.total {
+                lastObservedUsage = clock()
+            }
+            lastSeenToday = (todayDate, todayTokens)
+        }
+        guard let reported = timeSinceLastUsage else { return nil }
+        guard let observed = lastObservedUsage else { return reported }
+        return min(reported, max(0, clock().timeIntervalSince(observed)))
+    }
+
+    private func computeState(burnTier: BurnTier, limitWarning: Bool, hasUsageData: Bool, today: Int,
+                              timeSinceLastUsage: TimeInterval? = nil) -> CompanionStateKind {
         if state.active == nil { return .egg }
         if justGraduated != nil || (eventUntil != nil && clock() < eventUntil!) { return .levelUp }
         if limitWarning { return .tired }
+        if hasUsageData, let idle = timeSinceLastUsage, idle >= PokemonBalance.sulkAfterIdle {
+            return .sulk
+        }
         if !hasUsageData || today == 0 { return .sleep }
         switch burnTier {
         case .idle: return .idle
@@ -1189,12 +2065,17 @@ final class CompanionStore {
         justGraduated = nil
         eventUntil = nil
         celebration = nil
+        isHatchRetryDelayed = false
         // 이전 개체 기준의 1회성 피드백(사탕 +XP·민트 성격)도 비운다 — 안 비우면 불러온 직후 남의
         // 개체에 대한 "+XP" 가 새 개체 위에 떠오른다.
         candyFeedbackAmount = 0
         mintFeedbackNature = nil
         displayState = state.active != nil ? .idle : .egg
+        migratePokemonProfilesIfNeeded()
+        seedDexCompletionsIfNeeded()
+        save()
         if state.active != nil { Task { await loadCurrentLine() } }
+        if detailProvider != nil { Task { await preparePokemonProfiles() } }
         AppLog.write("save imported from \(envelope.sourceDevice): dex=\(state.dex.count) lifetime=\(state.usedSinceInstall)")
     }
 
@@ -1226,16 +2107,226 @@ final class CompanionStore {
         }
     }
 
+    // MARK: 스냅샷 (로컬 자동 백업 & 복원)
+
+    func refreshSnapshots() {
+        availableSnapshots = SaveSnapshotManager.listSnapshots(for: fileURL)
+    }
+
+    @discardableResult
+    func createManualSnapshot(now: Date? = nil) throws -> SaveSnapshot {
+        let timestamp = now ?? clock()
+        let snapshot = try SaveSnapshotManager.createSnapshot(
+            state: state,
+            for: fileURL,
+            date: timestamp,
+            appVersion: SaveSnapshotManager.defaultAppVersion,
+            deviceName: SaveSnapshotManager.defaultDeviceName
+        )
+        lastAutoSnapshotDate = timestamp
+        refreshSnapshots()
+        return snapshot
+    }
+
+    private var automaticSnapshotInterval: TimeInterval {
+        SaveSnapshotManager.minAutoSnapshotInterval
+    }
+
+    func autoSnapshotIfNeeded(now: Date? = nil) {
+        let timestamp = now ?? clock()
+        let newest = availableSnapshots.first
+
+        guard newest == nil ||
+              timestamp.timeIntervalSince(newest!.date) >= automaticSnapshotInterval
+        else {
+            return
+        }
+
+        guard state.usedSinceInstall > 0 || !state.dex.isEmpty || state.active != nil else { return }
+
+        _ = try? createManualSnapshot(now: timestamp)
+    }
+
+    func restoreSnapshot(
+        _ snapshot: SaveSnapshot,
+        todayTokensByProvider: [String: Int] = [:],
+        todayDate: String = "",
+        hasUsageData: Bool = false
+    ) throws {
+        // Read and validate the selected snapshot before taking the safety snapshot: at the retention
+        // limit, that extra file prunes the oldest one, which may be the snapshot being restored.
+        // A snapshot that no longer decodes also fails here, before anything is written or pruned.
+        let envelope = try SaveSnapshotManager.loadEnvelope(from: snapshot.fileURL)
+        _ = try? createManualSnapshot()
+        try applySave(envelope,
+                      todayTokensByProvider: todayTokensByProvider,
+                      todayDate: todayDate,
+                      hasUsageData: hasUsageData)
+        refreshSnapshots()
+        AppLog.write("snapshot restored: \(snapshot.id)")
+    }
+
+    // MARK: Pokémon combat profiles / details
+
+    /// Exact current/final individuals for a Pokédex species. Earlier evolution stages remain
+    /// species reference pages; the same evolved individual is not duplicated as a second creature.
+    func pokemonIndividuals(speciesID: Int, form: PokemonForm? = nil) -> [DexEntry] {
+        let form = PokemonForm.resolved(speciesID: speciesID, form: form)
+        return dexEntriesSorted.filter {
+            $0.finalID == speciesID && $0.profile != nil
+                && PokemonForm.resolved(speciesID: speciesID, form: $0.form) == form
+        }
+    }
+
+    /// Loads immutable PokéAPI metadata and persists any deferred profile fields exactly once.
+    func loadPokemonDetails(speciesID: Int) async {
+        if let details = pokemonDetailsByID[speciesID] {
+            enrichProfiles(for: speciesID, with: details)
+            return
+        }
+        guard let detailProvider, !loadingPokemonDetailIDs.contains(speciesID) else { return }
+        loadingPokemonDetailIDs.insert(speciesID)
+        failedPokemonDetailIDs.remove(speciesID)
+        defer { loadingPokemonDetailIDs.remove(speciesID) }
+        do {
+            let details = try await detailProvider.pokemonDetails(speciesID: speciesID)
+            pokemonDetailsByID[speciesID] = details
+            enrichProfiles(for: speciesID, with: details)
+        } catch {
+            failedPokemonDetailIDs.insert(speciesID)
+            AppLog.write("pokemon details fetch failed id=\(speciesID): \(error)")
+        }
+    }
+
+    /// Startup/background warmup for the only profile needed before a detail page is opened.
+    func preparePokemonProfiles() async {
+        guard let speciesID = state.active?.currentID else { return }
+        await loadPokemonDetails(speciesID: speciesID)
+    }
+
+    private func enrichProfiles(for speciesID: Int, with details: PokemonDetails) {
+        var changed = false
+        if var active = state.active, active.currentID == speciesID, var profile = active.profile {
+            let before = profile
+            profile.enrich(with: details)
+            if profile != before {
+                active.profile = profile
+                state.active = active
+                changed = true
+            }
+        }
+        for index in state.dex.indices where state.dex[index].finalID == speciesID {
+            guard var profile = state.dex[index].profile else { continue }
+            let before = profile
+            profile.enrich(with: details)
+            if profile != before {
+                state.dex[index].profile = profile
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
+    /// Additive migration for pre-profile saves. It never needs network and therefore cannot block launch.
+    /// Deferred fields (gender/ability/moves) are filled after the cached/detail fetch succeeds.
+    private func migratePokemonProfilesIfNeeded() {
+        var changed = false
+        if var active = state.active, active.profile == nil {
+            let key = "active:\(active.baseID):\(active.pathIDs.map(String.init).joined(separator: ",")):\(state.lastDate)"
+            active.profile = PokemonProfile.generate(seed: PokemonProfileMigration.seed(key), instanceID: active.id)
+            state.active = active
+            changed = true
+        }
+        for index in state.dex.indices {
+            let entry = state.dex[index]
+            if entry.profile == nil {
+                let graduated = !entry.isReleased
+                // Released entries only persisted their reached `chainOrder`, not the originally
+                // planned form count. Treating that count as `totalForms` is the best recoverable
+                // estimate, but it is an upper bound when release happened before the planned final.
+                let growth = graduated
+                    ? PokemonBalance.graduationTotal(entry.rarity)
+                    : Self.reconstructedGrowthTokens(
+                        rarity: entry.rarity, totalForms: max(1, entry.chainOrder.count),
+                        completedStages: max(0, entry.chainOrder.count - 1), currentStageUsage: 0)
+                var profile = PokemonProfile.generate(
+                    seed: PokemonProfileMigration.seed("dex:\(entry.id):\(entry.finalID)"),
+                    growthTokens: growth,
+                    instanceID: entry.id)
+                profile.applyGrowth(0, rarity: entry.rarity)
+                state.dex[index].profile = profile
+                changed = true
+            }
+        }
+        let before = state.active?.profile
+        reconcileActiveProfileGrowth()
+        if !changed {
+            if before != state.active?.profile { save() }
+            return
+        }
+
+        // One recoverable snapshot before the first format expansion. Never overwrite it.
+        let backup = fileURL.deletingLastPathComponent()
+            .appendingPathComponent("companion-state.pre-profiles-v1.json")
+        if FileManager.default.fileExists(atPath: fileURL.path),
+           !FileManager.default.fileExists(atPath: backup.path) {
+            try? FileManager.default.copyItem(at: fileURL, to: backup)
+        }
+        save()
+        AppLog.write("pokemon profile migration complete — previous state kept as \(backup.lastPathComponent)")
+    }
+
+    /// Completed phases retain their earned credit. Only the current raw phase is repriced
+    /// by difficulty/repeat boost; its profile high-water mark prevents level loss.
+    private func reconcileActiveProfileGrowth() {
+        guard var active = state.active, var profile = active.profile else { return }
+        let completed = Self.reconstructedGrowthTokens(
+            rarity: active.rarity, totalForms: active.totalForms,
+            completedStages: active.stageIndex, currentStageUsage: 0)
+        let standardPhase = PokemonBalance.phaseThreshold(
+            rarity: active.rarity, totalForms: active.totalForms, stageIndex: active.stageIndex)
+        let fraction = min(1, max(0, Double(active.usedAtStage) / Double(max(1, stageThreshold(for: active)))))
+        let candidate = min(PokemonBalance.graduationTotal(active.rarity),
+                            completed + Int((Double(standardPhase) * fraction).rounded(.down)))
+        profile.advanceGrowth(to: candidate, rarity: active.rarity)
+        if let details = pokemonDetailsByID[active.currentID] { profile.enrich(with: details) }
+        active.profile = profile
+        state.active = active
+    }
+
+    static func reconstructedGrowthTokens(rarity: Rarity, totalForms: Int,
+                                          completedStages: Int, currentStageUsage: Int) -> Int {
+        let forms = max(1, totalForms)
+        let completed = min(max(0, completedStages), forms)
+        let completedGrowth = (0..<completed).reduce(0) { total, stage in
+            total + PokemonBalance.phaseThreshold(rarity: rarity, totalForms: forms, stageIndex: stage)
+        }
+        return min(SaveTransfer.maxTokenValue,
+                   completedGrowth + min(SaveTransfer.maxTokenValue, max(0, currentStageUsage)))
+    }
+
     // MARK: 영속
     private func load() {
         guard let data = try? Data(contentsOf: fileURL) else { return }   // 파일 없음 = 신규 설치
         guard let s = try? JSONDecoder().decode(CompanionState.self, from: data) else {
-            // 디코드 실패(전면 손상/미래 스키마) → fresh 로 시작하되, 다음 save() 가 원본을 덮어써 영구
-            // 유실되기 전에 .corrupt 로 보존해 수동 복구 여지를 남긴다(도감 per-entry 격리로 못 살린 경우 대비).
+            // 디코드 실패(전면 손상/미래 스키마) → 원본을 .corrupt 로 백업 후 유효한 스냅샷으로 복구 시도.
             let backup = fileURL.appendingPathExtension("corrupt")
             try? FileManager.default.removeItem(at: backup)
-            try? FileManager.default.moveItem(at: fileURL, to: backup)
-            AppLog.write("companion state decode failed — original backed up to \(backup.lastPathComponent), starting fresh")
+            do {
+                try FileManager.default.moveItem(at: fileURL, to: backup)
+                AppLog.write("companion state decode failed — original backed up to \(backup.lastPathComponent)")
+            } catch {
+                AppLog.write("failed to move corrupt state file to \(backup.lastPathComponent): \(error)")
+            }
+
+            if let recovered = SaveSnapshotManager.loadLatestValidSnapshot(for: fileURL) {
+                state = SaveTransfer.sanitized(recovered)
+                AppLog.write("automatically recovered companion state from snapshot")
+                save()
+            } else {
+                state = CompanionState()
+                AppLog.write("no snapshot available, starting fresh")
+            }
             return
         }
         // 불러오기 경계와 같은 정규화를 디스크에서 읽을 때도 건다. 불러오기만 막으면 **이미 저장된**
@@ -1245,6 +2336,7 @@ final class CompanionStore {
     }
     private func save() {
         refreshRepresentativeSubject()
+        checkDexCompletions()   // 보유 성장분이 영속되는 매 지점에서 세대 완성 알림을 한 번만 띄운다
         guard let data = try? JSONEncoder().encode(state) else { return }
         try? data.write(to: fileURL, options: .atomic)   // 부분 쓰기 손상 방지(펫 상태)
     }

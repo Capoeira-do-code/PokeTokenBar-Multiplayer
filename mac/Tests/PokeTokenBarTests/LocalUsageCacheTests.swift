@@ -76,6 +76,13 @@ final class LocalUsageCacheTests: XCTestCase {
         """
     }
 
+    private func piLine(id: String, output: Int, ts: String = "2026-07-02T01:00:00.000Z") -> String {
+        let milliseconds = (ISO8601Parser.date(from: ts)?.timeIntervalSince1970 ?? 0) * 1_000
+        return """
+        {"type":"message","id":"\(id)","parentId":null,"timestamp":"\(ts)","message":{"role":"assistant","provider":"test","model":"model","timestamp":\(milliseconds),"usage":{"input":10,"output":\(output),"cacheRead":20,"cacheWrite":0,"reasoning":1,"totalTokens":\(30 + output)}}}
+        """
+    }
+
     private func codexStateLine(ts: String, cumulativeInput: Int, cumulativeOutput: Int,
                                 lastInput: Int, lastOutput: Int) -> String {
         """
@@ -120,13 +127,56 @@ final class LocalUsageCacheTests: XCTestCase {
         return url
     }
 
+    // MARK: User file isolation (regression)
+
+    /// A cache on the default path must neither read nor write the user's real usage-cache.json.
+    ///
+    /// Every test that touches `LocalUsageCache` injects a `fileURL`, but that only covers that test:
+    /// `LocalUsageProvider` uses `.shared`, so any `refresh()` that runs the real providers during
+    /// `swift test` (a store built with default providers, a detached Task outliving its test) reaches
+    /// the default path. Measured: one full suite run rewrote the real file. So the guard is the store's
+    /// own gate, not "tests inject a path".
+    func testDefaultPathCacheNeitherReadsNorWritesUserFile() async throws {
+        _ = try writeFile("a.jsonl", lines: [claudeLine(id: "1", output: 42)])
+        let cache = LocalUsageCache(claudeRoot: root)   // no fileURL: the default (user) path
+
+        XCTAssertFalse(cache.persistsToDisk, "swift test is not an app bundle, so the default path stays inert")
+
+        // Sample the mtime before the *first* scan: a second call returns early (dirty == false) before
+        // the save throttle, so sampling after it would pass even with the write gate removed.
+        let userFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PokeTokenBar/usage-cache.json")
+        func userFileMtime() -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: userFile.path))?[.modificationDate] as? Date
+        }
+        let before = userFileMtime()
+
+        // The gate only stops IO: parsing and totals still work.
+        let entries = await cache.claudeEntries(modifiedSince: Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.output, 42, "only the fixture root counts, not the user's real cache")
+
+        let blobs = await cache.cachedBlobCount
+        XCTAssertEqual(blobs, 1, "with the read gate open, the user's real blobs would show up here")
+        XCTAssertEqual(before, userFileMtime(), "the user's usage-cache.json was rewritten")
+    }
+
+    /// The opposite direction: an injected path must still persist, or every persistence test is void.
+    func testInjectedPathCacheStillPersists() async throws {
+        _ = try writeFile("a.jsonl", lines: [claudeLine(id: "1", output: 7)])
+        let cache = LocalUsageCache(claudeRoot: root, fileURL: cacheFile)
+        XCTAssertTrue(cache.persistsToDisk)
+        _ = await cache.claudeEntries(modifiedSince: Date(timeIntervalSince1970: 0))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheFile.path), "the injected path stays live")
+    }
+
     private func makeCache(now: @escaping @Sendable () -> Date = Date.init,
                            probes: ProbeCounter? = nil,
                            probe: (@Sendable (URL) throws -> String?)? = nil,
-                           codexRoots: [URL]? = nil) -> LocalUsageCache {
+                           codexRoots: [URL]? = nil, piRoots: [URL]? = nil) -> LocalUsageCache {
         LocalUsageCache(claudeRoot: root,
                         codexRoot: codexRoots == nil ? root : nil,
-                        codexRoots: codexRoots,
+                        codexRoots: codexRoots, piRoots: piRoots,
                         fileURL: cacheFile, now: now,
                         codexProbe: { url in
                             probes?.bump()
@@ -231,6 +281,86 @@ final class LocalUsageCacheTests: XCTestCase {
                       mtime: Date().addingTimeInterval(10))
         let second = await cache.claudeEntries(modifiedSince: since)
         XCTAssertEqual(second.map(\.output), [999])
+    }
+
+    // MARK: Incremental (append-only) Claude parsing
+
+    private func writeRaw(_ name: String, _ text: String, mtime: Date) throws {
+        let url = root.appendingPathComponent(name)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
+    }
+
+    /// The active session log is appended to constantly and can be hundreds of MB. When a
+    /// cached file has only grown, just the new tail is parsed. Proven the same way as the
+    /// unchanged-file test: the already-parsed prefix is rewritten in place at the same length
+    /// and must NOT be picked up, while the appended line must be.
+    func testAppendedFileParsesOnlyTheNewTail() async throws {
+        let t0 = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+        try writeRaw("a.jsonl", claudeLine(id: "1", output: 111) + "\n", mtime: t0)
+        let cache = makeCache()
+        let first = await cache.claudeEntries(modifiedSince: since)
+        XCTAssertEqual(first.map(\.output), [111])
+
+        try writeRaw("a.jsonl",
+                     claudeLine(id: "1", output: 222) + "\n" + claudeLine(id: "2", output: 333) + "\n",
+                     mtime: t0.addingTimeInterval(10))
+        let second = await cache.claudeEntries(modifiedSince: since)
+        XCTAssertEqual(Set(second.map(\.output)), [111, 333],
+                       "prefix must come from the cache (111, not 222); only the tail is parsed")
+    }
+
+    /// A shrunk file is not append-only growth: it is re-read from the start.
+    func testTruncatedFileIsReparsedFromStart() async throws {
+        let t0 = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+        try writeRaw("a.jsonl",
+                     claudeLine(id: "1", output: 111) + "\n" + claudeLine(id: "2", output: 222) + "\n",
+                     mtime: t0)
+        let cache = makeCache()
+        _ = await cache.claudeEntries(modifiedSince: since)
+
+        try writeRaw("a.jsonl", claudeLine(id: "3", output: 333) + "\n", mtime: t0.addingTimeInterval(10))
+        let second = await cache.claudeEntries(modifiedSince: since)
+        XCTAssertEqual(second.map(\.output), [333])
+    }
+
+    /// A record still being written (no trailing newline) is parsed if complete, but the offset
+    /// stops before it so the next refresh re-reads it once it is finished.
+    func testHalfWrittenTrailingLineIsRetriedOnNextRefresh() async throws {
+        let t0 = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+        let full = claudeLine(id: "2", output: 222)
+        let partial = String(full.prefix(full.count / 2))
+        try writeRaw("a.jsonl", claudeLine(id: "1", output: 111) + "\n" + partial, mtime: t0)
+        let cache = makeCache()
+        let first = await cache.claudeEntries(modifiedSince: since)
+        XCTAssertEqual(first.map(\.output), [111], "a truncated JSON line is not an entry")
+
+        try writeRaw("a.jsonl", claudeLine(id: "1", output: 111) + "\n" + full + "\n",
+                     mtime: t0.addingTimeInterval(10))
+        let second = await cache.claudeEntries(modifiedSince: since)
+        XCTAssertEqual(Set(second.map(\.output)), [111, 222])
+    }
+
+    /// Cache files written before `offset` existed still load; those blobs fall back to a full
+    /// parse the first time their file changes.
+    func testBlobWithoutOffsetStillDecodes() async throws {
+        let t0 = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+        try writeRaw("a.jsonl", claudeLine(id: "1", output: 111) + "\n", mtime: t0)
+        let cache = makeCache()
+        _ = await cache.claudeEntries(modifiedSince: since)   // first save is never debounced
+
+        // Strip the offset from every Claude blob on disk, as an older release would have written.
+        let raw = try Data(contentsOf: cacheFile)
+        let decompressed = (try? (raw as NSData).decompressed(using: .zlib) as Data) ?? raw
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: decompressed) as? [String: Any])
+        var claude = try XCTUnwrap(json["claude"] as? [String: [String: Any]])
+        for (k, var blob) in claude { blob.removeValue(forKey: "offset"); claude[k] = blob }
+        json["claude"] = claude
+        try JSONSerialization.data(withJSONObject: json).write(to: cacheFile, options: .atomic)
+
+        let reloaded = makeCache()
+        let entries = await reloaded.claudeEntries(modifiedSince: since)
+        XCTAssertEqual(entries.map(\.output), [111])
     }
 
     func testCodexCacheDropsForkedReplayBurst() async throws {
@@ -774,6 +904,22 @@ final class LocalUsageCacheTests: XCTestCase {
         XCTAssertEqual(TokenFormatter.percent(88.35), "88.3%")
     }
 
+    /// Branching on the raw value and then rounding prints a value the branch said was below the
+    /// cutoff: "80.0%" instead of "80%", "$100.0" instead of "$100", "$10000" instead of "$10.0K".
+    /// Cursor's `usedPercent` is fractional and remaining mode prints `100 − x`, so these reach
+    /// the menu bar and the popover.
+    func testFormatterRoundingBoundaries() {
+        XCTAssertEqual(TokenFormatter.percent(79.96), "80%")
+        XCTAssertEqual(TokenFormatter.percent(99.97), "100%")
+        XCTAssertEqual(TokenFormatter.percent(0.04), "0%")
+        XCTAssertEqual(TokenFormatter.percent(79.94), "79.9%")
+        XCTAssertEqual(TokenFormatter.costCompact(99.96), "$100")
+        XCTAssertEqual(TokenFormatter.costCompact(99.94), "$99.9")
+        XCTAssertEqual(TokenFormatter.costCompact(9_999.6), "$10.0K")
+        XCTAssertEqual(TokenFormatter.costCompact(9_999.4), "$9999")
+        XCTAssertEqual(TokenFormatter.costCompact(100), "$100")
+    }
+
     /// 날짜 유틸 — 주/월 경계와 monthKey (집계 윈도우 계산의 기반).
     func testDateHelpers() {
         var c = Calendar.current
@@ -844,5 +990,80 @@ final class LocalUsageCacheTests: XCTestCase {
             entries: fixed, periodKey: "w",
             fromDay: fmt.string(from: weekStart), toDay: fmt.string(from: now))
         XCTAssertGreaterThan(week.totalTokens, 0, "이번 주 합계에 반영돼야 한다")
+    }
+
+    func testPiCacheInvalidatesGrowingFilesAndDedupsAcrossRoots() async throws {
+        let second = root.deletingLastPathComponent().appendingPathComponent("pi-second")
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        let shared = piLine(id: "shared", output: 10)
+        try writeFile("pi-a.jsonl", lines: [shared, piLine(id: "a", output: 20)])
+        try [shared, piLine(id: "b", output: 30)].joined(separator: "\n")
+            .write(to: second.appendingPathComponent("pi-b.jsonl"), atomically: true, encoding: .utf8)
+
+        let cache = makeCache(piRoots: [root, second])
+        let first = await cache.piEntries(modifiedSince: since)
+        XCTAssertEqual(Set(first.map(\.id)), ["shared", "a", "b"])
+
+        try writeFile("pi-a.jsonl", lines: [
+            shared, piLine(id: "a", output: 20), piLine(id: "grown", output: 40),
+        ])
+        let grown = await cache.piEntries(modifiedSince: since)
+        XCTAssertEqual(Set(grown.map(\.id)), ["shared", "a", "b", "grown"])
+    }
+
+    func testPiCacheRoundTripsAcrossInstances() async throws {
+        let mtime = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3_600)
+        try writeFile("pi.jsonl", lines: [piLine(id: "turn", output: 11)], mtime: mtime)
+        let first = await makeCache(piRoots: [root]).piEntries(modifiedSince: since)
+        XCTAssertEqual(first.map(\.output), [11])
+
+        // Same signature, different same-width payload: a new actor must use the persisted blob.
+        try writeFile("pi.jsonl", lines: [piLine(id: "turn", output: 22)], mtime: mtime)
+        let second = await makeCache(piRoots: [root]).piEntries(modifiedSince: since)
+        XCTAssertEqual(second.map(\.output), [11])
+    }
+
+    func testPiReadFailureKeepsOldBlobAndRetriesNextRefresh() async throws {
+        let file = try writeFile("pi.jsonl", lines: [piLine(id: "turn", output: 10)])
+        let cache = makeCache(piRoots: [root])
+        let initial = await cache.piEntries(modifiedSince: since)
+        XCTAssertEqual(initial.map(\.output), [10])
+
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        let duringFailure = await cache.piEntries(modifiedSince: since)
+        XCTAssertEqual(duringFailure.map(\.output), [10],
+                       "transient read failure should retain the previous blob")
+
+        try FileManager.default.removeItem(at: file)
+        try writeFile("pi.jsonl", lines: [piLine(id: "turn", output: 20)])
+        let restored = await cache.piEntries(modifiedSince: since)
+        XCTAssertEqual(restored.map(\.output), [20],
+                       "failed signature must not be cached; the restored file should be retried")
+    }
+
+    func testPiCacheInvalidatesOutdatedOrMissingParserVersion() async throws {
+        try writeFile("pi.jsonl", lines: [piLine(id: "turn", output: 10)])
+        _ = await makeCache(piRoots: [root]).piEntries(modifiedSince: since)
+
+        let raw = try Data(contentsOf: cacheFile)
+        let plain = (try? (raw as NSData).decompressed(using: .zlib) as Data) ?? raw
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: plain) as? [String: Any])
+        var pi = try XCTUnwrap(snapshot["pi"] as? [String: Any])
+        for (path, value) in pi {
+            var blob = try XCTUnwrap(value as? [String: Any])
+            var entries = try XCTUnwrap(blob["entries"] as? [[String: Any]])
+            entries[0]["output"] = 999
+            blob["entries"] = entries
+            pi[path] = blob
+        }
+        snapshot["pi"] = pi
+        snapshot["piParserVersion"] = 1 // v1 added reasoning to output; v2 must reparse this blob.
+        let changed = try JSONSerialization.data(withJSONObject: snapshot)
+        let compressed = try (changed as NSData).compressed(using: .zlib) as Data
+        try compressed.write(to: cacheFile, options: .atomic)
+
+        let entries = await makeCache(piRoots: [root]).piEntries(modifiedSince: since)
+        XCTAssertEqual(entries.map(\.output), [10], "v1 Pi blobs must be invalidated and reparsed")
     }
 }

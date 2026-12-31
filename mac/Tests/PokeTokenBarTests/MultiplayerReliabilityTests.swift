@@ -16,6 +16,42 @@ final class MultiplayerReliabilityTests: XCTestCase {
         return directory.appendingPathComponent("companion-state.json")
     }
 
+    func testLocalTradeProjectionPreservesIndividualDetailsButDoesNotOfferReleasedPokemon() throws {
+        var local = CompanionState()
+        local.active = MonState(baseID: 201, pathIDs: [201], stageIndex: 0, usedAtStage: 17,
+                                rarity: .common, totalForms: 1, profile: .generate(seed: 9),
+                                hasGrowthBoost: true, form: PokemonForm("b"), prayers: .init(count: 2))
+        local.dex = [
+            DexEntry(baseID: 201, finalID: 201, chainOrder: [201], rarity: .common,
+                     caughtAt: nil, profile: .generate(seed: 10), form: PokemonForm("a")),
+            DexEntry(baseID: 7, finalID: 7, chainOrder: [7], rarity: .common,
+                     caughtAt: nil, releasedAt: Date())
+        ]
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(local))
+        let save = SaveConverter.fromMac(stateObject: try XCTUnwrap(json as? [String: Any]),
+                                         identity: .fresh(platform: .macOS), appVersion: "test",
+                                         sourceDevice: "test", exportedAtMs: 1).save
+        XCTAssertEqual(save.payload.collection.count, 2)
+        XCTAssertTrue(save.payload.dex.contains { $0.speciesID == 7 })
+        let decoded = try PortableTransfer.decode(save.encoded(), current: local,
+                                                  appVersion: "test", deviceName: "test")
+        var state = decoded.envelope.state
+        state.retainLocalDetails(from: local)
+        XCTAssertEqual(state.active?.profile, local.active?.profile)
+        XCTAssertEqual(state.active?.form, PokemonForm("b"))
+        XCTAssertEqual(state.active?.prayers?.count, 2)
+        XCTAssertTrue(state.active?.hasGrowthBoost == true)
+        XCTAssertEqual(state.dex.first?.profile, local.dex.first?.profile)
+        XCTAssertEqual(state.dex.first?.form, PokemonForm("a"))
+        XCTAssertEqual(state.dex.last?.releasedAt, local.dex.last?.releasedAt)
+
+        var incoming = decoded.envelope.state
+        incoming.active?.id = UUID().uuidString
+        incoming.retainLocalDetails(from: local)
+        XCTAssertNil(incoming.active?.profile)
+        XCTAssertNil(incoming.active?.prayers)
+    }
+
     func testTradeBalanceSurvivesNativeProjectionAndRestartWithoutChangingUsage() throws {
         let path = try tempURL()
         var save = portable()

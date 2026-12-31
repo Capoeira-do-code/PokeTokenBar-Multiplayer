@@ -1,5 +1,7 @@
 # PokeTokenBar for Windows and Linux
 
+Multiplayer edition by [Capoeira do code](https://github.com/Capoeira-do-code). [Getting started](../docs/inicio.md) · [Screenshots and installation](../README.md) · [Settings → Credits](../docs/screenshots/desktop-credits.png)
+
 The shared Python desktop client tracks usage from local Claude Code and
 Codex sessions. It builds on
 [NMHK-134711's Windows client](https://github.com/NMHK-134711/PokeTokenBar-for-Windows)

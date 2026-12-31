@@ -61,9 +61,23 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertEqual(ModelPricing.cost(model: "claude-opus-4-8", input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0), 5.0, accuracy: 1e-6)
         XCTAssertEqual(ModelPricing.cost(model: "claude-opus-4-8", input: 0, output: 1_000_000, cacheWrite: 0, cacheRead: 0), 25.0, accuracy: 1e-6)
         XCTAssertEqual(ModelPricing.cost(model: "claude-haiku-4-5-20251001", input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0), 1.0, accuracy: 1e-6)
-        XCTAssertEqual(ModelPricing.cost(model: "claude-fable-5", input: 1_000_000, output: 1_000_000, cacheWrite: 1_000_000, cacheRead: 1_000_000), 0, accuracy: 1e-9)
-        // 미지 모델 → 패밀리 폴백
-        XCTAssertEqual(ModelPricing.cost(model: "claude-opus-4-99", input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0), 5.0, accuracy: 1e-6)
+        XCTAssertEqual(ModelPricing.cost(model: "claude-fable-5", input: 1_000_000, output: 1_000_000, cacheWrite: 1_000_000, cacheRead: 1_000_000), 73.5, accuracy: 1e-6)
+        // Fable 5.1 keeps Fable 5 base rates but cuts cache reads to $0.25/MTok (#277).
+        XCTAssertEqual(ModelPricing.rate(for: "claude-fable-5-1"), .perMillion(10, 50, 12.5, 0.25))
+        XCTAssertEqual(
+            ModelPricing.cost(model: "claude-fable-5-1", input: 0, output: 0, cacheWrite: 0, cacheRead: 1_000_000),
+            0.25, accuracy: 1e-6
+        )
+        // Unknown model names must not borrow family prices.
+        XCTAssertEqual(ModelPricing.cost(model: "claude-opus-4-99", input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0), 0, accuracy: 1e-6)
+        XCTAssertEqual(ModelPricing.cost(model: "claude-fable-6", input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0), 0, accuracy: 1e-6)
+        // The Claude 5 family is the current generation and must carry exact rows: this
+        // assertion previously pinned `claude-opus-5` to `.zero`, which locked the blank cost
+        // row in as intended behaviour (#303).
+        XCTAssertEqual(ModelPricing.rate(for: "claude-opus-5"), .perMillion(5, 25, 6.25, 0.5))
+        XCTAssertEqual(ModelPricing.rate(for: "claude-sonnet-5"), .perMillion(2, 10, 2.5, 0.2))
+        // An unverified future model remains unpriced.
+        XCTAssertEqual(ModelPricing.rate(for: "claude-opus-6"), .zero)
         XCTAssertEqual(ModelPricing.cost(model: "totally-unknown", input: 1_000_000, output: 0, cacheWrite: 0, cacheRead: 0), 0, accuracy: 1e-9)
     }
 
@@ -443,8 +457,10 @@ final class LocalUsageReaderTests: XCTestCase {
                 ts: "2026-07-29T01:00:01.000Z",
                 cumulativeInput: 100, cumulativeOutput: 10,
                 lastInput: 100, lastOutput: 10),
-            // 실제 fork fixture의 post-replay 이벤트와 같은 모양: cumulative는 그대로지만
-            // last.total_tokens만 비영(앱 회계 필드는 모두 0)인 상태는 동일 snapshot이 아니다.
+            // Real fork post-replay shape (Fixtures/CodexFork/child.jsonl L11): cumulative
+            // unchanged, last components all 0, only last.total_tokens set. Keep the event for
+            // fingerprint uniqueness, but do NOT count those tokens — they are not in Codex's
+            // cumulative growth (#278 must not inflate this into 6_742).
             codexStateLine(
                 ts: "2026-07-29T01:00:02.000Z",
                 cumulativeInput: 100, cumulativeOutput: 10,
@@ -454,6 +470,55 @@ final class LocalUsageReaderTests: XCTestCase {
         let entries = LocalUsageReader.codexEntries(modifiedSince: .distantPast, root: dir)
 
         XCTAssertEqual(entries.map(\.total), [110, 0])
+    }
+
+    /// #278: some Codex turns leave every last_* component at 0 while `total_tokens` is set.
+    /// When that total is the whole session total, it is real usage and must not silently vanish.
+    func testCodexTotalOnlyLastUsageCountsWhenItMatchesSessionTotal() {
+        let dir = tempDir()
+        // cumulative.total == last.total with every component field at 0 (reporter #278 shape).
+        let line = #"{"type":"event_msg","timestamp":"2026-09-04T01:29:58.417Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":51293},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":51293}}}}"#
+        write([
+            codexSessionMeta(id: "solo", ts: "2026-09-04T01:29:58.000Z"),
+            line,
+        ], to: dir)
+
+        let entries = LocalUsageReader.codexEntries(modifiedSince: .distantPast, root: dir)
+
+        XCTAssertEqual(entries.map(\.total), [51_293])
+        XCTAssertEqual(entries.first?.input, 51_293)
+        XCTAssertEqual(entries.first?.output, 0)
+        XCTAssertEqual(entries.first?.cacheRead, 0)
+    }
+
+    /// #278: events that omit `total_token_usage` entirely still expose `last.total_tokens`.
+    func testCodexTotalOnlyLastUsageCountsWhenCumulativeIsAbsent() {
+        let dir = tempDir()
+        let line = #"{"type":"event_msg","timestamp":"2026-09-04T01:29:58.417Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":51293}}}}"#
+        write([
+            codexSessionMeta(id: "solo", ts: "2026-09-04T01:29:58.000Z"),
+            line,
+        ], to: dir)
+
+        let entries = LocalUsageReader.codexEntries(modifiedSince: .distantPast, root: dir)
+
+        XCTAssertEqual(entries.map(\.total), [51_293])
+    }
+
+    /// #278: mid-session turn whose last breakdown is empty but cumulative.total advanced.
+    func testCodexTotalOnlyLastUsageCountsWhenCumulativeGrew() {
+        let dir = tempDir()
+        let first = #"{"type":"event_msg","timestamp":"2026-09-04T01:00:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":1100},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":1100}}}}"#
+        let second = #"{"type":"event_msg","timestamp":"2026-09-04T01:01:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":6100},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":5000}}}}"#
+        write([
+            codexSessionMeta(id: "grow", ts: "2026-09-04T00:59:00.000Z"),
+            first,
+            second,
+        ], to: dir)
+
+        let entries = LocalUsageReader.codexEntries(modifiedSince: .distantPast, root: dir)
+
+        XCTAssertEqual(entries.map(\.total), [1_100, 5_000])
     }
 
     func testCodexSessionChangeResetsSameStateComparison() {
@@ -1009,6 +1074,28 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(p.totalTokens, 600_000)
     }
 
+    /// Claude writes parser-valid `<synthetic>` assistant rows with every usage field set to zero.
+    /// They are metadata, not evidence that the provider is active, so they must not create the
+    /// active-block carrier snapshot that makes a zero-usage Claude Code tab appear.
+    func testActiveBlockIgnoresZeroTokenSyntheticEntries() {
+        let now = Date()
+        let synthetic = LocalUsageReader.Entry(
+            id: "synthetic", date: now.addingTimeInterval(-120),
+            localDay: LocalUsageReader.localDayFormatter().string(from: now),
+            model: "<synthetic>", input: 0, output: 0, cacheWrite: 0, cacheRead: 0)
+
+        XCTAssertNil(LocalUsageReader.activeBlock(entries: [synthetic], now: now))
+
+        let actual = LocalUsageReader.Entry(
+            id: "actual", date: now.addingTimeInterval(-60),
+            localDay: LocalUsageReader.localDayFormatter().string(from: now),
+            model: "claude-opus", input: 10, output: 5, cacheWrite: 0, cacheRead: 0)
+        let block = LocalUsageReader.activeBlock(entries: [synthetic, actual], now: now)
+        XCTAssertEqual(block?.totalTokens, 15)
+        XCTAssertEqual(block?.id, "block-\(Int(actual.date.timeIntervalSince1970))",
+                       "zero-token metadata must not move the active block start earlier")
+    }
+
     // MARK: enrichment 스캔 하한 (월초 경계 흡수)
 
     /// 스캔 하한은 블록(now-5h)·이번 주(weekStart)·이번 달(monthStart) 세 윈도우 시작을 모두 덮어야
@@ -1029,12 +1116,21 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertLessThanOrEqual(scan, LocalUsageReader.startOfMonth(now))
         XCTAssertLessThanOrEqual(scan, LocalUsageReader.startOfWeek(now))
         XCTAssertLessThanOrEqual(scan, now.addingTimeInterval(-LocalUsageReader.blockWindow))
+        XCTAssertLessThanOrEqual(scan, now.addingTimeInterval(-LocalUsageReader.recentUseWindow),
+                                 "the recent-use window (#336) must not be clipped by the mtime filter")
+        XCTAssertLessThanOrEqual(scan, LocalUsageReader.startOfRollingWindow(from: now),
+                                 "the 21-day rolling daily trend window must not be clipped by the mtime filter")
         XCTAssertLessThan(scan, LocalUsageReader.startOfMonth(now),
                           "월초엔 weekStart 가 더 이르므로 하한이 monthStart 보다 앞서야 한다")
 
-        // 월 중순: monthStart 가 가장 이르므로 하한 == monthStart (경계 밖 과다 스캔 없음).
+        // 월말(25일 이후): startOfMonth(25일 이상 전)가 21일 롤링 시작보다 앞서므로 하한 == monthStart.
+        let late = cal.date(from: DateComponents(year: 2026, month: 7, day: 28, hour: 12))!
+        XCTAssertEqual(LocalUsageReader.enrichmentScanStart(now: late), LocalUsageReader.startOfMonth(late))
+
+        // 월 중순(20일): 21일 롤링 창의 첫 날짜(6/30 자정)가 전달 말이므로 startOfMonth(7/1 자정)보다 앞선다.
         let mid = cal.date(from: DateComponents(year: 2026, month: 7, day: 20, hour: 12))!
-        XCTAssertEqual(LocalUsageReader.enrichmentScanStart(now: mid), LocalUsageReader.startOfMonth(mid))
+        XCTAssertEqual(LocalUsageReader.enrichmentScanStart(now: mid),
+                       LocalUsageReader.startOfRollingWindow(from: mid))
     }
     // MARK: 파싱 경계 클램프 (딥리뷰 후속 — 크래시 부류)
 
@@ -1133,6 +1229,46 @@ final class LocalUsageReaderTests: XCTestCase {
         ], to: dir, name: "rollout-child.jsonl", sub: "child")
         let entries = LocalUsageReader.codexEntries(modifiedSince: .distantPast, root: dir)
         XCTAssertEqual(entries.map(\.total).sorted(), [110, 220], "부모 replay 는 대조로 잘리고 자기 턴만 남는다")
+    }
+
+    func testDayDifferenceCalculatesCalendarDaysCorrectly() {
+        XCTAssertEqual(LocalUsageReader.dayDifference(from: "2026-10-01", to: "2026-10-04"), 3)
+        XCTAssertEqual(LocalUsageReader.dayDifference(from: "2026-10-04", to: "2026-10-01"), -3)
+        XCTAssertEqual(LocalUsageReader.dayDifference(from: "2026-10-01", to: "2026-10-01"), 0)
+        XCTAssertEqual(LocalUsageReader.dayDifference(from: "2026-09-25", to: "2026-10-02"), 7)
+        XCTAssertNil(LocalUsageReader.dayDifference(from: "invalid", to: "2026-10-01"))
+    }
+
+    func testRollingDailySeriesReturnsExactWindowCountAndFillsMissingDaysWithZero() {
+        let fmt = LocalUsageReader.localDayFormatter()
+        let now = fmt.date(from: "2026-10-15")!
+        let entries = [
+            LocalUsageReader.Entry(id: "e1", date: fmt.date(from: "2026-10-14")!, localDay: "2026-10-14",
+                                   model: "test", input: 100, output: 50, cacheWrite: 0, cacheRead: 0),
+            LocalUsageReader.Entry(id: "e2", date: fmt.date(from: "2026-10-15")!, localDay: "2026-10-15",
+                                   model: "test", input: 200, output: 80, cacheWrite: 0, cacheRead: 0),
+            LocalUsageReader.Entry(id: "e0", date: fmt.date(from: "2026-09-01")!, localDay: "2026-09-01",
+                                   model: "test", input: 500, output: 50, cacheWrite: 0, cacheRead: 0),
+        ]
+
+        let series7 = LocalUsageReader.rollingDailySeries(entries: entries, days: 7, now: now)
+        XCTAssertEqual(series7.count, 7)
+        XCTAssertEqual(series7.first?.date, "2026-10-09")
+        XCTAssertEqual(series7.last?.date, "2026-10-15")
+        XCTAssertEqual(series7.last?.totalTokens, 280)
+        XCTAssertEqual(series7[5].date, "2026-10-14")
+        XCTAssertEqual(series7[5].totalTokens, 150)
+        XCTAssertEqual(series7[0].totalTokens, 0, "Missing days in window are explicitly 0")
+
+        let series14 = LocalUsageReader.rollingDailySeries(entries: entries, days: 14, now: now)
+        XCTAssertEqual(series14.count, 14)
+        XCTAssertEqual(series14.first?.date, "2026-10-02")
+        XCTAssertEqual(series14.last?.date, "2026-10-15")
+
+        let series21 = LocalUsageReader.rollingDailySeries(entries: entries, days: 21, now: now)
+        XCTAssertEqual(series21.count, 21)
+        XCTAssertEqual(series21.first?.date, "2026-09-25")
+        XCTAssertEqual(series21.last?.date, "2026-10-15")
     }
 
 }

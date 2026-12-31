@@ -114,6 +114,27 @@ def test_navigation_raises_exactly_one_panel_and_marks_one_destination(window):
     assert window.sync_devices.get_children()
 
 
+def test_credits_link_the_edition_and_both_original_projects(window, monkeypatch):
+    visit = Mock()
+    monkeypatch.setattr("poketokenbar.ui.webbrowser.open", visit)
+    window.geometry("535x435")
+    window._select_tab(6)
+    window.settings_credits_button.invoke()
+    window.update()
+    assert window.settings_credits.winfo_ismapped()
+    assert not window.settings_sync.winfo_ismapped()
+    assert not window.settings_general.winfo_ismapped()
+    visit.assert_not_called()
+    for button in window.credit_links:
+        assert button.winfo_ismapped()
+        button.invoke()
+    assert [call.args[0] for call in visit.call_args_list] == [
+        "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer",
+        "https://github.com/chattymin/PokeTokenBar",
+        "https://github.com/NMHK-134711/PokeTokenBar-for-Windows",
+    ]
+
+
 def test_scope_navigation_keeps_buttons_and_updates_the_budget_context(window):
     snap = window.app.snapshot
     snap.providers = [("claude", "Claude Code"), ("codex", "Codex")]

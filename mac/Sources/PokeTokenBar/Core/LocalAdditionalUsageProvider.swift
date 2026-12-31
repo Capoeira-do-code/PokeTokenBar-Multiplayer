@@ -1,12 +1,14 @@
 import Foundation
 import SQLite3
 
-private enum LocalAdditionalSource: String, Sendable {
+enum LocalAdditionalSource: String, Sendable {
     case opencode
     case hermes
     case cursor
     case copilot
+    case devin
     case kiro
+    case aside
 }
 
 /// OpenCode usage from its local SQLite database and legacy message files.
@@ -21,7 +23,7 @@ struct LocalOpenCodeProvider: UsageProvider {
 
     func fetchEnrichment() async -> ProviderEnrichment {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .opencode)
-        return enrichment(entries: entries)
+        return .local(entries: entries)
     }
 }
 
@@ -37,15 +39,15 @@ struct LocalHermesProvider: UsageProvider {
 
     func fetchEnrichment() async -> ProviderEnrichment {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .hermes)
-        return enrichment(entries: entries)
+        return .local(entries: entries)
     }
 }
 
-/// Cursor IDE usage from its local SQLite chat database (cursorDiskKV table).
+/// Cursor usage from the dashboard API when signed in, with local SQLite as fallback.
+/// Missing model prices remain unavailable, independently of subscription terms.
 struct LocalCursorProvider: UsageProvider {
     let id = "cursor"
     let displayName = "Cursor"
-    let reportsCost = false
 
     func fetchDaily() async throws -> DailyUsage? {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .cursor)
@@ -54,7 +56,7 @@ struct LocalCursorProvider: UsageProvider {
 
     func fetchEnrichment() async -> ProviderEnrichment {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .cursor)
-        return enrichment(entries: entries)
+        return .local(entries: entries)
     }
 }
 
@@ -62,8 +64,7 @@ struct LocalCursorProvider: UsageProvider {
 struct LocalCopilotProvider: UsageProvider {
     let id = "copilot"
     let displayName = "Copilot"
-    /// Copilot bills subscription premium requests, not per-token dollars — tokens only.
-    let reportsCost = false
+    // Request credits are not dollars; only recoverable model usage can be estimated.
 
     func fetchDaily() async throws -> DailyUsage? {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .copilot)
@@ -72,27 +73,44 @@ struct LocalCopilotProvider: UsageProvider {
 
     func fetchEnrichment() async -> ProviderEnrichment {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .copilot)
-        return enrichment(entries: entries)
+        return .local(entries: entries)
     }
 }
 
-/// Kiro CLI usage estimated from its local conversation-history database.
+/// Devin CLI usage from its local session database.
+struct LocalDevinProvider: UsageProvider {
+    let id = "devin"
+    let displayName = "Devin"
+    var cache: LocalAdditionalUsageCache = .shared
+
+    func fetchDaily() async throws -> DailyUsage? {
+        let entries = await cache.entries(for: .devin)
+        return LocalUsageReader.daily(entries: entries, localDay: LocalUsageReader.todayKey())
+    }
+
+    func fetchEnrichment() async -> ProviderEnrichment {
+        let entries = await cache.entries(for: .devin)
+        return .local(entries: entries)
+    }
+}
+
+/// Kiro CLI usage estimated from local conversation history.
 ///
-/// Kiro's `RequestMetadata` (verified against `aws/amazon-q-developer-cli`, the upstream
-/// kiro-cli forks) never persists a token count. Tokens here are a bytes/4 estimate built
-/// from the stored conversation text — see `kiroTurnEntries` for why the ready-made
-/// `user_prompt_length` field can't be used as-is. There is no real dollar figure to
-/// report on top of an estimate (`reportsCost = false`, same reasoning as Copilot).
+/// Two on-disk generations coexist. Pre-2.20 writes
+/// `~/Library/Application Support/kiro-cli/data.sqlite3`. 2.20+ / `kiro-cli --v3`
+/// write JSONL under `~/.kiro/sessions` (`cli/*.jsonl`, or
+/// `<workspace>/<session>/messages.jsonl`). Neither store persists a real token
+/// count — tokens here are a bytes/4 estimate of resent conversation text.
+/// `usage_summary` credits are not dollars; cost remains unavailable.
 ///
-/// Kiro also *deletes* turns from its database on `/clear` or compaction (unlike every other
-/// local source here, whose on-disk logs only grow), so this provider merges each scan with
-/// previously-seen entries — see the `.kiro` case in `LocalAdditionalUsageCache`. A cleared
-/// conversation's already-counted tokens stay counted for the rest of the app's process
-/// lifetime, but are lost like any other in-memory cache on the next app restart.
+/// Kiro also *deletes* turns from its SQLite store on `/clear` or compaction (unlike every
+/// other local source here, whose on-disk logs only grow), so this provider merges each
+/// scan with previously-seen entries — see the `.kiro` case in `LocalAdditionalUsageCache`.
+/// A cleared conversation's already-counted tokens stay counted for the rest of the app's
+/// process lifetime, but are lost like any other in-memory cache on the next app restart.
 struct LocalKiroProvider: UsageProvider {
     let id = "kiro"
     let displayName = "Kiro"
-    let reportsCost = false
 
     func fetchDaily() async throws -> DailyUsage? {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .kiro)
@@ -101,31 +119,53 @@ struct LocalKiroProvider: UsageProvider {
 
     func fetchEnrichment() async -> ProviderEnrichment {
         let entries = await LocalAdditionalUsageCache.shared.entries(for: .kiro)
-        return enrichment(entries: entries)
+        return .local(entries: entries)
     }
 }
 
-private func enrichment(entries: [LocalUsageReader.Entry]) -> ProviderEnrichment {
-    let now = Date()
-    let monthStart = LocalUsageReader.startOfMonth(now)
-    let weekStart = LocalUsageReader.startOfWeek(now)
-    let formatter = LocalUsageReader.localDayFormatter()
-    var result = ProviderEnrichment()
-    result.activeBlock = LocalUsageReader.activeBlock(entries: entries, now: now)
-    result.blocksOK = true
-    result.weekTotal = LocalUsageReader.period(
-        entries: entries, periodKey: formatter.string(from: weekStart),
-        fromDay: formatter.string(from: weekStart), toDay: formatter.string(from: now))
-    result.monthTotal = LocalUsageReader.period(
-        entries: entries, periodKey: LocalUsageReader.monthKey(now),
-        fromDay: formatter.string(from: monthStart), toDay: formatter.string(from: now))
-    result.periodsOK = true
-    return result
+/// Aside usage from the per-user `state.db` under `~/.aside/u`. Turn aggregates are
+/// mutable and sessions can be deleted (`ON DELETE CASCADE` drops their turns), so this
+/// provider merges each scan with previously-seen entries — see the `.aside` case in
+/// `LocalAdditionalUsageCache` and the reader's failure mapping in `LocalAsideUsageReader`.
+/// `includeModels` stays off: `sessions.model` is the session's *current* model, not a
+/// per-turn record, so a per-model breakdown would relabel earlier turns on every refill.
+struct LocalAsideProvider: UsageProvider {
+    let id = "aside"
+    let displayName = "Aside"
+    /// Injected by tests (`LocalAdditionalUsageCache(asideRootsOverride:clock:)`); production uses the shared cache.
+    var cache: LocalAdditionalUsageCache = .shared
+
+    func fetchDaily() async throws -> DailyUsage? {
+        let entries = await cache.entries(for: .aside)
+        return LocalUsageReader.daily(entries: entries, localDay: LocalUsageReader.todayKey())
+    }
+
+    func fetchEnrichment() async -> ProviderEnrichment {
+        let entries = await cache.entries(for: .aside)
+        return .local(entries: entries)
+    }
 }
 
 /// Shares a single native read between a provider's daily and enrichment calls.
-private actor LocalAdditionalUsageCache {
+actor LocalAdditionalUsageCache {
     static let shared = LocalAdditionalUsageCache()
+
+    /// Test seams: fixed Aside/Devin scan roots (production reads Settings inside the reader; the
+    /// other sources still read their own roots) and a clock so a test can step past the
+    /// 30 s entry without sleeping.
+    private let asideRootsOverride: [URL]?
+    private let devinRootsOverride: [URL]?
+    private let clock: @Sendable () -> Date
+
+    init(
+        asideRootsOverride: [URL]? = nil,
+        devinRootsOverride: [URL]? = nil,
+        clock: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.asideRootsOverride = asideRootsOverride
+        self.devinRootsOverride = devinRootsOverride
+        self.clock = clock
+    }
 
     private struct Cached: Sendable {
         let loadedAt: Date
@@ -148,9 +188,17 @@ private actor LocalAdditionalUsageCache {
 
     private var cached: [LocalAdditionalSource: Cached] = [:]
     private var inFlight: [LocalAdditionalSource: Task<ScanResult, Never>] = [:]
+    /// Bumped by `invalidate()` so a scan that started on old roots cannot republish.
+    private var epoch = 0
+
+    func invalidate() {
+        epoch += 1
+        cached = [:]
+        inFlight = [:]
+    }
 
     func entries(for source: LocalAdditionalSource) async -> [LocalUsageReader.Entry] {
-        let now = Date()
+        let now = clock()
         let monthKey = LocalUsageReader.monthKey(now)
         let previous = cached[source].flatMap { $0.monthKey == monthKey ? $0 : nil }
         if let value = previous,
@@ -183,6 +231,9 @@ private actor LocalAdditionalUsageCache {
             // only the rows written since the last scan.
             since = periodStart
             afterRowIDByPath = previous?.highWaterByPath ?? [:]
+        case .devin:
+            since = periodStart
+            afterRowIDByPath = previous?.highWaterByPath ?? [:]
         case .hermes:
             since = periodStart
             afterRowIDByPath = [:]
@@ -196,11 +247,20 @@ private actor LocalAdditionalUsageCache {
             // silently drop out of today's total.
             since = periodStart
             afterRowIDByPath = [:]
+        case .aside:
+            // Aside's `session_turns.token_usage` is rewritten in place while a turn runs
+            // and deleting a session cascades to its turns, so like Kiro every scan
+            // re-derives entries and merges with `existing` below. A recreated state.db is
+            // told apart by the inode inside the reader's entry ids, so no watermark is kept.
+            since = periodStart
+            afterRowIDByPath = [:]
         }
         let existing = previous?.entries ?? []
         let knownKiro = previous?.kiroSignatures ?? [:]
+        let asideRoots = asideRootsOverride
+        let devinRoots = devinRootsOverride
         let task = Task.detached(priority: .utility) {
-            () -> ScanResult in
+            () async -> ScanResult in
             switch source {
             case .opencode:
                 let loaded = LocalAdditionalUsageReader.openCodeEntries(modifiedSince: since)
@@ -213,16 +273,28 @@ private actor LocalAdditionalUsageCache {
                 return ScanResult(
                     entries: LocalUsageReader.dedupKeepMax(existing + loaded.entries),
                     kiroSignatures: loaded.signatures)
+            case .aside:
+                let loaded = LocalAsideUsageReader.entries(modifiedSince: since, roots: asideRoots)
+                return ScanResult(entries: LocalUsageReader.dedupKeepMax(existing + loaded))
             case .cursor:
-                let loaded = LocalAdditionalUsageReader.cursorEntries(
+                let loaded = await LocalAdditionalUsageReader.cursorEntriesAsync(
                     modifiedSince: since, afterRowIDByPath: afterRowIDByPath)
                 // DB rewrite / VACUUM can drop max(rowid) below the watermark — discard
                 // the stale in-memory set and take the full rescan result.
                 if loaded.didReset {
                     return ScanResult(entries: loaded.entries, highWaterByPath: loaded.highWaterByPath)
                 }
+                // A successful dashboard response is authoritative even when it is empty.
+                // Do not retain stale API rows or merge local bubble estimates.
+                if loaded.isAuthoritative {
+                    return ScanResult(
+                        entries: loaded.entries, highWaterByPath: loaded.highWaterByPath)
+                }
+                let localExisting = existing.filter {
+                    !LocalAdditionalUsageReader.isCursorDashboardEntry($0)
+                }
                 return ScanResult(
-                    entries: LocalUsageReader.dedupKeepMax(existing + loaded.entries),
+                    entries: LocalUsageReader.dedupKeepMax(localExisting + loaded.entries),
                     highWaterByPath: loaded.highWaterByPath)
             case .copilot:
                 let loaded = LocalAdditionalUsageReader.copilotEntries(
@@ -235,10 +307,25 @@ private actor LocalAdditionalUsageCache {
                 return ScanResult(
                     entries: LocalUsageReader.dedupKeepMax(existing + loaded.entries),
                     highWaterByPath: loaded.highWaterByPath)
+            case .devin:
+                let loaded = LocalAdditionalUsageReader.devinEntries(
+                    modifiedSince: since, afterRowIDByPath: afterRowIDByPath, roots: devinRoots)
+                // A recreated append-only store restarts ids, so cached entries with
+                // those ids belong to the old database and must not survive the rescan.
+                if loaded.didReset {
+                    return ScanResult(entries: loaded.entries, highWaterByPath: loaded.highWaterByPath)
+                }
+                return ScanResult(
+                    entries: LocalUsageReader.dedupKeepMax(existing + loaded.entries),
+                    highWaterByPath: loaded.highWaterByPath)
             }
         }
+        let startEpoch = epoch
         inFlight[source] = task
         let result = await task.value
+        if startEpoch != epoch {
+            return result.entries
+        }
         inFlight[source] = nil
         cached[source] = Cached(
             loadedAt: now, monthKey: monthKey, entries: result.entries,
@@ -253,16 +340,45 @@ private actor LocalAdditionalUsageCache {
 enum LocalAdditionalUsageReader {
     typealias Object = [String: Any]
 
+    /// Drop the 30s hit so a newly saved extra folder is scanned on the next refresh (#177).
+    static func invalidateScanCache() async {
+        await LocalAdditionalUsageCache.shared.invalidate()
+    }
+
     static var defaultOpenCodeRoots: [URL] {
         environmentPaths("OPENCODE_DATA_DIR")
             ?? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/opencode")]
+    }
+
+    static func openCodeRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let curated = environmentPaths("OPENCODE_DATA_DIR")
+            ?? [home.appendingPathComponent(".local/share/opencode")]
+        return CustomScanRoots.union(defaults: curated, extraRaw: customRootsValue)
+    }
+
+    static var defaultHermesRoots: [URL] {
+        environmentPaths("HERMES_HOME")
+            ?? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes")]
+    }
+
+    static func hermesRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let curated = environmentPaths("HERMES_HOME")
+            ?? [home.appendingPathComponent(".hermes")]
+        return CustomScanRoots.union(defaults: curated, extraRaw: customRootsValue)
     }
 
     static func openCodeEntries(
         modifiedSince: Date,
         roots: [URL]? = nil
     ) -> [LocalUsageReader.Entry] {
-        let sourceRoots = roots ?? defaultOpenCodeRoots
+        let sourceRoots = roots ?? openCodeRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "opencode"))
         var entries: [LocalUsageReader.Entry] = []
         for root in sourceRoots {
             if let database = preferredOpenCodeDatabase(in: root) {
@@ -283,8 +399,8 @@ enum LocalAdditionalUsageReader {
         modifiedSince: Date,
         roots: [URL]? = nil
     ) -> [LocalUsageReader.Entry] {
-        let sourceRoots = roots ?? environmentPaths("HERMES_HOME")
-            ?? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes")]
+        let sourceRoots = roots ?? hermesRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "hermes"))
         var seen = Set<String>()
         var entries: [LocalUsageReader.Entry] = []
         for root in sourceRoots {
@@ -318,6 +434,50 @@ enum LocalAdditionalUsageReader {
             cost: doubleValue(object["cost"]))
     }
 
+    // MARK: OpenCode credentials
+
+    /// The active API key OpenCode stores for `integrationID` (e.g. `opencode-go`).
+    /// OpenCode 2 keeps `/connect` keys in the `credential` table; older versions wrote `auth.json`,
+    /// which stays the fallback. Never logged.
+    static func openCodeAPIKey(integrationID: String, roots: [URL]? = nil) -> String? {
+        for root in roots ?? defaultOpenCodeRoots {
+            if let database = preferredOpenCodeDatabase(in: root) {
+                let values = query(
+                    database,
+                    sql: """
+                    SELECT value FROM credential
+                    WHERE integration_id = ?2 AND active = 1
+                    ORDER BY time_updated DESC
+                    """,
+                    bindText: integrationID) { statement in
+                        columnText(statement, 0)
+                    } ?? []
+                for value in values {
+                    if let key = apiKey(fromCredentialJSON: Data(value.utf8)) { return key }
+                }
+            }
+            if let data = try? Data(contentsOf: root.appendingPathComponent("auth.json")),
+               let object = (try? JSONSerialization.jsonObject(with: data)) as? Object,
+               let entry = object[integrationID] as? Object,
+               let key = apiKey(fromCredential: entry) {
+                return key
+            }
+        }
+        return nil
+    }
+
+    private static func apiKey(fromCredentialJSON data: Data) -> String? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? Object else { return nil }
+        return apiKey(fromCredential: object)
+    }
+
+    /// `{"type": "key", "key": "…"}` in the credential table, `"type": "api"` in `auth.json`.
+    /// OAuth credentials carry no API key.
+    private static func apiKey(fromCredential object: Object) -> String? {
+        guard let type = stringValue(object["type"]), type == "key" || type == "api" else { return nil }
+        return stringValue(object["key"])
+    }
+
     // MARK: OpenCode database
 
     private static func preferredOpenCodeDatabase(in root: URL) -> URL? {
@@ -340,6 +500,19 @@ enum LocalAdditionalUsageReader {
         modifiedSince: Date
     ) -> [LocalUsageReader.Entry] {
         let cutoff = Int64(modifiedSince.timeIntervalSince1970 * 1000)
+        // OpenCode V2 writes assistant usage to the event-sourced session_message
+        // projection. Its global time index keeps this query bounded to the active
+        // usage window; the older message table remains useful for V1 history.
+        var entries = query(
+            database,
+            sql: """
+            SELECT id, time_created, data FROM session_message
+            WHERE type = 'assistant' AND time_created >= ?1
+            """,
+            bindInt64: cutoff) { statement in
+                parseOpenCodeSessionMessageRow(statement)
+            } ?? []
+
         let recentSQL = "SELECT id, session_id, data FROM message WHERE time_created >= ?1"
         var rows = query(database, sql: recentSQL, bindInt64: cutoff) { statement in
             parseOpenCodeDatabaseRow(statement)
@@ -350,7 +523,8 @@ enum LocalAdditionalUsageReader {
                 parseOpenCodeDatabaseRow(statement)
             }
         }
-        return rows ?? []
+        entries += rows ?? []
+        return LocalUsageReader.dedupKeepMax(entries)
     }
 
     private static func parseOpenCodeDatabaseRow(_ statement: OpaquePointer) -> LocalUsageReader.Entry? {
@@ -358,6 +532,40 @@ enum LocalAdditionalUsageReader {
               let payload = columnText(statement, 2),
               let object = jsonObject(data: Data(payload.utf8)) else { return nil }
         return parseOpenCodeMessage(object, fallbackID: id)
+    }
+
+    private static func parseOpenCodeSessionMessageRow(_ statement: OpaquePointer) -> LocalUsageReader.Entry? {
+        guard let id = columnText(statement, 0),
+              let payload = columnText(statement, 2),
+              let object = jsonObject(data: Data(payload.utf8)) else { return nil }
+        return parseOpenCodeSessionMessage(
+            object,
+            fallbackID: id,
+            createdAt: sqlite3_column_double(statement, 1))
+    }
+
+    /// OpenCode V2 stores assistant messages separately from the V1 `message` projection.
+    /// Its model reference is nested and its token breakdown has no `total` field.
+    static func parseOpenCodeSessionMessage(
+        _ object: Object,
+        fallbackID: String,
+        createdAt: Any?
+    ) -> LocalUsageReader.Entry? {
+        guard let tokens = object["tokens"] as? Object,
+              let model = object["model"] as? Object,
+              let date = dateValue(createdAt),
+              let modelID = stringValue(model["id"]),
+              stringValue(model["providerID"]) != nil else { return nil }
+        let cache = tokens["cache"] as? Object
+        return makeEntry(
+            id: "opencode|\(fallbackID)",
+            date: date,
+            model: modelID,
+            input: intValue(tokens["input"]),
+            output: intValue(tokens["output"]) + intValue(tokens["reasoning"]),
+            cacheWrite: intValue(cache?["write"]),
+            cacheRead: intValue(cache?["read"]),
+            cost: doubleValue(object["cost"]))
     }
 
     // MARK: Hermes database
@@ -379,9 +587,9 @@ enum LocalAdditionalUsageReader {
                   let model = columnText(statement, 1)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !model.isEmpty,
                   let date = dateValue(sqlite3_column_double(statement, 3)) else { return nil }
-            let estimatedCost = sqlite3_column_double(statement, 10)
-            let actualCost = sqlite3_column_double(statement, 11)
-            return makeEntry(
+            let estimatedCost = sqlite3_column_type(statement, 10) == SQLITE_NULL ? nil : sqlite3_column_double(statement, 10)
+            let actualCost = sqlite3_column_type(statement, 11) == SQLITE_NULL ? nil : sqlite3_column_double(statement, 11)
+            var entry = makeEntry(
                 id: "hermes|\(id)",
                 date: date,
                 model: model,
@@ -389,7 +597,10 @@ enum LocalAdditionalUsageReader {
                 output: columnInt(statement, 6) + columnInt(statement, 9),
                 cacheWrite: columnInt(statement, 8),
                 cacheRead: columnInt(statement, 7),
-                cost: actualCost > 0 ? actualCost : estimatedCost)
+                cost: actualCost ?? estimatedCost)
+            entry?.costIsEstimate = actualCost == nil
+            entry?.costUnavailable = true // Session totals cannot reconstruct per-request pricing.
+            return entry
         } ?? []
     }
 
@@ -415,6 +626,8 @@ enum LocalAdditionalUsageReader {
         var highWaterByPath: [String: Int64]
         /// True when any DB was rescanned from scratch (watermark invalidated).
         var didReset: Bool
+        /// True when a remote source produced a complete result, including an empty one.
+        var isAuthoritative: Bool = false
 
         /// Convenience for single-database tests.
         var highWaterRowID: Int64 { highWaterByPath.values.max() ?? 0 }
@@ -568,14 +781,86 @@ enum LocalAdditionalUsageReader {
         ]
     }
 
+    static func cursorRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let curated = environmentPaths("CURSOR_DATA_DIR") ?? [
+            home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage"),
+            home.appendingPathComponent("Library/Application Support/Cursor Nightly/User/globalStorage"),
+        ]
+        return CustomScanRoots.union(defaults: curated, extraRaw: customRootsValue)
+    }
+
+    /// Cursor roots including the user's extra scan folders. The usage scan and the
+    /// `cursorAuth/accessToken` lookup must agree, or a custom root would report usage
+    /// while the dashboard API silently falls back to the local bubble scan.
+    static var configuredCursorRoots: [URL] {
+        cursorRoots(customRootsValue: CustomScanRoots.storedValue(for: "cursor"))
+    }
+
     static func cursorEntries(
         modifiedSince: Date,
         afterRowID: Int64 = 0,
         afterRowIDByPath: [String: Int64]? = nil,
         roots: [URL]? = nil
     ) -> CursorLoadResult {
-        scanIncrementalStores(
-            roots: roots ?? defaultCursorRoots,
+        cursorEntriesSync(
+            modifiedSince: modifiedSince,
+            afterRowID: afterRowID,
+            afterRowIDByPath: afterRowIDByPath,
+            roots: roots,
+            apiEntries: [])
+    }
+
+    static func cursorEntriesAsync(
+        modifiedSince: Date,
+        afterRowID: Int64 = 0,
+        afterRowIDByPath: [String: Int64]? = nil,
+        roots: [URL]? = nil
+    ) async -> CursorLoadResult {
+        let api = await CursorUsageAPI.fetchEntries(modifiedSince: modifiedSince)
+        return cursorEntriesSync(
+            modifiedSince: modifiedSince,
+            afterRowID: afterRowID,
+            afterRowIDByPath: afterRowIDByPath,
+            roots: roots,
+            apiEntries: api.entries,
+            apiIsAuthoritative: api.isAuthoritative)
+    }
+
+    /// Test hook for the dashboard/API path without network I/O.
+    static func cursorEntriesFromDashboard(
+        modifiedSince: Date,
+        dashboardEntries: [LocalUsageReader.Entry],
+        roots: [URL]? = nil
+    ) -> CursorLoadResult {
+        cursorEntriesSync(
+            modifiedSince: modifiedSince,
+            afterRowID: 0,
+            afterRowIDByPath: nil,
+            roots: roots,
+            apiEntries: dashboardEntries,
+            apiIsAuthoritative: true)
+    }
+
+    private static func cursorEntriesSync(
+        modifiedSince: Date,
+        afterRowID: Int64,
+        afterRowIDByPath: [String: Int64]?,
+        roots: [URL]?,
+        apiEntries: [LocalUsageReader.Entry],
+        apiIsAuthoritative: Bool = false
+    ) -> CursorLoadResult {
+        if apiIsAuthoritative {
+            return IncrementalStoreLoadResult(
+                entries: LocalUsageReader.dedupKeepMax(apiEntries),
+                highWaterByPath: [:],
+                didReset: false,
+                isAuthoritative: true)
+        }
+        return scanIncrementalStores(
+            roots: roots ?? configuredCursorRoots,
             modifiedSince: modifiedSince,
             afterRowID: afterRowID,
             afterRowIDByPath: afterRowIDByPath,
@@ -585,6 +870,79 @@ enum LocalAdditionalUsageReader {
             parse: { statement, _ in
                 parseCursorBubbleRow(statement, modifiedSince: modifiedSince)
             })
+    }
+
+    /// Cursor IDE auth values stored in `state.vscdb` ItemTable.
+    static func cursorAuthValue(_ key: String, roots: [URL]? = nil) -> String? {
+        for root in roots ?? configuredCursorRoots {
+            let database = root.appendingPathComponent("state.vscdb")
+            guard FileManager.default.fileExists(atPath: database.path) else { continue }
+            for attempt in 0 ..< 6 {
+                let rows = query(database, sql: """
+                    SELECT value FROM ItemTable WHERE key = '\(key)' LIMIT 1
+                    """) { statement -> String? in
+                    columnText(statement, 0)
+                }
+                if let value = rows?.first?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                    return value
+                }
+                if rows != nil { break }
+                Thread.sleep(forTimeInterval: 0.05 * Double(attempt + 1))
+            }
+        }
+        return nil
+    }
+
+    /// Cursor IDE login token stored in `state.vscdb` ItemTable.
+    static func cursorAuthAccessToken(roots: [URL]? = nil) -> String? {
+        cursorAuthValue("cursorAuth/accessToken", roots: roots)
+    }
+
+    /// Debug string for AppLog when session token lookup fails (no secret values).
+    static func cursorAuthDiagnostics(roots: [URL]? = nil) -> String {
+        var parts: [String] = []
+        for root in roots ?? configuredCursorRoots {
+            let database = root.appendingPathComponent("state.vscdb")
+            guard FileManager.default.fileExists(atPath: database.path) else {
+                parts.append("\(database.lastPathComponent): missing")
+                continue
+            }
+            let rows = query(database, sql: """
+                SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1
+                """) { statement -> String? in
+                columnText(statement, 0)
+            }
+            switch rows {
+            case .none:
+                parts.append("\(root.lastPathComponent): sqlite busy/error")
+            case .some(let values) where values.isEmpty:
+                parts.append("\(root.lastPathComponent): key absent (not logged in?)")
+            case .some(let values):
+                parts.append("\(root.lastPathComponent): ok (\(values[0].count) chars)")
+            }
+        }
+        return parts.isEmpty ? "no cursor data dirs" : parts.joined(separator: "; ")
+    }
+
+    /// Usage from Cursor's dashboard API (`cursor|api|` entry ids).
+    static func isCursorDashboardEntry(_ entry: LocalUsageReader.Entry) -> Bool {
+        entry.id.hasPrefix("cursor|api|")
+    }
+
+    static func makeUsageEntry(
+        id: String,
+        date: Date,
+        model: String,
+        input: Int = 0,
+        output: Int = 0,
+        cacheWrite: Int = 0,
+        cacheRead: Int = 0,
+        cost: Double? = nil
+    ) -> LocalUsageReader.Entry? {
+        makeEntry(
+            id: id, date: date, model: model,
+            input: input, output: output, cacheWrite: cacheWrite, cacheRead: cacheRead,
+            cost: cost)
     }
 
     /// cursorDiskKV: key TEXT UNIQUE, value BLOB. No time column — filter by
@@ -648,7 +1006,7 @@ enum LocalAdditionalUsageReader {
             date: date,
             model: model,
             input: input,
-            output: output)
+            output: output, costUnavailable: true)
     }
 
     private static let iso8601Lock = NSLock()
@@ -693,6 +1051,15 @@ enum LocalAdditionalUsageReader {
             ?? [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".copilot")]
     }
 
+    static func copilotRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let curated = environmentPaths("COPILOT_HOME")
+            ?? [home.appendingPathComponent(".copilot")]
+        return CustomScanRoots.union(defaults: curated, extraRaw: customRootsValue)
+    }
+
     /// Read Copilot CLI usage rows newer than `modifiedSince`.
     ///
     /// Every row in `assistant_usage_events` is one billed API call, including the ones a
@@ -708,7 +1075,7 @@ enum LocalAdditionalUsageReader {
         roots: [URL]? = nil
     ) -> CopilotLoadResult {
         scanIncrementalStores(
-            roots: roots ?? defaultCopilotRoots,
+            roots: roots ?? copilotRoots(customRootsValue: CustomScanRoots.storedValue(for: "copilot")),
             modifiedSince: modifiedSince,
             afterRowID: afterRowID,
             afterRowIDByPath: afterRowIDByPath,
@@ -795,32 +1162,111 @@ enum LocalAdditionalUsageReader {
         return parseISO8601(text)
     }
 
-    // MARK: Kiro CLI database
+    // MARK: Devin CLI database
+
+    static var defaultDevinRoots: [URL] { devinRoots() }
+
+    static func devinRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let curated = environmentPaths("XDG_DATA_HOME").map { roots in
+            roots.map { $0.appendingPathComponent("devin") }
+        } ?? [home.appendingPathComponent(".local/share/devin")]
+        return CustomScanRoots.union(defaults: curated, extraRaw: customRootsValue)
+    }
+
+    static func devinEntries(
+        modifiedSince: Date,
+        afterRowID: Int64 = 0,
+        afterRowIDByPath: [String: Int64]? = nil,
+        roots: [URL]? = nil
+    ) -> IncrementalStoreLoadResult {
+        scanIncrementalStores(
+            roots: roots ?? devinRoots(customRootsValue: CustomScanRoots.storedValue(for: "devin")),
+            modifiedSince: modifiedSince,
+            afterRowID: afterRowID,
+            afterRowIDByPath: afterRowIDByPath,
+            databaseURL: { root in
+                if root.pathExtension == "db" { return root }
+                return root.lastPathComponent == "cli"
+                    ? root.appendingPathComponent("sessions.db")
+                    : root.appendingPathComponent("cli/sessions.db")
+            },
+            maxRowIDSQL: "SELECT MAX(row_id) FROM message_nodes",
+            rowSQL: { effectiveAfter, since in
+                // This is a coarse SQL prefilter; the shared scanner applies the exact
+                // parsed-date window. Back off one day, as with Copilot, so the cutoff
+                // stays below the window before a later row advances the watermark.
+                // The interpolated cutoff is an in-process Int64, not external SQL input.
+                let cutoff = Int64(since.timeIntervalSince1970) - 86_400
+                return IncrementalRowQuery(
+                    sql: """
+                    SELECT m.row_id, m.chat_message, m.session_id, m.created_at, s.model
+                    FROM message_nodes m LEFT JOIN sessions s ON s.id = m.session_id
+                    WHERE m.row_id > ?1 AND m.created_at >= \(cutoff)
+                    """,
+                    bindInt64: effectiveAfter)
+            },
+            parse: { statement, database in
+                let rowID = sqlite3_column_int64(statement, 0)
+                guard let payload = columnText(statement, 1),
+                      let object = jsonObject(data: Data(payload.utf8)),
+                      let metadata = object["metadata"] as? Object,
+                      let metrics = metadata["metrics"] as? Object,
+                      let date = dateValue(sqlite3_column_double(statement, 3)) else { return nil }
+                let sessionID = columnText(statement, 2)
+                let messageID = stringValue(object["message_id"])
+                // Branch copies have new row IDs but retain the logical message ID.
+                // Devin's input already excludes both cache buckets, unlike Copilot.
+                return makeEntry(
+                    id: "devin|\(database.path)|\(sessionID ?? "nosession")|\(messageID ?? "row\(rowID)")",
+                    date: date,
+                    model: stringValue(columnText(statement, 4)) ?? "unknown",
+                    input: intValue(metrics["input_tokens"]),
+                    output: intValue(metrics["output_tokens"]),
+                    cacheWrite: intValue(metrics["cache_creation_tokens"]),
+                    cacheRead: intValue(metrics["cache_read_tokens"]),
+                    costUnavailable: true)
+            })
+    }
+
+    // MARK: Kiro CLI database + JSONL sessions
 
     static var defaultKiroRoots: [URL] {
-        environmentPaths("KIRO_CLI_HOME")
-            ?? [FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/kiro-cli")]
+        kiroRoots(customRootsValue: nil)
+    }
+
+    static func kiroRoots(
+        customRootsValue: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let sqlite = environmentPaths("KIRO_CLI_HOME")
+            ?? [home.appendingPathComponent("Library/Application Support/kiro-cli")]
+        let kiroHomes = environmentPaths("KIRO_HOME")
+            ?? [home.appendingPathComponent(".kiro")]
+        let sessions = kiroHomes.map { $0.appendingPathComponent("sessions") }
+        return CustomScanRoots.union(defaults: sqlite + sessions, extraRaw: customRootsValue)
     }
 
     /// Read Kiro CLI usage turns newer than `modifiedSince`.
     ///
-    /// Kiro persists a conversation as one row whose `value` column holds the *entire*
-    /// history as JSON, rewritten in place on every turn — there is no per-row token count
-    /// (see the type doc on `LocalKiroProvider`) and no append-only id to watermark, so this
-    /// cannot advance a row id. Two schema generations coexist:
-    /// `conversations_v2` (kiro-cli < 2.0.1, dedicated `conversation_id`/`key`/timestamp
-    /// columns) and `conversations` (2.0.1+, keyed by working directory; the JSON itself
-    /// carries `conversation_id`). Both wrap the same turn shape, so they share a parser.
+    /// Pre-2.20 Kiro persists a conversation as one SQLite row whose `value` column holds
+    /// the *entire* history as JSON, rewritten in place on every turn — there is no per-row
+    /// token count (see the type doc on `LocalKiroProvider`) and no append-only id to
+    /// watermark. Two schema generations coexist: `conversations_v2` (kiro-cli < 2.0.1) and
+    /// `conversations` (2.0.1+). 2.20+ / `--v3` stopped writing that database and append
+    /// JSONL under `~/.kiro/sessions` instead (#236). Both stores are scanned; overlapping
+    /// extra folders are folded by file path so a custom `~/.kiro` does not double-count
+    /// the default `~/.kiro/sessions` files.
     ///
-    /// `modifiedSince` is applied *after* the JSON parse (`kiroTurnEntries`), so it
-    /// bounds the output, not the work (#178). The cheap gate is the database
-    /// file's own signature — reused from `LocalAntigravityUsageReader.signature`
-    /// (`.sqlite3` + `-wal`, never `-shm`). An unchanged file returns `[]`; the
-    /// `.kiro` cache merges `existing + loaded`, so that keeps previously-seen
-    /// entries. Signatures are supplied by that cache (`knownSignatures`) and
-    /// die with it on a month-key drop, so a skip cannot fire against empty
-    /// `existing` (#179). The first scan of a process passes `[:]`.
+    /// `modifiedSince` is applied *after* the parse, so it bounds the output, not the work
+    /// (#178). The cheap gate is the file's own signature — reused from
+    /// `LocalAntigravityUsageReader.signature` (for SQLite: `.sqlite3` + `-wal`, never
+    /// `-shm`). An unchanged file returns `[]`; the `.kiro` cache merges
+    /// `existing + loaded`, so that keeps previously-seen entries. Signatures are supplied
+    /// by that cache (`knownSignatures`) and die with it on a month-key drop (#179).
+    /// The first scan of a process passes `[:]`.
     static func kiroEntries(
         modifiedSince: Date,
         roots: [URL]? = nil
@@ -833,16 +1279,28 @@ enum LocalAdditionalUsageReader {
         knownSignatures: [String: (mtime: Date, size: Int)],
         roots: [URL]? = nil
     ) -> (entries: [LocalUsageReader.Entry], signatures: [String: (mtime: Date, size: Int)]) {
-        let sourceRoots = roots ?? defaultKiroRoots
+        let sourceRoots = roots ?? kiroRoots(
+            customRootsValue: CustomScanRoots.storedValue(for: "kiro"))
         var entries: [LocalUsageReader.Entry] = []
         var signatures: [String: (mtime: Date, size: Int)] = [:]
+        var seenFiles = Set<String>()
         for root in sourceRoots {
             let database = kiroDatabaseURL(from: root)
-            let scanned = kiroDatabaseEntries(
-                database, modifiedSince: modifiedSince, known: knownSignatures)
-            entries += scanned.entries
-            if let signature = scanned.signature {
-                signatures[database.path] = signature
+            if seenFiles.insert(database.path).inserted {
+                let scanned = kiroDatabaseEntries(
+                    database, modifiedSince: modifiedSince, known: knownSignatures)
+                entries += scanned.entries
+                if let signature = scanned.signature {
+                    signatures[database.path] = signature
+                }
+            }
+            for file in kiroJSONLSessionFiles(in: root) where seenFiles.insert(file.path).inserted {
+                let scanned = kiroJSONLFileEntries(
+                    file, modifiedSince: modifiedSince, known: knownSignatures)
+                entries += scanned.entries
+                if let signature = scanned.signature {
+                    signatures[file.path] = signature
+                }
             }
         }
         return (LocalUsageReader.dedupKeepMax(entries), signatures)
@@ -942,11 +1400,12 @@ enum LocalAdditionalUsageReader {
                   date >= modifiedSince else { continue }
             let promptBytes = cumulativeHistoryBytes + userBytes
             guard let entry = makeEntry(
-                id: "kiro|\(conversationID)|\(Int64(rawTimestamp))",
+                id: "kiro|\(conversationID)|\(int64Millis(rawTimestamp))",
                 date: date,
                 model: stringValue(meta["model_id"]) ?? "unknown",
                 input: promptBytes / kiroBytesPerToken,
-                output: intValue(meta["response_size"]) / kiroBytesPerToken) else { continue }
+                output: intValue(meta["response_size"]) / kiroBytesPerToken,
+                costUnavailable: true) else { continue }
             entries.append(entry)
         }
         return entries
@@ -973,6 +1432,263 @@ enum LocalAdditionalUsageReader {
         return 0
     }
 
+    // MARK: Kiro JSONL sessions (CLI 2.20 / v3)
+
+    /// Layout-shaped, not "every jsonl under the root". CLI 2.20 writes
+    /// `sessions/cli/<id>.jsonl`; v3 / IDE writes `messages.jsonl` next to `session.json`.
+    /// Event envelopes were pinned against tokscale/codeburn parsers that were written
+    /// from real on-disk files — do not invent a third shape.
+    private static func kiroJSONLSessionFiles(in root: URL) -> [URL] {
+        if kiroIsJSONLSessionFile(root) { return [root] }
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+        var out: [URL] = []
+        for case let url as URL in enumerator where kiroIsJSONLSessionFile(url) {
+            out.append(url)
+        }
+        return out
+    }
+
+    private static func kiroIsJSONLSessionFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        if name == "messages.jsonl" { return true }
+        return url.pathExtension == "jsonl"
+            && url.deletingLastPathComponent().lastPathComponent == "cli"
+    }
+
+    private static func kiroJSONLFileEntries(
+        _ url: URL,
+        modifiedSince: Date,
+        known: [String: (mtime: Date, size: Int)]
+    ) -> (entries: [LocalUsageReader.Entry], signature: (mtime: Date, size: Int)?) {
+        let signature = LocalAntigravityUsageReader.signature(of: url)
+        if let signature,
+           let remembered = known[url.path],
+           remembered.mtime == signature.mtime,
+           remembered.size == signature.size {
+            return ([], signature)
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { return ([], nil) }
+        let entries = url.lastPathComponent == "messages.jsonl"
+            ? kiroV3JSONLEntries(url, modifiedSince: modifiedSince)
+            : kiroCLIJSONLEntries(url, modifiedSince: modifiedSince)
+        return (entries, signature)
+    }
+
+    /// CLI JSONL: `{version, kind: Prompt|AssistantMessage|ToolResults|Clear, data}`.
+    /// Companion `<id>.json` carries `session_id` and `session_state...model_id`.
+    private static func kiroCLIJSONLEntries(_ url: URL, modifiedSince: Date) -> [LocalUsageReader.Entry] {
+        let companion = jsonObject(at: url.deletingPathExtension().appendingPathExtension("json"))
+        let sessionID = stringValue(companion?["session_id"])
+            ?? url.deletingPathExtension().lastPathComponent
+        let modelInfo = ((companion?["session_state"] as? Object)?["rts_model_state"] as? Object)?["model_info"] as? Object
+        let model = stringValue(modelInfo?["model_id"]) ?? "unknown"
+
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        var entries: [LocalUsageReader.Entry] = []
+        var historyBytes = 0
+        var promptBytes = 0
+        var promptRawTimestamp: Any?
+        var promptDate: Date?
+        var assistantBytes = 0
+        var toolBytes = 0
+        var started = false
+
+        func flush() {
+            defer {
+                historyBytes += promptBytes + assistantBytes + toolBytes
+                promptBytes = 0
+                promptRawTimestamp = nil
+                promptDate = nil
+                assistantBytes = 0
+                toolBytes = 0
+            }
+            // Missing timestamp: skip the entry but keep the text in history, same as SQLite.
+            guard started, let date = promptDate, date >= modifiedSince else { return }
+            let input = (historyBytes + promptBytes + toolBytes) / kiroBytesPerToken
+            let output = assistantBytes / kiroBytesPerToken
+            let millis = kiroTimestampMillis(raw: promptRawTimestamp, date: date)
+            if let entry = makeEntry(
+                id: "kiro|cli|\(sessionID)|\(millis)",
+                date: date, model: model, input: input, output: output, costUnavailable: true) {
+                entries.append(entry)
+            }
+        }
+
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let object = jsonObject(data: Data(line.utf8)) else { continue }
+            let kind = stringValue(object["kind"]) ?? ""
+            let data = object["data"] as? Object
+            if kind == "Prompt" {
+                if started { flush() }
+                started = true
+                promptBytes = kiroJSONLTextBytes(data?["content"])
+                promptRawTimestamp = (data?["meta"] as? Object)?["timestamp"]
+                promptDate = flexibleDateValue(promptRawTimestamp)
+                assistantBytes = 0
+                toolBytes = 0
+            } else if kind == "AssistantMessage" {
+                assistantBytes += kiroJSONLTextBytes(data?["content"])
+            } else if kind == "ToolResults" {
+                toolBytes += kiroJSONLTextBytes(data?["content"])
+            } else if kind == "Clear" {
+                flush()
+                started = false
+                historyBytes = 0
+            }
+        }
+        flush()
+        return entries
+    }
+
+    /// v3 / IDE: `messages.jsonl` + sibling `session.json`. Two envelopes coexist:
+    /// structured `{payload:{type}}` (usage_summary lives here) and flat `{role,content}`.
+    /// Credits on `usage_summary` are ignored — they are not API dollars.
+    private static func kiroV3JSONLEntries(_ url: URL, modifiedSince: Date) -> [LocalUsageReader.Entry] {
+        let sessionURL = url.deletingLastPathComponent().appendingPathComponent("session.json")
+        let session = jsonObject(at: sessionURL)
+        let sessionID = stringValue(session?["id"])
+            ?? url.deletingLastPathComponent().lastPathComponent
+        let model = stringValue(session?["modelId"]) ?? "unknown"
+        let fallbackDate = flexibleDateValue(session?["createdAt"])
+            ?? flexibleDateValue(session?["lastModifiedAt"])
+
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        var entries: [LocalUsageReader.Entry] = []
+        var historyBytes = 0
+        var promptBytes = 0
+        var promptDate: Date?
+        var assistantBytes = 0
+        var started = false
+        var turnIndex = 0
+
+        func flush() {
+            let hadContent = started && promptBytes + assistantBytes > 0
+            defer {
+                historyBytes += promptBytes + assistantBytes
+                promptBytes = 0
+                promptDate = nil
+                assistantBytes = 0
+                // Advance even when the turn is outside the window so later in-window
+                // ids stay stable (timestamp-keyed ids would also be window-independent).
+                if hadContent { turnIndex += 1 }
+            }
+            guard hadContent else { return }
+            let date = promptDate ?? fallbackDate
+            guard let date, date >= modifiedSince else { return }
+            let input = (historyBytes + promptBytes) / kiroBytesPerToken
+            let output = assistantBytes / kiroBytesPerToken
+            if let entry = makeEntry(
+                id: "kiro|v3|\(sessionID)|\(turnIndex)",
+                date: date, model: model, input: input, output: output, costUnavailable: true) {
+                entries.append(entry)
+            }
+        }
+
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let object = jsonObject(data: Data(line.utf8)) else { continue }
+            if let payload = object["payload"] as? Object, let type = stringValue(payload["type"]) {
+                let eventDate = flexibleDateValue(object["timestamp"])
+                switch type {
+                case "user":
+                    if started { flush() }
+                    started = true
+                    promptBytes = kiroJSONLTextBytes(payload["content"])
+                    promptDate = eventDate
+                    assistantBytes = 0
+                case "assistant":
+                    assistantBytes += kiroJSONLTextBytes(payload["content"])
+                    if !started, assistantBytes > 0 { started = true }
+                    if promptDate == nil { promptDate = eventDate }
+                case "tool_call":
+                    // Writer-shaped: tokscale counts payload.args toward the turn's output.
+                    if let args = payload["args"] {
+                        assistantBytes += (args as? String)?.utf8.count ?? kiroJSONValueByteLength(args)
+                    }
+                    if !started, assistantBytes > 0 { started = true }
+                case "tool_result":
+                    promptBytes += kiroJSONLTextBytes(payload["content"])
+                case "turn_end":
+                    if promptDate == nil { promptDate = eventDate }
+                    flush()
+                    started = false
+                default:
+                    // usage_summary / session_metadata: credits are not API dollars.
+                    break
+                }
+            } else if let role = stringValue(object["role"]) {
+                let eventDate = flexibleDateValue(object["timestamp"])
+                if role == "user" || role == "human" || role == "prompt" {
+                    if started { flush() }
+                    started = true
+                    promptBytes = kiroJSONLTextBytes(object["content"])
+                    promptDate = eventDate
+                    assistantBytes = 0
+                } else if role == "assistant" || role == "bot" {
+                    assistantBytes += kiroJSONLTextBytes(object["content"])
+                    if !started, assistantBytes > 0 { started = true }
+                    if promptDate == nil { promptDate = eventDate }
+                }
+            }
+        }
+        flush()
+        return entries
+    }
+
+    /// Count textual content, not the whole event envelope. CLI 2.25.0 also writes
+    /// toolUse/input, toolResult/content (text or JSON), and thinking/text blocks.
+    /// Only payload text counts: omit IDs, signatures, redacted data and images.
+    /// JSON payloads use the existing value-byte estimator, not content-block dispatch.
+    private static func kiroJSONLTextBytes(_ value: Any?) -> Int {
+        if let string = value as? String { return string.utf8.count }
+        if let array = value as? [Any] {
+            return array.reduce(0) { $0 + kiroJSONLTextBytes($1) }
+        }
+        guard let object = value as? Object else { return 0 }
+        if let kind = object["kind"] as? String {
+            let data = object["data"]
+            switch kind {
+            case "text":
+                return kiroJSONLTextBytes(data)
+            case "toolUse":
+                return ((data as? Object)?["input"]).map(kiroJSONValueByteLength) ?? 0
+            case "toolResult":
+                return kiroJSONLTextBytes((data as? Object)?["content"])
+            case "thinking":
+                return ((data as? Object)?["text"] as? String)?.utf8.count ?? 0
+            case "json":
+                return data.map(kiroJSONValueByteLength) ?? 0
+            default:
+                return 0
+            }
+        }
+        for key in ["content", "text", "data"] where object[key] != nil {
+            return kiroJSONLTextBytes(object[key])
+        }
+        return 0
+    }
+
+    private static func kiroTimestampMillis(raw: Any?, date: Date) -> Int64 {
+        if let value = doubleValue(raw), value.isFinite, value > 0 {
+            let ms = value < 1_000_000_000_000 ? value * 1000 : value
+            return int64Millis(ms)
+        }
+        return int64Millis(date.timeIntervalSince1970 * 1000)
+    }
+
+    /// `Int64.init(Double)` traps once the value rounds past `Int64.max`. External timestamps
+    /// can be that large; a corrupt clock must not kill the refresh.
+    private static func int64Millis(_ value: Double) -> Int64 {
+        guard value.isFinite, value > 0 else { return 0 }
+        let rounded = value.rounded(.towardZero)
+        // Int64.max is not exactly a Double. The next representable value is 2^63, and
+        // Int64.init traps on that and anything larger.
+        if rounded >= 9.223372036854776e18 { return .max }
+        return Int64(rounded)
+    }
+
     // MARK: Shared utilities
 
     private static func makeEntry(
@@ -984,7 +1700,7 @@ enum LocalAdditionalUsageReader {
         cacheWrite: Int = 0,
         cacheRead: Int = 0,
         total: Int = 0,
-        cost: Double? = nil
+        cost: Double? = nil, costUnavailable: Bool = false
     ) -> LocalUsageReader.Entry? {
         let safeInput = max(0, input)
         let safeCacheWrite = max(0, cacheWrite)
@@ -1002,7 +1718,7 @@ enum LocalAdditionalUsageReader {
             output: safeOutput,
             cacheWrite: safeCacheWrite,
             cacheRead: safeCacheRead,
-            explicitCost: cost)
+            explicitCost: cost, costUnavailable: costUnavailable || total > parts)
     }
 
     /// GUI 앱은 셸 환경을 상속하지 않으므로 `UsageEnvironment` 를 통해 읽는다 — 프로세스 환경만
@@ -1044,12 +1760,22 @@ enum LocalAdditionalUsageReader {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Same ceiling as `LocalUsageReader.intValue`. `NSNumber.intValue` saturates at `Int.max`,
+    /// and the next `input + output` then traps. External logs can carry `1e30`.
     private static func intValue(_ value: Any?) -> Int {
-        if let number = value as? NSNumber { return max(0, number.intValue) }
+        if let number = value as? NSNumber, !(value is NSNull) {
+            return clampedTokenCount(number.doubleValue)
+        }
         if let string = value as? String, let number = Int(string.trimmingCharacters(in: .whitespaces)) {
-            return max(0, number)
+            return min(LocalUsageReader.maxParsedTokenValue, max(0, number))
         }
         return 0
+    }
+
+    private static func clampedTokenCount(_ value: Double) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        let cap = LocalUsageReader.maxParsedTokenValue
+        return value >= Double(cap) ? cap : Int(value)
     }
 
     private static func doubleValue(_ value: Any?) -> Double? {
@@ -1131,6 +1857,9 @@ enum LocalAdditionalUsageReader {
     }
 
     private static func columnInt(_ statement: OpaquePointer, _ index: Int32) -> Int {
-        max(0, Int(sqlite3_column_int64(statement, index)))
+        let raw = sqlite3_column_int64(statement, index)
+        if raw <= 0 { return 0 }
+        let cap = Int64(LocalUsageReader.maxParsedTokenValue)
+        return Int(min(raw, cap))
     }
 }

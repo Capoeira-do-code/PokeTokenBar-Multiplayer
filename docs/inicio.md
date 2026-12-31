@@ -6,8 +6,8 @@ PokeTokenBar muestra el consumo de tus herramientas de programación y lo convie
 
 | Plataforma | Capturas con datos de ejemplo |
 |---|---|
-| macOS | [Modo oscuro](screenshots/macos.png) · [Modo claro](screenshots/day.png) · [Tienda](screenshots/shop.png) · [Bolsa](screenshots/bag.png) · [Colección](screenshots/collection.png) · [Intercambio](screenshots/trade.png) |
-| Windows y Linux | [Inicio](screenshots/desktop.png) · [Intercambio](screenshots/desktop-trade.png) |
+| macOS | [Modo oscuro](screenshots/macos.png) · [Modo claro](screenshots/day.png) · [Tienda](screenshots/shop.png) · [Bolsa](screenshots/bag.png) · [Colección](screenshots/collection.png) · [Intercambio](screenshots/trade.png) · [Créditos](screenshots/credits.png) |
+| Windows y Linux | [Inicio](screenshots/desktop.png) · [Intercambio](screenshots/desktop-trade.png) · [Créditos](screenshots/desktop-credits.png) |
 
 Las capturas del cliente de Windows y Linux se hicieron con Tk en un Mac. Los tipos de letra y los controles de la ventana pueden cambiar en tu equipo.
 
@@ -19,9 +19,11 @@ Las capturas del cliente de Windows y Linux se hicieron con Tk en un Mac. Los ti
 
 Si tienes **PokeTokenBar-Windows-Linux.zip**, extrae la carpeta completa. Este paquete usa Python 3.11 o posterior con Tcl/Tk. Abre `Iniciar.cmd` en Windows o ejecuta `python3 start.py` desde la carpeta en Linux. En Debian o Ubuntu necesitarás `python3-tk` y `python3-venv`. El primer inicio descarga las dependencias en la carpeta local `.venv`.
 
+En **Ajustes → Créditos** verás los enlaces de [esta edición](https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer), del [proyecto original de chattymin](https://github.com/chattymin/PokeTokenBar) y de la [adaptación de Windows](https://github.com/NMHK-134711/PokeTokenBar-for-Windows).
+
 En **Inicio** encontrarás el progreso del huevo o del compañero, el consumo y los límites. Si acabas de empezar, usa Codex o Claude Code en ese equipo y pulsa **Actualizar**. La aplicación lee registros locales de estas herramientas. Las conversaciones de la web de ChatGPT no se importan automáticamente.
 
-En Mac, el anillo alrededor del compañero muestra su progreso. Púlsalo para ver tu **ficha de entrenador**, el progreso exacto, tu saldo de fichas y los accesos a la colección, la tienda y los intercambios. Puedes cambiar el nombre con el lápiz.
+En Mac, el anillo alrededor del compañero muestra su progreso. Pulsa el icono de persona junto al compañero para ver tu **ficha de entrenador**, el progreso exacto, tu saldo de fichas y los accesos a la colección, la tienda y los intercambios. Puedes cambiar el nombre con el lápiz.
 
 - Haz clic derecho en el total de hoy, de la semana o del mes para copiar el número exacto de tokens.
 - Elige un proveedor para consultar su desglose y sus límites. Los totales superiores incluyen todos los proveedores. El botón de información junto al coste explica cómo se calcula.
@@ -39,7 +41,7 @@ El coste es una estimación con tarifas de API. Las fichas de la tienda y los in
 4. Si comparten red, crea una sesión **LAN** en uno. Pega el código `PTBSYNC1` en el otro. Si el sistema pregunta, permite la conexión en tu red local.
 5. Comprueba los cambios y aprueba en los dos equipos. La primera sincronización por LAN los vincula. En las siguientes podrás elegir el dispositivo disponible. La sincronización automática local es opcional.
 
-La sincronización v1 conserva el progreso local de incubación si ambos equipos tienen un huevo. Para trasladar su progreso exacto entre equipos, exporta e importa la partida. Las escalas de crecimiento de cada cliente son distintas.
+La sincronización v1 conserva el progreso local de incubación si ambos equipos tienen un huevo. Para llevarte el progreso del huevo a otro equipo, exporta e importa la partida. El formato compartido no incluye detalles de Mac como las formas, los perfiles de combate o las plegarias. Conserva una copia nativa antes de cambiar de equipo. Las escalas de crecimiento de cada cliente son distintas.
 
 ## Intercambiar con otro entrenador
 
@@ -68,4 +70,4 @@ Una vez conectados, ambos veréis las colecciones, los objetos y los saldos del 
 - Si Cloudflare limita temporalmente las conexiones nuevas, espera antes de generar otro código. Si los dos estáis en la misma red, puedes elegir **Solo red local**.
 - Al generar un código por Internet se abre una conexión temporal a través de Cloudflare. Si la red la bloquea, prueba otra conexión. En Mac, Windows x64 y Linux x64 o ARM64, la app descarga y verifica `cloudflared` si hace falta. En otras arquitecturas puede ser necesario instalarlo en el PATH para crear el código. Para unirte o usar la red local no necesitas esa descarga.
 
-Las [instrucciones de compilación](../README.md#run-from-source) explican cómo generar cada aplicación a partir del código fuente.
+Las [instrucciones de compilación](../README.md#instalación) explican cómo generar cada aplicación a partir del código fuente.

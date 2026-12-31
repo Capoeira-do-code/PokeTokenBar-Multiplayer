@@ -114,6 +114,44 @@ final class SaveTransferTests: XCTestCase {
         XCTAssertEqual(envelope.state.representativeSpeciesID, 2, "대표 포켓몬 선택도 세이브와 함께 이동")
     }
 
+    /// A hand-edited or imported save with a repeated species id in `chainOrder` / `pathIDs` decodes
+    /// fine, but the Pokédex name lookup and release/graduation build
+    /// `Dictionary(uniqueKeysWithValues:)` from those arrays, which traps on the duplicate.
+    func testDuplicateSpeciesInSavedChainsAreRemovedOnLoad() async throws {
+        let url = tempURL("dup-chain")
+        var s = oldMacState(today: "2026-08-03")
+        s.dex = [DexEntry(baseID: 1, finalID: 2, chainOrder: [1, 1, 2], rarity: .common, caughtAt: transferNow)]
+        s.active = MonState(baseID: 4, pathIDs: [4, 4, 5], plannedPathIDs: [4, 4, 5, 5, 6],
+                            stageIndex: 2, usedAtStage: 0, rarity: .common, totalForms: 3)
+        try JSONEncoder().encode(s).write(to: url)
+
+        let store = store(at: url)
+        XCTAssertEqual(store.state.dex.first?.chainOrder, [1, 2])
+        XCTAssertEqual(store.state.active?.pathIDs, [4, 5])
+        XCTAssertEqual(store.state.active?.plannedPathIDs, [4, 5, 6])
+        XCTAssertEqual(store.currentSpeciesID, 5, "the current species survives the dedupe")
+        XCTAssertEqual(store.state.active?.stageIndex, 1)
+
+        let entry = try XCTUnwrap(store.state.dex.first)
+        let names = await store.dexResolveChainNames(entry)
+        XCTAssertEqual(names, [1: "#1", 2: "#2"])
+    }
+
+    func testRoundTripPreservesActiveRepeatGrowthBoost() throws {
+        var original = CompanionState()
+        original.active = MonState(
+            baseID: 1, pathIDs: [1], plannedPathIDs: [1, 2, 3], stageIndex: 0,
+            usedAtStage: 12_000_000, rarity: .common, totalForms: 3, hasGrowthBoost: true)
+
+        let data = try SaveTransfer.encode(state: original, appVersion: "2.5.0",
+                                           deviceName: "Old Mac", now: transferNow)
+        let envelope = try SaveTransfer.decode(data)
+
+        XCTAssertTrue(envelope.state.active?.hasGrowthBoost == true)
+        XCTAssertEqual(envelope.state.active?.usedAtStage, 12_000_000)
+        XCTAssertEqual(envelope.state.active?.phaseThreshold, 62_500_000)
+    }
+
     /// [핵심] 봉투가 없으면 `CompanionState` 의 관대 디코딩이 아무 JSON 이나 빈 상태로 흡수해
     /// "불러오기 성공 → 도감이 사라짐"이 된다. 포맷 id 로 먼저 거른다.
     func testForeignJSONIsRejectedRatherThanImportedAsEmptyState() throws {
@@ -514,11 +552,16 @@ final class SaveTransferTests: XCTestCase {
     /// 딸려 들어간다(`language` 가 실제로 그랬다). 필드 목록을 테스트로 고정해 **분류를 강제**한다.
     func testEveryCompanionStateFieldIsClassifiedForTransfer() {
         // eggTier(알 등급 보증) = 진행 — 산 물건이지 이 기기의 장부가 아니라 기기를 옮겨도 따라간다.
+        // eggPrayers = 진행 — 품고 있는 알에 붙은 기록이라 알과 함께 이동한다.
+        // notifiedDexCompletions·dexCompletionsSeeded = 진행 — 완성 알림 기록은 도감(dex)에서 파생되므로
+        // 도감과 함께 따라가야 한다(옮긴 기기에서 같은 완성분에 중복 알림을 울리지 않는다).
         let progress: Set<String> = ["usedSinceInstall", "spentTokens", "tradeCredits", "eggUsage", "eggTier",
-                                     "pendingHatchID", "active", "representativeSpeciesID", "dex",
-                                     "collectedFinals", "inventory"]
+                                     "pendingHatchID", "pendingForm", "eggPrayers", "active",
+                                     "representativeSpeciesID", "representativeForm", "dex",
+                                     "collectedFinals", "inventory",
+                                     "notifiedDexCompletions", "dexCompletionsSeeded"]
         let deviceLedger: Set<String> = ["installBaselineSet", "claimedTodayTokensByProvider", "lastDate"]
-        let accountLedger: Set<String> = ["candyGrantTier", "candyFeatureSeeded"]
+        let accountLedger: Set<String> = ["candyGrantTier", "candyWindowEpoch", "candyFeatureSeeded"]
         let devicePreference: Set<String> = ["language"]
 
         let classified = progress.union(deviceLedger).union(accountLedger).union(devicePreference)
@@ -708,9 +751,9 @@ final class SaveTransferTests: XCTestCase {
                 XCTAssertFalse(message.contains("couldn't be completed"), "원문 노출: \(message)")
             }
         }
-        // 그 외 오류는 시스템 문구로 폴백(파일 읽기 실패 등).
+        // File errors also use the selected app language.
         let other = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError)
-        XCTAssertEqual(L(.en).importErrorMessage(other), other.localizedDescription)
+        XCTAssertEqual(L(.en).importErrorMessage(other), L(.en).userFacingError(other))
     }
 
     func testSuggestedFileNameCarriesDate() {

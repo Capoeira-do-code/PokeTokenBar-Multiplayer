@@ -14,6 +14,7 @@ func rarityColor(_ r: Rarity?) -> Color {
 let rarityDisplayOrder: [Rarity] = [.legendary, .rare, .uncommon, .common]
 
 /// 아이템 아이콘 — 실제 스프라이트(런타임 로드+캐시) 우선, 로딩 전/미제공/실패 시 이모지 폴백.
+@MainActor
 struct ItemIconView: View {
     let kind: ItemKind
     var size: CGFloat = 30
@@ -49,12 +50,24 @@ struct ItemIconView: View {
 
 /// SpriteView 가 그리는 주체(정적 이미지 + 그 이미지가 어느 종의 것인지)의 전이 규칙.
 ///
-/// SwiftUI `.task` 는 호스트 없이 돌릴 수 없어 규칙만 순수 값 전이로 빼 둔다(`frameDelay` 와 같은 방식).
+/// SwiftUI `.task` 는 호스트 없이 돌릴 수 없어 규칙만 순수 값 전이로 빼 둔다(`GIFDecoder.capFrameRate` 와 같은 방식).
 /// 여기 담긴 규칙은 둘 다 "화면에 남은 픽셀이 지금 주체의 것인가"를 지킨다.
 struct SpriteSubject: Equatable {
     var image: NSImage?
     /// image 가 어느 speciesID 것인지. nil = 알(또는 로드된 개체 없음).
     var loadedID: Int?
+    var loadedShiny = false
+    var loadedForm: PokemonForm? = nil
+    /// True when `image` was requested as the back sprite (it may still be the front one if no back exists).
+    var loadedBack = false
+
+    /// Keep the cached pixels and their identity together, including when a pending load is cancelled.
+    func startingLoad(cachedImage: NSImage?, for id: Int, shiny: Bool, form: PokemonForm?,
+                      back: Bool = false) -> SpriteSubject {
+        SpriteSubject(image: cachedImage, loadedID: cachedImage == nil ? nil : id,
+                      loadedShiny: shiny, loadedForm: PokemonForm.resolved(speciesID: id, form: form),
+                      loadedBack: back)
+    }
 
     /// 주체가 알로 바뀌었다(졸업·새 알). 이전 **개체**의 이미지는 다른 주체의 픽셀이라 버린다.
     /// 이미 알이던 경우(loadedID == nil)엔 손대지 않는다 — 시드된 알 이미지를 지워 🥚 글리프로 깜빡이게 하지 않기 위해.
@@ -69,8 +82,11 @@ struct SpriteSubject: Equatable {
     /// (#135 와 같은 증상), 실패한 로드가 `loadedID` 만 남기면 다음에 그 종이 다시 활성일 때
     /// "이미 로드됨"으로 판단해 🥚 글리프가 고정된다.
     /// (nil 로 돌려주는 이유: 같은 값을 되쓰면 @State 무효화가 한 번 더 돌아 항상 떠 있는 펫에 불필요한 재렌더가 생긴다.)
-    func applyingLoad(_ image: NSImage?, for id: Int, cancelled: Bool) -> SpriteSubject? {
-        cancelled ? nil : SpriteSubject(image: image, loadedID: id)
+    func applyingLoad(_ image: NSImage?, for id: Int, cancelled: Bool,
+                      shiny: Bool = false, form: PokemonForm? = nil, back: Bool = false) -> SpriteSubject? {
+        cancelled ? nil : SpriteSubject(image: image, loadedID: id, loadedShiny: shiny,
+                                        loadedForm: PokemonForm.resolved(speciesID: id, form: form),
+                                        loadedBack: back)
     }
 
     /// 로드된 알 스프라이트를 반영한 결과(같은 이유로 취소면 nil). 알은 종이 없으므로 loadedID 는 그대로.
@@ -79,45 +95,82 @@ struct SpriteSubject: Equatable {
     }
 }
 
+/// Distance from a `SpriteView` box top to the sprite's visible top; emitted only on request.
+struct SpriteVisibleTopKey: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) { value = nextValue() ?? value }
+}
+
 /// 스프라이트 1개(런타임 로드 + 캐시). 없으면 알 글리프. bob 으로 가벼운 상하 움직임.
 /// animated=true 면 Gen-V GIF 프레임을 순환(미지원/오프라인이면 정적+bob 으로 폴백).
+@MainActor
 struct SpriteView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let speciesID: Int?
     var size: CGFloat = 84
     var bob: Bool = false
     var animated: Bool = false
     var shiny: Bool = false
     /// GIF 프레임 지속의 하한(초). 0=원본 delay 그대로. >0 이면 fps 상한 + wakeup 코얼레싱을 적용해
-    /// idle 배터리를 통제한다 — 항상 떠 있는 플로팅 펫(0.4s≈2.5fps)이 메뉴바 GIF 규율과 동치가 되게.
+    /// idle 배터리를 통제한다 — 항상 떠 있는 플로팅 펫과 메뉴바 GIF 가 **같은 규율**을 쓰게.
+    /// 규율 = "캡이 존재한다(>0)"이며, 두 표면은 지금 같은 사용자 설정
+    /// (`UsageStore.AnimationQuality.frameFloor`)을 읽는다. 값이 표면별로 갈릴 수는 있다 —
+    /// 22px 메뉴바보다 큰 펫은 같은 fps 에서도 끊김이 더 보인다.
     /// 팝오버 등 일시적 표시는 0(기본)으로 두어 네이티브 fps 유지.
     var minFrameDelay: TimeInterval = 0
-    @State private var img: NSImage?
+    var form: PokemonForm? = nil
+    /// Show the back sprite (the companion turned away); missing back sprites fall back to the front one.
+    var back: Bool = false
+    /// Emit `SpriteVisibleTopKey` so an overlay can sit on the visible sprite instead of its box.
+    var reportsVisibleTop = false
+    private let spriteStore: SpriteStore
+    @State private var subject: SpriteSubject
     @State private var up = false
-    @State private var loadedID: Int?   // img 가 어느 speciesID 것인지(id 변경 시 갱신 판단)
-    /// img 가 이로치 스프라이트인지 — 재로드 판정의 두 번째 축(근거는 needsReload).
-    @State private var loadedShiny = false
     @State private var frames: [(image: NSImage, delay: TimeInterval)] = []
     @State private var frameIndex = 0
 
     init(speciesID: Int?, size: CGFloat = 84, bob: Bool = false, animated: Bool = false,
-         shiny: Bool = false, minFrameDelay: TimeInterval = 0) {
+         shiny: Bool = false, minFrameDelay: TimeInterval = 0, spriteStore: SpriteStore = .shared,
+         form: PokemonForm? = nil, back: Bool = false,
+         reportsVisibleTop: Bool = false) {
+        self.reportsVisibleTop = reportsVisibleTop
         self.speciesID = speciesID
+        self.spriteStore = spriteStore
+        self.back = back
         self.size = size
         self.bob = bob
         self.animated = animated
         self.shiny = shiny
         self.minFrameDelay = minFrameDelay
+        self.form = form
         // 캐시에 있으면 즉시(동기) 표시 — 재렌더 플래시 방지 + 정적 스냅샷에서도 보임.
         // speciesID==nil(알 상태)이면 알 스프라이트를 시드(없으면 body 가 🥚 폴백).
-        let cached = speciesID.map { SpriteLoader.cachedImage(speciesID: $0, shiny: shiny) } ?? SpriteLoader.cachedEggImage()
-        _img = State(initialValue: cached)
-        _loadedID = State(initialValue: (speciesID != nil && cached != nil) ? speciesID : nil)
-        _loadedShiny = State(initialValue: shiny)
+        let resolvedForm = speciesID.flatMap { PokemonForm.resolved(speciesID: $0, form: form) }
+        let cached = speciesID.map { SpriteLoader.cachedImage(speciesID: $0, shiny: shiny, directory: spriteStore.directory,
+                                                            form: resolvedForm, back: back) } ?? SpriteLoader.cachedEggImage()
+        let cachedFrames = animated ? speciesID.map {
+            SpriteLoader.cachedFrames(speciesID: $0, shiny: shiny, directory: spriteStore.directory,
+                                      form: resolvedForm, back: back)
+        } ?? [] : []
+        _frames = State(initialValue: GIFDecoder.capFrameRate(cachedFrames, floor: minFrameDelay))
+        _subject = State(initialValue: SpriteSubject(image: cached,
+                                                    loadedID: (speciesID != nil && cached != nil) ? speciesID : nil,
+                                                    loadedShiny: shiny, loadedForm: resolvedForm,
+                                                    loadedBack: back))
     }
 
-    /// 프레임 지속(초) = max(원본 delay, 하한). 순수·테스트용 — fps 상한 회귀 가드.
-    static func frameDelay(base: TimeInterval, floor: TimeInterval) -> TimeInterval { max(base, floor) }
+    private var resolvedForm: PokemonForm? {
+        speciesID.flatMap { PokemonForm.resolved(speciesID: $0, form: form) }
+    }
+
+    /// GIF 프레임 로드 task 의 정체성 — 바뀌면 재디코드·재솎아내기. **하한을 포함한다**:
+    /// 프레임은 하한에 맞춰 솎아낸 결과물이라, 빠지면 fps 설정 변경이 종 교체까지 안 먹는다
+    /// (`AppDelegate.menuSpriteKey` 와 같은 이유). 순수·테스트용.
+    static func frameTaskID(speciesID: Int?, shiny: Bool, floor: TimeInterval, animated: Bool = true,
+                            form: PokemonForm? = nil, back: Bool = false) -> String {
+        let resolved = speciesID.flatMap { PokemonForm.resolved(speciesID: $0, form: form) }
+        let id = "\(speciesID.map(String.init) ?? "nil")-\(shiny)-\(floor)-\(animated)-\(resolved?.rawValue ?? "")"
+        return back ? id + "-back" : id
+    }
 
     /// 디코드된 GIF 프레임 중 실제로 재생할 것 — 취소됐거나 2프레임 미만이면 빈 배열(정적 폴백).
     /// 취소 검사가 여기 있는 이유: `frames` 는 body 에서 `img` 보다 먼저 그려지므로, 취소된 로드가
@@ -127,21 +180,30 @@ struct SpriteView: View {
         (cancelled || decoded.count < 2) ? [] : decoded
     }
 
-    /// 현재 그리는 주체(순수 전이 입력).
-    private var subject: SpriteSubject { SpriteSubject(image: img, loadedID: loadedID) }
-
     /// 전이 결과를 @State 로 되돌린다(State 세터는 nonmutating). 값이 그대로면 쓰지 않는다 —
     /// @State 는 같은 값을 써도 무효화가 돌아, 항상 떠 있는 펫에 불필요한 재렌더가 생긴다.
     private func apply(_ next: SpriteSubject) {
         guard next != subject else { return }
-        img = next.image
-        loadedID = next.loadedID
+        subject = next
     }
+    private func loadStaticImage(for id: Int) async {
+        let loaded = await SpriteLoader.image(speciesID: id, animated: false, shiny: shiny, store: spriteStore,
+                                              form: resolvedForm, back: back)
+        if let next = subject.applyingLoad(loaded, for: id, cancelled: Task.isCancelled,
+                                           shiny: shiny, form: resolvedForm, back: back) {
+            apply(next)
+        }
+    }
+
     /// 정적 스프라이트를 다시 불러야 하는가 — 종이 바뀌었거나 **이로치 여부가 뒤집혔을 때**.
-    /// 순수·테스트용(frameDelay 와 같은 이유). 종만 비교하던 과거 판정은 도감의 이로치 토글에서
+    /// 순수·테스트용(`GIFDecoder.capFrameRate` 와 같은 이유). 종만 비교하던 과거 판정은 도감의 이로치 토글에서
     /// .task 가 다시 돌아도 "이미 그 종을 로드했다"로 판정해 색이 안 바뀌는 회귀를 낳았다.
-    static func needsReload(loadedID: Int?, loadedShiny: Bool, id: Int, shiny: Bool) -> Bool {
-        loadedID != id || loadedShiny != shiny
+    static func needsReload(loadedID: Int?, loadedShiny: Bool, id: Int, shiny: Bool,
+                            loadedForm: PokemonForm? = nil, form: PokemonForm? = nil,
+                            loadedBack: Bool = false, back: Bool = false) -> Bool {
+        loadedID != id || loadedShiny != shiny || loadedBack != back
+            || PokemonForm.resolved(speciesID: id, form: loadedForm)
+                != PokemonForm.resolved(speciesID: id, form: form)
     }
 
     /// size×size 슬롯 안에서 이 이미지가 실제로 차지할 크기 — 원본 비율 유지(SpriteFit).
@@ -161,78 +223,88 @@ struct SpriteView: View {
             .frame(width: size, height: size)
     }
 
+    /// One anchor for the whole animation (see `SpriteVisibleTop.anchorFraction`), so it does not jitter per frame.
+    private var visibleTop: CGFloat? {
+        guard reportsVisibleTop else { return nil }
+        let images = frames.isEmpty ? (subject.image.map { [$0] } ?? []) : frames.map(\.image)
+        guard let first = images.first else { return nil }
+        let fraction = SpriteVisibleTop.anchorFraction(of: images.map(SpriteVisibleTop.opaqueTopFraction))
+        return SpriteVisibleTop.inset(box: size, imageSize: first.size, opaqueTopFraction: fraction)
+    }
+
     var body: some View {
         Group {
             if !frames.isEmpty {
                 // GIF 애니메이션 경로 — 현재 프레임만 렌더. Gen-V GIF 캔버스는 종마다 비정사각이라
                 // (잭키 36×66) 정사각으로 늘리면 뚱뚱해진다 → fitted 로 비율 유지.
                 fitted(frames[frameIndex % frames.count].image)
-            } else if let img, loadedID == speciesID {
-                fitted(img)
-            } else if let speciesID {
-                Image(systemName: "pawprint.fill")
-                    .font(.system(size: size * 0.46))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: size, height: size)
-                    .accessibilityLabel("#\(speciesID)")
+            } else if let img = subject.image {
+                fitted(animated && speciesID != nil ? SpriteLoader.animationPlaceholder(img) : img)
             } else {
                 Text("🥚").font(.system(size: size * 0.62)).frame(width: size, height: size)
             }
         }
         // GIF 재생 중엔 bob 정지(프레임 자체가 움직임) — 폴백/정적일 때만 상하 움직임
         .offset(y: bob && frames.isEmpty && up ? -3 : 0)
-        .task(id: "\(speciesID.map(String.init) ?? "nil")-\(shiny)-\(reduceMotion)") {
+        .task(id: Self.frameTaskID(speciesID: speciesID, shiny: shiny, floor: minFrameDelay,
+                                  animated: animated, form: resolvedForm, back: back)) {
             // animated 프레임은 id/shiny 변경 시 항상 초기화(이전 개체 프레임 잔상 방지)
-            frames = []
+            frames = animated ? GIFDecoder.capFrameRate(
+                speciesID.map { SpriteLoader.cachedFrames(speciesID: $0, shiny: shiny, directory: spriteStore.directory,
+                                                          form: resolvedForm, back: back) } ?? [],
+                floor: minFrameDelay) : []
             frameIndex = 0
             guard let id = speciesID else {
                 // 알 상태 — 정적 알 스프라이트 로드(애니메이션 알은 없음). 실패/오프라인이면 body 가 🥚 폴백.
                 // 종 → 알(졸업·새 알)이면 이전 개체 이미지를 버려야 한다 — img 는 뷰 identity 가 살아있는 동안
                 // 유지되고 플로팅 펫 패널은 졸업 때 재생성되지 않아, 안 버리면 옛 포켓몬이 계속 떠 있다.
                 apply(subject.becomingEgg(cachedEgg: SpriteLoader.cachedEggImage()))
-                if img == nil {
+                if subject.image == nil {
                     let egg = await SpriteLoader.eggImage()
                     if let next = subject.applyingEgg(egg, cancelled: Task.isCancelled) { apply(next) }
                 }
                 return
             }
-            // 정적 스프라이트 먼저(즉시 표시 + 폴백 보장).
-            // 캐시 시드로 이미 같은 종·같은 이로치 여부면 재요청 생략(플래시 방지)
-            if Self.needsReload(loadedID: loadedID, loadedShiny: loadedShiny, id: id, shiny: shiny) {
-                let loaded = await SpriteLoader.image(speciesID: id, animated: false, shiny: shiny)
-                // 취소된 로드는 반영하지 않는다(#138). 이로치 축은 **반영될 때만** 기록해
-                // subject(종)와 loadedShiny 가 어긋나 다음 판정이 틀어지는 것을 막는다.
-                if let next = subject.applyingLoad(loaded, for: id, cancelled: Task.isCancelled) {
-                    apply(next)
-                    loadedShiny = shiny
-                }
+            // Drop the previous form before any await; cached pixels and metadata change atomically.
+            let reloadNeeded = Self.needsReload(loadedID: subject.loadedID, loadedShiny: subject.loadedShiny,
+                                                id: id, shiny: shiny, loadedForm: subject.loadedForm,
+                                                form: resolvedForm, loadedBack: subject.loadedBack, back: back)
+            if reloadNeeded {
+                let cached = SpriteLoader.cachedImage(speciesID: id, shiny: shiny, directory: spriteStore.directory,
+                                                       form: resolvedForm, back: back)
+                apply(subject.startingLoad(cachedImage: cached, for: id, shiny: shiny, form: resolvedForm, back: back))
             }
-            guard animated, !reduceMotion else { return }
-            // animated GIF 시도(shiny 미제공 종은 일반 GIF 폴백) → 프레임 2개 이상이면 순환 루프
-            var gifData = await SpriteStore.shared.data(speciesID: id, animated: true, shiny: shiny)
-            if gifData == nil, shiny {
-                gifData = await SpriteStore.shared.data(speciesID: id, animated: true, shiny: false)
+            // Request animation before a missing static PNG can hold playback behind a network fetch.
+            if animated && frames.isEmpty {
+                let decoded = await SpriteLoader.recoveringAnimationFrames(
+                    speciesID: id, shiny: shiny, store: spriteStore, form: resolvedForm, back: back,
+                    onUnavailable: { await loadStaticImage(for: id) })
+                guard !Task.isCancelled else { return }
+                frames = GIFDecoder.capFrameRate(Self.framesToApply(decoded, cancelled: false), floor: minFrameDelay)
+            } else if frames.isEmpty {
+                // Nonanimated views still fetch the exact PNG variant once.
+                await loadStaticImage(for: id)
             }
-            guard let data = gifData else { return }
-            // 단일 프레임/디코드 실패 → 정적 폴백. 취소됐으면 아예 반영하지 않는다(빈 배열이라 아래서 종료).
-            let ready = Self.framesToApply(GIFDecoder.frames(from: data), cancelled: Task.isCancelled)
-            guard !ready.isEmpty else { return }
-            frames = ready
+            guard !frames.isEmpty, !Task.isCancelled else { return }
             // delay 기반 프레임 advance. .task 취소 시(speciesID 변경/뷰 소멸) 루프 종료 — 누수 없음
             while !Task.isCancelled {
-                let delay = Self.frameDelay(base: frames[frameIndex % frames.count].delay, floor: minFrameDelay)
-                // minFrameDelay>0(플로팅 펫): fps 상한 + tolerance 로 wakeup 코얼레싱 — 메뉴바
-                // max(0.4,delay)+timer.tolerance 규율과 동치(항상 뜬 표면의 idle 배터리 통제). 0 이면 네이티브.
-                try? await Task.sleep(for: .seconds(delay),
-                                      tolerance: minFrameDelay > 0 ? .seconds(delay * 0.5) : .zero)
+                let delay = frames[frameIndex % frames.count].delay
+                // minFrameDelay>0(플로팅 펫): tolerance 로 wakeup 코얼레싱 — 메뉴바 `Timer.tolerance`
+                // 와 같은 규율(항상 뜬 표면의 idle 배터리 통제). 0 이면 코얼레싱 없이 네이티브.
+                // 코얼레싱 배수는 메뉴바와 공유한다 — 늦게만 발화하므로 크게 두면 재생이 늘어진다
+                // (`AppDelegate.menuFrameTolerance` 주석).
+                try? await Task.sleep(
+                    for: .seconds(delay),
+                    tolerance: minFrameDelay > 0 ? .seconds(delay * AppDelegate.menuFrameTolerance) : .zero)
                 if Task.isCancelled { break }
                 frameIndex = (frameIndex + 1) % frames.count
             }
         }
-        .onChange(of: reduceMotion, initial: true) { _, reduced in
-            guard bob, !reduced else { up = false; return }
+        .onAppear {
+            guard bob else { return }
             withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { up = true }
         }
+        .preference(key: SpriteVisibleTopKey.self, value: visibleTop)
     }
 }
 
@@ -242,14 +314,26 @@ struct SpriteView: View {
 /// 폭 제한 없는 HStack 은 팝오버 콘텐츠 폭(332pt)을 넘고, **넘친 자식이 부모 VStack 폭을 부풀려
 /// 팝오버 전체가 좌우로 잘린다**(진화줄뿐 아니라 탭바·합계까지). `maxWidth` 를 주면 그 폭 안에서
 /// 가로 스크롤한다 — 썸네일 크기는 유지하고, 가장자리 페이드 + 셰브론으로 스크롤 가능함을 알린다.
+@MainActor
 struct EvoLineView: View {
     let nodes: [EvoLineItem]
     let mysteryLabel: String
+    var language: AppLanguage = .systemDefault
     var thumb: CGFloat = 40
     var shiny: Bool = false     // 개체가 shiny 면 라인 전체를 shiny 스프라이트로
     var names: [Int: String]? = nil   // 제공되면 각 스프라이트 밑에 작은 이름 라벨(도감 단계별 이름)
     /// 한 줄이 쓸 수 있는 가로 폭. 기본 .infinity = 제한 없음(스크롤 없이 나열).
     var maxWidth: CGFloat = .infinity
+    var form: PokemonForm? = nil
+    var nameFontSize: CGFloat = 8
+    var nameLineLimit: Int = 1
+    var nameMinimumScaleFactor: CGFloat = 0.7
+    /// Species number → dex `collectionID` (`CompanionStore.dexLinkTargets`). Together with
+    /// `onOpenDexEntry` it makes the sprites of species in the dex open their Pokédex page.
+    var dexLinks: [Int: String] = [:]
+    var onOpenDexEntry: ((String) -> Void)? = nil
+    /// Injectable so render tests stay offline and away from the real sprite cache.
+    var spriteStore: SpriteStore = .shared
 
     private static let spacing: CGFloat = 2
     /// 화살표 칸 폭 = 썸네일 × 이 비율. 고정 frame 을 줘 SF Symbol 글리프 폭에 의존하지 않게 한다 —
@@ -376,6 +460,7 @@ struct EvoLineView: View {
                     .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(forward ? L(language).evolutionScrollNext : L(language).evolutionScrollPrevious)
             .padding(forward ? .trailing : .leading, 1)
             .padding(.top, max(0, thumb / 2 - 8))   // 16pt 버튼의 중심을 스프라이트 중심에
             .transition(.opacity)
@@ -400,6 +485,23 @@ struct EvoLineView: View {
 
     // MARK: 라인 본체
 
+    /// Which dex page a node opens. Only species already in the dex link — the `?` placeholder and
+    /// uncaught species have no page. Pure function (regression-tested).
+    static func dexLinkTarget(for node: EvoLineItem, links: [Int: String]) -> String? {
+        guard case .species(let id) = node.content else { return nil }
+        return links[id]
+    }
+
+    private func dexLinkModifier(for node: EvoLineItem) -> DexEntryLink {
+        let target = onOpenDexEntry == nil ? nil : Self.dexLinkTarget(for: node, links: dexLinks)
+        var name: String?
+        if case .species(let id) = node.content, let names, let raw = names[id] {
+            name = PokemonForm.displayName(raw, speciesID: id, form: form, label: nil)
+        }
+        return DexEntryLink(target: target, hint: L(language).dexOpenEntryHint,
+                            accessibilityName: name, cornerRadius: 6, open: onOpenDexEntry)
+    }
+
     private var row: some View {
         HStack(alignment: .top, spacing: Self.spacing) {
             ForEach(Array(nodes.enumerated()), id: \.offset) { i, node in
@@ -413,7 +515,7 @@ struct EvoLineView: View {
                     Group {
                         switch node.content {
                         case .species(let id):
-                            SpriteView(speciesID: id, size: thumb, shiny: shiny)
+                            SpriteView(speciesID: id, size: thumb, shiny: shiny, spriteStore: spriteStore, form: form)
                         case .mystery:
                             Text("?")
                                 .font(.system(size: thumb * 0.55, weight: .bold, design: .rounded))
@@ -429,24 +531,143 @@ struct EvoLineView: View {
                             }
                         }
                     if let names, case .species(let id) = node.content {
-                        Text(names[id] ?? "…")
-                            .font(.system(size: 8)).foregroundStyle(.secondary)
-                            .lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: thumb + Self.nameSlack)
+                        // Labels are one thumbnail wide: only Unown's letter fits, the sprite shows other forms.
+                        Text(PokemonForm.displayName(names[id] ?? "…", speciesID: id, form: form, label: nil))
+                            .font(.system(size: nameFontSize)).foregroundStyle(.secondary)
+                            .lineLimit(nameLineLimit).minimumScaleFactor(nameMinimumScaleFactor)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: thumb + Self.nameSlack)
                     }
                 }
                 .frame(width: thumb + (names == nil ? 0 : Self.nameSlack))
+                // After the fixed frame, so the link only adds a hover background — column widths
+                // (and `rowWidth`) stay exactly as measured.
+                .modifier(dexLinkModifier(for: node))
                 .id(i)   // 셰브론 페이징(ScrollViewProxy.scrollTo) 대상
             }
         }
     }
 }
 
+/// Growth bar. Hovering 300 ms grows it with a small spring "plop" and reveals the exact numbers
+/// ("X / Y · Z%") inside; leaving shrinks it back. The expanded height is always reserved, so the
+/// hover never moves the layout or resizes the popover.
+@MainActor
+struct LabeledProgressBar: View {
+    let value: Double
+    let label: String
+    @State private var expanded = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    private static let collapsedHeight: CGFloat = 6
+    private static let expandedHeight: CGFloat = 12
+
+    var body: some View {
+        Capsule().fill(Color.secondary.opacity(0.2))
+            .overlay(alignment: .leading) {
+                GeometryReader { geo in
+                    Capsule().fill(Color.orange).frame(width: geo.size.width * min(1, max(0, value)))
+                }
+            }
+            .overlay {
+                Text(label)
+                    .font(.system(size: 9, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .padding(.horizontal, 6)
+                    .opacity(expanded ? 1 : 0)
+                    // In after the bar has grown; out at once so it never squeezes into the thin bar.
+                    .animation(expanded ? .easeIn(duration: 0.12).delay(0.12) : .easeOut(duration: 0.06),
+                               value: expanded)
+            }
+            .clipShape(Capsule())
+            .frame(height: expanded ? Self.expandedHeight : Self.collapsedHeight)
+            .frame(height: Self.expandedHeight)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                hoverTask?.cancel()
+                if hovering {
+                    hoverTask = Task {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.55)) { expanded = true }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.18)) { expanded = false }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityValue(label)
+    }
+}
+
+/// Makes a sprite open its Pokédex detail page. With no target (egg, uncaught species, `?` node)
+/// the content is returned untouched — no button, hover highlight or tooltip — so only real links
+/// look clickable. The hover highlight is a background, so it never changes the sprite's layout.
+@MainActor
+struct DexEntryLink: ViewModifier {
+    let target: String?
+    let hint: String
+    let accessibilityName: String?
+    let cornerRadius: CGFloat
+    let open: ((String) -> Void)?
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        if let target, let open {
+            Button { open(target) } label: {
+                content
+                    .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .background {
+                        if isHovered {
+                            RoundedRectangle(cornerRadius: cornerRadius).fill(Color.primary.opacity(0.1))
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.12), value: isHovered)
+            }
+            .buttonStyle(.plain)
+            .onContinuousHover { phase in
+                isHovered = phase != .ended
+                Self.cursor(after: phase == .ended ? .ended : .moved, wasHovered: isHovered)?.nsCursor.set()
+            }
+            // A click navigates the link away while the pointer is still on it; no `.ended` follows,
+            // so without this the hand cursor sticks on the next screen.
+            .onDisappear { Self.cursor(after: .disappeared, wasHovered: isHovered)?.nsCursor.set() }
+            .help(hint)
+            .accessibilityLabel(accessibilityName.map { "\($0), \(hint)" } ?? hint)
+        } else {
+            content
+        }
+    }
+}
+
+extension DexEntryLink {
+    enum HoverEvent { case moved, ended, disappeared }
+    enum Cursor {
+        case hand, arrow
+        var nsCursor: NSCursor { self == .hand ? .pointingHand : .arrow }
+    }
+
+    /// The cursor to set after a hover event, or nil to leave it alone. `set()` (not push/pop) so
+    /// nothing can stay stacked; disappearing only resets a cursor this link set itself.
+    static func cursor(after event: HoverEvent, wasHovered: Bool) -> Cursor? {
+        switch event {
+        case .moved: .hand
+        case .ended: .arrow
+        case .disappeared: wasHovered ? .arrow : nil
+        }
+    }
+}
+
 /// 팝오버 상단 — 현재 포켓몬 + 진화 진행 + 부화/진화 연출.
+@MainActor
 struct CompanionHeader: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(PopoverNavigation.self) private var navigation
-    @State private var hovering = false
     let store: CompanionStore
+    /// Opens a species' Pokédex detail page (`PopoverNavigation.openDexEntry`). nil = sprites inert.
+    var onOpenDexEntry: ((String) -> Void)? = nil
+    var onTrainer: (() -> Void)? = nil
+    /// Injectable so render tests stay offline and away from the real sprite cache.
+    var spriteStore: SpriteStore = .shared
     // 연출 상태 — 부화/진화 순간 흰 플래시 + 스프링 스케일(본가 진화 신 오마주)
     @State private var flashOpacity: Double = 0
     @State private var celebScale: CGFloat = 1
@@ -462,28 +683,169 @@ struct CompanionHeader: View {
     @State private var seenMintSeq = -1
     @State private var mintSparkle = false
 
+    /// Hover tooltip for the growth bars: "X / Y · Z%". Used is clamped to total (egg usage can
+    /// overshoot while a hatch retry is pending) and the percent floors, so 100% means done.
+    nonisolated static func progressDetail(used: Int, total: Int) -> String {
+        let used = min(used, total)
+        let percent = total > 0 ? used * 100 / total : 0
+        return "\(TokenFormatter.compact(used)) / \(TokenFormatter.compact(total)) · \(percent)%"
+    }
+
     /// 부화 임박(90%+) — 알이 흔들리고 문구가 바뀐다.
     private var eggImminent: Bool { store.isEgg && store.eggProgress >= 0.9 }
 
     var body: some View {
+        // Computed once per render and shared by the big sprite and the evolution line.
+        let dexLinks = onOpenDexEntry == nil ? [:] : store.dexLinkTargets
         VStack(alignment: .leading, spacing: 6) {
-            Button { navigation.showsTrainerCard.toggle() } label: {
-                summary
-                    .contentShape(Rectangle())
+            HStack(alignment: .center, spacing: 12) {
+                SpriteView(speciesID: store.currentSpeciesID, size: 76, bob: true, animated: true,
+                           shiny: store.currentIsShiny, spriteStore: spriteStore, form: store.currentForm,
+                           back: store.facesBack)
+                    .frame(width: 76, height: 76)
+                    .background(Color.secondary.opacity(0.05), in: Circle())
+                    .overlay {
+                        Circle().stroke(Color.secondary.opacity(0.16), lineWidth: 3)
+                        Circle().trim(from: 0, to: store.isEgg ? store.eggProgress : store.progress)
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .rotationEffect(.degrees(eggImminent && eggWiggle ? 5 : (eggImminent ? -5 : 0)))
+                    .scaleEffect(celebScale)
+                    .overlay(RoundedRectangle(cornerRadius: 12).fill(.white).opacity(flashOpacity))
+                    .overlay(alignment: .topTrailing) {
+                        if shinyBurst {
+                            Text("✨").font(.system(size: 22))
+                                .transition(.scale.combined(with: .opacity))
+                                .offset(x: 6, y: -6)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if dittoBurst {
+                            Text("🎭").font(.system(size: 26))
+                                .transition(.scale.combined(with: .opacity))
+                                .offset(y: -12)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if candyXPShown {
+                            Text("+\(TokenFormatter.compact(candyXPAmount)) XP")
+                                .font(.caption.weight(.bold)).foregroundStyle(.orange)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.regularMaterial, in: Capsule())
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                                .offset(y: -16)
+                        }
+                    }
+                    .overlay {
+                        if mintSparkle {
+                            ZStack {
+                                Text("✨").font(.system(size: 22)).offset(x: -11, y: -9)
+                                Text("✨").font(.system(size: 15)).offset(x: 13, y: 5)
+                                Text("✨").font(.system(size: 12)).offset(x: 1, y: 13)
+                            }
+                            .transition(.scale.combined(with: .opacity))
+                        }
+                    }
+                    // Outermost, so the celebration overlays and animations above stay intact.
+                    // An egg has no species (nil) and therefore no link.
+                    .modifier(DexEntryLink(
+                        target: store.currentSpeciesID.flatMap { dexLinks[$0] },
+                        hint: store.l.dexOpenEntryHint, accessibilityName: store.displayName,
+                        cornerRadius: 12, open: onOpenDexEntry))
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(store.isEgg ? store.l.eggTitle : store.displayName).font(.headline)
+                        if store.currentIsShiny { Text("✨").font(.system(size: 11)) }
+                        if let r = store.rarity {
+                            Badge(store.l.rarityLabel(r).uppercased(), tint: .rarity(r))
+                        }
+                        if let onTrainer {
+                            Spacer(minLength: 0)
+                            Button(action: onTrainer) {
+                                Image(systemName: "person.crop.circle")
+                                    .font(.title3).frame(width: 24, height: 24)
+                            }.buttonStyle(.borderless)
+                                .help(store.l.trainerCard).accessibilityLabel(store.l.trainerCard)
+                        }
+                    }
+                    if store.hasActive, let id = store.currentSpeciesID, let details = store.pokemonDetailsByID[id] {
+                        TypeBadges(types: details.types, language: store.language)
+                        if !PokemonForm.isDefault(store.currentForm, speciesID: id) {
+                            Text(store.l.defaultFormDataNote)
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if store.hasActive {
+                        // 단계 + 성격(부화 시 확정된 개체 아이덴티티)
+                        let nature = store.currentNature.map { " · \($0.name(store.language))" } ?? ""
+                        HStack(spacing: 5) {
+                            Text(store.stageText + nature).font(.caption2).foregroundStyle(.secondary)
+                            if let multiplier = store.growthMultiplier {
+                                Badge(store.l.growthBoost(multiplier), tint: .orange, style: .tinted)
+                                    .fixedSize()
+                            }
+                        }
+                        LabeledProgressBar(value: store.progress,
+                                           label: Self.progressDetail(used: store.state.active?.usedAtStage ?? 0,
+                                                                      total: store.threshold))
+                        if store.tokensToNext > 0 {
+                            let amount = TokenFormatter.compact(store.tokensToNext)
+                            Text(store.isFinalStage ? store.l.toGraduation(amount) : store.l.toNextEvolution(amount))
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    } else {
+                        // 알 인큐베이션 — 부화까지 진행 (임박 시 문구·색 전환)
+                        HStack(spacing: 6) {
+                            Text(eggImminent ? store.l.eggImminent : store.l.eggIncubating)
+                                .font(.caption2)
+                                .foregroundStyle(eggImminent ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                            // 등급 보증 알이면 무엇을 품고 있는지 — 도감 칩과 같은 라벨·색.
+                            // 알 스프라이트는 한 장뿐이라 등급 구분은 이 배지가 유일한 신호다.
+                            if let guarantee = store.eggGuarantee {
+                                Badge(store.l.eggGuaranteeHint(guarantee), tint: .rarity(guarantee))
+                            }
+                        }
+                        LabeledProgressBar(value: store.eggProgress,
+                                           label: Self.progressDetail(used: store.state.eggUsage,
+                                                                      total: store.eggHatchThreshold))
+                        if store.isEgg, store.isHatchRetryDelayed {
+                            Text(store.l.eggHatchDelayed)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(store.l.eggToHatch(TokenFormatter.compact(store.eggTokensToHatch)))
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        // 첫 실행(적립 0) — 정적 알 앞에서 "고장났나" 오해 방지용 한 줄 안내
+                        if !store.eggStarted {
+                            Text(store.l.eggFirstRunHint(TokenFormatter.compact(store.eggHatchThreshold)))
+                                .font(.caption2).foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Text(statusLine).font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
             }
-            .buttonStyle(.plain).help(store.l.trainerCard)
-            .accessibilityHint(store.l.trainerCard)
-            .accessibilityAddTraits(navigation.showsTrainerCard ? .isSelected : [])
-            .onHover { hovering = $0 }
             if store.hasActive, !store.lineNodes.isEmpty {
                 // 폭을 안 주면 분기 라인(이브이)이 넘쳐 팝오버 콘텐츠 전체가 좌우로 잘린다.
-                EvoLineView(nodes: store.lineNodes, mysteryLabel: store.l.unknownNextEvolution, shiny: store.currentIsShiny,
-                            maxWidth: PopoverMetrics.contentWidth)
+                EvoLineView(nodes: store.lineNodes, mysteryLabel: store.l.unknownNextEvolution,
+                            language: store.language, shiny: store.currentIsShiny,
+                            maxWidth: PopoverMetrics.scrollContentWidth, form: store.currentForm,
+                            dexLinks: dexLinks, onOpenDexEntry: onOpenDexEntry, spriteStore: spriteStore)
             }
             if let g = store.justGraduated {
                 Text(store.l.graduated(g))
                     .font(.caption2).foregroundStyle(.orange)
             }
+        }
+        // Types come from PokéAPI details; cached after the first fetch. Same ID as the sprite,
+        // so a disguised Ditto shows its disguise's types.
+        .task(id: store.currentSpeciesID) {
+            if store.hasActive, let id = store.currentSpeciesID { await store.loadPokemonDetails(speciesID: id) }
         }
         .onAppear {
             playCelebrationIfNeeded()
@@ -495,130 +857,14 @@ struct CompanionHeader: View {
         .onChange(of: store.candyFeedbackSeq) { showCandyXPIfNeeded() }
         .onChange(of: store.mintFeedbackSeq) { showMintIfNeeded() }
         .onChange(of: eggImminent) { syncEggWiggle() }
-        .onChange(of: reduceMotion) { syncEggWiggle() }
+        .task(id: store.currentForm) { await store.loadActiveFormNames() }   // The title names the form.
     }
 
-    private var summary: some View {
-        HStack(alignment: .center, spacing: 12) {
-            SpriteView(speciesID: store.currentSpeciesID, size: store.isEgg ? 50 : 64, bob: true, animated: true,
-                       shiny: store.currentIsShiny)
-                .rotationEffect(.degrees(eggImminent && !reduceMotion ? (eggWiggle ? 5 : -5) : 0))
-                .frame(width: 76, height: 76)
-                .background {
-                    Circle().fill(Color.accentColor.opacity(hovering ? 0.09 : 0.035))
-                    Circle().strokeBorder(.quaternary, lineWidth: 4)
-                }
-                .overlay {
-                    Circle()
-                        .trim(from: 0, to: progress)
-                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .padding(2)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: progress)
-                }
-                .accessibilityHidden(true)
-                .scaleEffect(celebScale)
-                .overlay(Circle().fill(.white).opacity(flashOpacity))
-                .overlay(alignment: .topTrailing) {
-                    if shinyBurst {
-                        Text("✨").font(.system(size: 22))
-                            .transition(.scale.combined(with: .opacity))
-                            .offset(x: 6, y: -6)
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if dittoBurst {
-                        Text("🎭").font(.system(size: 26))
-                            .transition(.scale.combined(with: .opacity))
-                            .offset(y: -12)
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if candyXPShown {
-                        Text("+\(TokenFormatter.compact(candyXPAmount)) XP")
-                            .font(.caption.weight(.bold)).foregroundStyle(.orange)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.regularMaterial, in: Capsule())
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                            .offset(y: -16)
-                    }
-                }
-                .overlay {
-                    if mintSparkle {
-                        ZStack {
-                            Text("✨").font(.system(size: 22)).offset(x: -11, y: -9)
-                            Text("✨").font(.system(size: 15)).offset(x: 13, y: 5)
-                            Text("✨").font(.system(size: 12)).offset(x: 1, y: 13)
-                        }
-                        .transition(.scale.combined(with: .opacity))
-                    }
-                }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(store.isEgg ? store.l.eggTitle : store.displayName)
-                        .font(.system(size: 15, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                    if store.currentIsShiny { Text("✨").font(.system(size: 11)) }
-                    if let r = store.rarity {
-                        HStack(spacing: 4) {
-                            Circle().fill(rarityColor(r)).frame(width: 6, height: 6)
-                            Text(store.l.rarityLabel(r)).font(.caption).foregroundStyle(.secondary)
-                        }.fixedSize()
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: navigation.showsTrainerCard ? "chevron.up" : "chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(hovering ? Color.accentColor : Color.secondary)
-                }
-                HStack(spacing: 5) {
-                    if store.hasActive {
-                        Text(store.stageText)
-                        if let nature = store.currentNature {
-                            Text("· \(nature.name(store.language))")
-                        }
-                    } else {
-                        Text(eggImminent ? store.l.eggImminent : store.l.eggIncubating.replacingOccurrences(of: "🥚 ", with: ""))
-                        if let guarantee = store.eggGuarantee {
-                            Circle().fill(rarityColor(guarantee)).frame(width: 6, height: 6)
-                            Text(store.l.eggGuaranteeHint(guarantee)).font(.caption)
-                        }
-                    }
-                    Text("·").accessibilityHidden(true)
-                    Text(progress, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
-                        .monospacedDigit().foregroundStyle(.primary)
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1).minimumScaleFactor(0.8)
-                if store.hasActive {
-                    if store.tokensToNext > 0 {
-                        let amount = TokenFormatter.compact(store.tokensToNext)
-                        Text(store.isFinalStage ? store.l.toGraduation(amount) : store.l.toNextEvolution(amount))
-                            .font(.callout)
-                    }
-                    Text(statusLine).font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(store.l.eggToHatch(TokenFormatter.compact(store.eggTokensToHatch)))
-                        .font(.callout)
-                    if !store.eggStarted {
-                        Text(store.l.eggFirstRunHint)
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var progress: Double {
-        min(1, max(0, store.isEgg ? store.eggProgress : store.progress))
-    }
-
+    /// 부화/진화 연출 1회 재생 — 흰 플래시 페이드아웃 + 스프링 팝. shiny 부화는 ✨ 버스트 추가.
     private func playCelebrationIfNeeded() {
         guard let c = store.celebration, store.celebrationSeq != seenSeq else { return }
         seenSeq = store.celebrationSeq
         store.consumeCelebration()
-        guard !reduceMotion else { return }
         flashOpacity = 0.85
         celebScale = 0.6
         withAnimation(.easeOut(duration: 0.8)) { flashOpacity = 0 }
@@ -670,7 +916,7 @@ struct CompanionHeader: View {
     }
 
     private func syncEggWiggle() {
-        if eggImminent && !reduceMotion {
+        if eggImminent {
             withAnimation(.easeInOut(duration: 0.35).repeatForever(autoreverses: true)) { eggWiggle = true }
         } else {
             withAnimation(.default) { eggWiggle = false }
@@ -686,61 +932,122 @@ struct CompanionHeader: View {
         case .focus:   return l.statusFocus
         case .tired:   return l.statusTired
         case .sleep:   return l.statusSleep
+        case .sulk:    return l.statusSulk
         case .levelUp: return store.justEvolvedTo.map { l.statusEvolved($0) } ?? l.statusGrew
         }
     }
 }
 
-/// Keep the filter label visible even when the rarity color is hard to distinguish.
+/// 희귀도 1종 캡슐 — 색 점 + 라벨 + 개수. 선택 시 원색 링 + 체크마크로 강조.
+/// (solid 채움 대신 링+체크 — green/orange 위 흰 텍스트 대비 문제 회피 + 라이트/다크 양쪽 가독.
+///  텍스트는 .primary 라 모드 자동 적응, 색 정체성은 점·링·체크로 유지 → 엔트리 배지와 안 어긋남.)
+/// 0이면 흐리게(필터 불가).
+@MainActor
 struct RarityTally: View {
     let label: String
     let count: Int
     let color: Color
-    var isSelected: Bool = false
+    var isSelected: Bool = false      // 이 희귀도로 필터 활성 → 원색 링 + 체크
     var body: some View {
         HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label).font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+            Text("\(count)").font(.system(size: 11, weight: .bold))
             if isSelected {
-                Image(systemName: "checkmark").font(.system(size: 8, weight: .bold))
-            } else {
-                Circle().fill(color).frame(width: 6, height: 6)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9, weight: .bold)).foregroundStyle(color)
             }
-            Text(label)
-            Text("\(count)").fontWeight(.semibold).fixedSize()
         }
-        .lineLimit(1).minimumScaleFactor(0.8)
-        .font(.system(size: 10))
-        .padding(.horizontal, 4).padding(.vertical, 4)
-        .background(isSelected ? Color.accentColor.opacity(0.15) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 5))
-        .contentShape(Rectangle())
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(color.opacity(isSelected ? 0.22 : 0.12))
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(isSelected ? color : color.opacity(0.35),
+                                        lineWidth: isSelected ? 1.5 : 0.5))
+        .opacity(count == 0 ? 0.4 : 1)
+    }
+}
+
+/// 세대(지역)별 도감 진행 캡슐 — "관동 87/151". 완성 시 🏅, 이로치 완성 시 ✨ 를 덧붙인다.
+/// 희귀도 캡슐(RarityTally)과 같은 시각 언어를 쓰되 색 대신 완성 상태로 강조한다.
+@MainActor
+struct RegionTally: View {
+    let label: String
+    let completion: DexCompletion
+    var isSelected: Bool = false
+    private var accent: Color { completion.isComplete ? .green : .secondary }
+    var body: some View {
+        HStack(spacing: 3) {
+            if completion.isShinyComplete {
+                Text("✨").font(.system(size: 10))
+            } else if completion.isComplete {
+                Text("🏅").font(.system(size: 10))
+            }
+            Text(label).font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+            Text("\(completion.owned)/\(completion.total)")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(completion.isComplete ? accent : .secondary)
+            if isSelected {
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accent)
+            }
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(accent.opacity(isSelected ? 0.22 : (completion.isComplete ? 0.14 : 0.08)))
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(isSelected ? accent : accent.opacity(0.35),
+                                        lineWidth: isSelected ? 1.5 : 0.5))
+        .opacity(completion.owned == 0 ? 0.5 : 1)
+    }
+}
+
+/// 헤더의 완성 메달 — 전국·안농 등 획득한 배지를 이모지 캡슐로 보여준다(순수 장식).
+@MainActor
+struct DexBadgeMedal: View {
+    let emoji: String
+    let help: String
+    var body: some View {
+        Text(emoji)
+            .font(.system(size: 12))
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(Color.yellow.opacity(0.14))
+            .clipShape(Capsule())
+            .overlay(Capsule().strokeBorder(Color.yellow.opacity(0.5), lineWidth: 0.5))
+            .help(help)
     }
 }
 
 /// 포획 로그 요약 헤더 — 총 개체 수 + 희귀도별 개체 수 캡슐.
 /// 개수 단위가 개체(store.dexCount)라 종 단위인 도감 헤더와 공유하지 않는다.
+@MainActor
 struct DexSummaryHeader: View {
     let store: CompanionStore
     let selected: Rarity?                  // nil = 필터 없음(전체)
     let onSelect: (Rarity) -> Void         // 캡슐 탭 → 토글
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(store.l.dexTotal(store.dexEntries.count))
-                .font(.callout.weight(.medium))
-                .padding(.leading, 4)
-            HStack(spacing: 4) {
-                ForEach(rarityDisplayOrder, id: \.self) { r in
-                    let count = store.dexCount(r)
-                    Button { onSelect(r) } label: {
-                        RarityTally(
-                            label: store.l.rarityLabel(r), count: count, color: rarityColor(r),
-                            isSelected: selected == r)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(count == 0)          // 0마리 희귀도는 필터 불가
-                    .help(store.l.dexFilterHint)
-                }
+            HStack(spacing: 6) {
+                Text(store.l.catchLogTitle).font(.callout.weight(.semibold))
+                Text(store.l.dexTotal(store.dexEntries.count))
+                    .font(.caption).foregroundStyle(.secondary)
             }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(rarityDisplayOrder, id: \.self) { r in
+                        let count = store.dexCount(r)
+                        Button { onSelect(r) } label: {
+                            RarityTally(
+                                label: store.l.rarityLabel(r), count: count, color: rarityColor(r),
+                                isSelected: selected == r)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(count == 0)          // 0마리 희귀도는 필터 불가
+                        .help(store.l.dexFilterHint)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -748,103 +1055,295 @@ struct DexSummaryHeader: View {
 /// 컬렉션 탭 — 도감과 포획 로그를 하위 세그먼트로 전환한다.
 ///
 /// 두 화면은 같은 데이터를 다른 축으로 본다:
-///  - **도감**: 종 1개 = 1칸. 같은 라인을 여러 번 키워도 한 칸으로 접힌다(종 정보만).
+///  - **도감**: 종 1개 = 1칸. 안농의 28개 글자는 상세 화면에서 모아 본다.
 ///  - **로그**: 개체 1마리 = 1행. 같은 라인이 여러 행으로 나오는 게 정상 — 성격·획득 시각처럼
 ///    개체에 딸린 정보는 여기에만 있다.
 /// 상위 탭(PopoverTab)은 그대로 4개 — 세그먼트 폭(332/2)이 넉넉해 탭바를 늘릴 필요가 없다.
+@MainActor
 struct CollectionView: View {
     let store: CompanionStore
     let navigation: PopoverNavigation
-    /// 로그 전용 희귀도 필터. 도감은 개수 단위가 종이라 자기 필터를 따로 갖는다(DexGridView).
     @State private var selectedRarity: Rarity?
+    @State private var selectedRegion: PokedexRegion?
+    @State private var searchText = ""
+    @State private var shinyOnly = false
+    @State private var dexSort: CompanionStore.DexSortOption = .numberAsc
+    @State private var logSort: CompanionStore.CatchLogSortOption = .recentFirst
+    /// The species whose detail page was just closed. The detail page replaces the grid, so Back
+    /// rebuilds it; this makes it reopen on that species' page instead of page 1. Used once, and set
+    /// only when Back lands on the grid: the grid's appearance is what clears it.
+    @State private var dexReturnAnchor: String?
+    /// Same for the catch log: the row (`DexEntry.id`) that opened the detail page, scrolled back
+    /// into view when Back rebuilds the log. Used once.
+    @State private var logReturnAnchor: String?
 
     /// 도감·로그 공통 높이 — 상점·가방과 같은 520. 세그먼트를 전환할 때도, 탭을 넘나들 때도
     /// 팝오버가 리사이즈되지 않는다.
-    ///
-    /// 예산: 520 − 세그먼트 24 − 헤더 39 − 하단 줄 18 − 간격 24 = 격자 415. 6행 spacing 4 면
-    /// 행이 65.8 이고, 칸 여백 6 과 이름 12 를 빼면 스프라이트에 47.8 이 남는다(현재 44).
-    private static let contentHeight: CGFloat = 486
+    private static let contentHeight: CGFloat = 520
 
-    /// 선택된 희귀도만 노출(없으면 전체). 상단 캡슐 토글로 설정.
     private var visibleEntries: [DexEntry] {
-        guard let r = selectedRarity else { return store.dexEntriesSorted }
-        return store.dexEntriesSorted.filter { $0.rarity == r }
+        store.filteredDexEntries(
+            query: searchText,
+            rarity: selectedRarity,
+            shinyOnly: shinyOnly,
+            sort: logSort
+        )
+    }
+
+    private var isCustomSortActive: Bool {
+        navigation.showingCollectionLog ? logSort != .recentFirst : dexSort != .numberAsc
+    }
+
+    private func resetFilters() {
+        searchText = ""
+        shinyOnly = false
+        selectedRarity = nil
+        selectedRegion = nil
+        dexSort = .numberAsc
+        logSort = .recentFirst
     }
 
     var body: some View {
         @Bindable var nav = navigation
         if store.dexEntries.isEmpty {
-            emptyState   // 둘 다 비어 있으니 세그먼트를 그리지 않는다
+            emptyState
+        } else if let id = nav.dexDetailCollectionID,
+                  let species = store.dexSpecies.first(where: { $0.collectionID == id }) {
+            PokemonDetailView(store: store, species: species) {
+                // Back to the log would leave it for the next switch to the grid.
+                if !nav.showingCollectionLog { dexReturnAnchor = id }
+                nav.dexDetailCollectionID = nil
+            }
+                .id(species.collectionID)
+                .frame(height: Self.contentHeight)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker(store.l.collection, selection: $nav.showingCollectionLog) {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("", selection: $nav.showingCollectionLog) {
                     Text(store.l.dexTitle).tag(false)
                     Text(store.l.catchLogTitle).tag(true)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: .infinity)
-                if nav.showingCollectionLog { catchLog } else { DexGridView(store: store) }
+                .fitsPopoverColumn()
+
+                filterToolbar
+
+                if nav.showingCollectionLog {
+                    catchLog
+                } else {
+                    DexGridView(
+                        store: store,
+                        searchText: searchText,
+                        shinyOnly: shinyOnly,
+                        sortOption: dexSort,
+                        selectedRarity: $selectedRarity,
+                        selectedRegion: $selectedRegion,
+                        returnAnchor: dexReturnAnchor,
+                        onSelectSpecies: { sp in nav.dexDetailCollectionID = sp.collectionID },
+                        onResetFilters: resetFilters
+                    )
+                    // The grid kept its own copy of the anchor; a later rebuild (segment switch) starts on page 1.
+                    .onAppear { dexReturnAnchor = nil }
+                }
             }
             .frame(height: Self.contentHeight)
+            // Switching segment drops the open detail page — `PopoverNavigation.showingCollectionLog`.
+        }
+    }
+
+    private var filterToolbar: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13))
+                TextField(store.l.dexSearchPlaceholder, text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .font(.system(size: 13))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(store.l.clearFilters)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 0.5)
+            )
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    shinyOnly.toggle()
+                }
+            } label: {
+                Image(systemName: shinyOnly ? "sparkles" : "sparkle")
+                    .font(.system(size: 13, weight: shinyOnly ? .bold : .regular))
+                    .foregroundStyle(shinyOnly ? Color.yellow : Color.secondary)
+                    .frame(width: 16, height: 16)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(shinyOnly ? Color.yellow.opacity(0.18) : Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(shinyOnly ? Color.yellow.opacity(0.6) : Color.secondary.opacity(0.2), lineWidth: 0.5)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(store.l.filterShinyOnly)
+            .accessibilityLabel(store.l.filterShinyOnly)
+
+            Menu {
+                if navigation.showingCollectionLog {
+                    ForEach(CompanionStore.CatchLogSortOption.allCases) { option in
+                        Button {
+                            logSort = option
+                        } label: {
+                            HStack {
+                                Text(store.l.label(for: option))
+                                if logSort == option {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(CompanionStore.DexSortOption.allCases) { option in
+                        Button {
+                            dexSort = option
+                        } label: {
+                            HStack {
+                                Text(store.l.label(for: option))
+                                if dexSort == option {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 13))
+                    .foregroundStyle(isCustomSortActive ? Color.accentColor : Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(isCustomSortActive ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(isCustomSortActive ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.2), lineWidth: 0.5)
+                    )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(store.l.sortTitle)
+            .accessibilityLabel(store.l.sortTitle)
         }
     }
 
     /// 포획 로그 — 개체 단위 기록. 필터(요약 헤더)는 고정, 목록만 스크롤한다
-    /// (아래로 내리는 중에도 희귀도 필터를 토글할 수 있다).
     private var catchLog: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let dexLinks = store.dexLinkTargets   // once for all rows, not per row
+        return VStack(alignment: .leading, spacing: 6) {
             DexSummaryHeader(store: store, selected: selectedRarity) { r in
                 withAnimation(.easeInOut(duration: 0.15)) {
                     selectedRarity = (selectedRarity == r) ? nil : r
                 }
             }
-            // maxHeight 는 팝오버 재오픈 시 ScrollView fitting size 가 작게 잡혀 크기가 줄어드는
-            // 문제가 있어, 바깥 VStack 을 height 로 고정해 스크롤 영역이 나머지를 채우게 한다.
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        Color.clear.frame(height: 0).id("dexTop")   // 스크롤 최상단 앵커
-                        ForEach(visibleEntries) { entry in
-                            DexEntryRow(store: store, entry: entry)
+            if visibleEntries.isEmpty {
+                emptySearchResults
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            Color.clear.frame(height: 0).id("dexTop")
+                            ForEach(visibleEntries) { entry in
+                                // Keeps the segment, so Back from the detail page returns to the log.
+                                DexEntryRow(store: store, entry: entry, dexLinks: dexLinks) {
+                                    logReturnAnchor = entry.id
+                                    navigation.dexDetailCollectionID = $0
+                                }
+                            }
                         }
+                        .reservesScrollerLane()
                     }
-                }
-                .frame(maxHeight: .infinity)
-                // 필터 토글 시 목록 최상단으로 — 이전 스크롤 위치가 새 필터 결과 밖이어도 처음부터 보이게.
-                .onChange(of: selectedRarity) {
-                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("dexTop", anchor: .top) }
+                    .frame(maxHeight: .infinity)
+                    .task {
+                        guard let anchor = logReturnAnchor else { return }
+                        logReturnAnchor = nil
+                        // The first scroll is placed with estimated heights for the lazy rows. The
+                        // rows it reveals are measured afterwards and push the target off its spot
+                        // (a row short on CI), so scroll again once they have been laid out.
+                        proxy.scrollTo(anchor, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(50))
+                        proxy.scrollTo(anchor, anchor: .center)
+                    }
+                    // 필터·검색·정렬 변경 시 새 결과를 처음부터 보여준다.
+                    .onChange(of: selectedRarity) {
+                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("dexTop", anchor: .top) }
+                    }
+                    .onChange(of: searchText) {
+                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("dexTop", anchor: .top) }
+                    }
+                    .onChange(of: shinyOnly) {
+                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("dexTop", anchor: .top) }
+                    }
+                    .onChange(of: logSort) {
+                        withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("dexTop", anchor: .top) }
+                    }
                 }
             }
         }
     }
 
-    /// Show progress towards the first entry and a way back to training.
-    private var emptyState: some View {
+    private var emptySearchResults: some View {
         VStack(spacing: 8) {
-            SpriteView(speciesID: nil, size: 44)
-                .frame(width: 66, height: 66)
-                .background(Circle().fill(Color.accentColor.opacity(0.05)))
-                .overlay {
-                    Circle().strokeBorder(.quaternary, lineWidth: 3)
-                    Circle().trim(from: 0, to: min(1, max(0, store.eggProgress)))
-                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90)).padding(1.5)
+            Spacer()
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 24))
+                .foregroundStyle(.tertiary)
+            Text(store.l.noSearchResults)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            Button(store.l.clearFilters) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    resetFilters()
                 }
-                .accessibilityHidden(true)
-            Text(store.l.dexEmptyTitle).font(.headline)
-            Text(store.l.dexEmptyHint).font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button(store.l.home) { navigation.tab = .home }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                .tint(.accentColor).padding(.top, 4)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            Spacer()
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity, minHeight: 208)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 빈 도감 — 안내 마스코트(피카츄, PokéAPI) + 포켓몬을 모으라는 문구.
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            SpriteView(speciesID: 25, size: 96, animated: true)
+            Text(store.l.dexEmptyTitle).font(.callout.weight(.semibold))
+            Text(store.l.dexEmptyHint)
+                .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
     }
 }
 
+/// 도감 하단의 대표 설정 액션. 문구는 툴팁·접근성에 유지하되 시각적으로는 아이콘만 써서,
+/// 긴 en/es 문구가 선택한 종의 이름·희귀도를 밀어내지 않게 한다.
+@MainActor
 struct RepresentativeFooterButton: View {
     let localization: L
     let isRepresentative: Bool
@@ -867,123 +1366,305 @@ struct RepresentativeFooterButton: View {
     }
 }
 
-/// 도감 — 보유 종만 도감 번호순으로, 한 페이지 24칸(4열×6행) 고정 격자.
-///
-/// 페이지식이라 ScrollView 를 쓰지 않는다 — 팝오버 재오픈 시 fitting size 가 줄어드는 기존 결함을
-/// 우회(고정 높이 + maxHeight)가 아니라 회피로 피한다. 페이지 크기가 고정이라 모든 칸이 항상
-/// 렌더되므로 지연 격자(LazyVGrid)도 필요 없다 — 평범한 VStack/HStack 으로 동기 렌더한다.
-/// 미보유 종은 아예 그리지 않는다(물음표·실루엣 칸 없음).
-/// Use the system search field so Escape and the inline clear button also
-/// update the result count, filter and current page.
-private struct DexSearchField: NSViewRepresentable {
-    let placeholder: String
-    @Binding var text: String
+/// 도감 페이지 셰브론. `.plain` 버튼은 라벨 프레임만 클릭되는데 13pt 셰브론은 약 7×12pt 라
+/// 클릭이 자주 빗나갔다(#379). 글리프는 그대로 두고 히트 영역만 `hitSize` 정사각형으로 넓힌다.
+/// 푸터는 18pt 높이로 고정돼 있어 넘치는 부분은 레이아웃을 밀지 않고 위아래로 겹친다.
+@MainActor
+struct DexPageButton: View {
+    static let hitSize: CGFloat = 28
+    /// 13pt 셰브론 글리프(약 7pt 폭) 양옆에 생기는 히트 영역 여백.
+    static let edgeInset: CGFloat = 10
 
-    @MainActor final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var query: Binding<String>
-        init(_ text: Binding<String>) { query = text }
+    let forward: Bool
+    let label: String
+    let action: () -> Void
 
-        func controlTextDidChange(_ notification: Notification) {
-            if let field = notification.object as? NSSearchField { query.wrappedValue = field.stringValue }
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: forward ? "chevron.right" : "chevron.left")
+                .frame(width: Self.hitSize, height: Self.hitSize)
+                .contentShape(Rectangle())
         }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator($text) }
-
-    func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
-        field.delegate = context.coordinator
-        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return field
-    }
-
-    func updateNSView(_ field: NSSearchField, context: Context) {
-        field.placeholderString = placeholder
-        field.setAccessibilityLabel(placeholder)
-        if field.stringValue != text { field.stringValue = text }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
+/// Turns scroll-wheel / trackpad events into single page steps for the Dex grid.
+/// `scrollingDeltaY` already reflects the natural-scrolling setting, so a negative delta always
+/// means "move the content up" (reveal what comes next), exactly like a list would.
+struct DexScrollPager {
+    /// Accumulated trackpad distance (pt) before a gesture flips the page.
+    static let preciseThreshold: CGFloat = 24
+
+    private var accumulated: CGFloat = 0
+    private var firedThisGesture = false
+
+    /// +1 = next page, -1 = previous page, 0 = no change.
+    mutating func step(deltaY: CGFloat, precise: Bool,
+                       phase: NSEvent.Phase, momentumPhase: NSEvent.Phase) -> Int {
+        // Wheel notch: one event per notch, one page per notch.
+        guard precise else { return Self.direction(deltaY) }
+        // The momentum tail belongs to a gesture that has already paged.
+        guard momentumPhase.isEmpty else { return 0 }
+        if phase.contains(.began) || phase.contains(.mayBegin) {
+            accumulated = 0
+            firedThisGesture = false
+        }
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            accumulated = 0
+            firedThisGesture = false
+            return 0
+        }
+        guard !firedThisGesture else { return 0 }
+        accumulated += deltaY
+        guard abs(accumulated) >= Self.preciseThreshold else { return 0 }
+        let result = Self.direction(accumulated)
+        accumulated = 0
+        // Phase-less precise devices have no gesture boundary, so only latch real gestures.
+        firedThisGesture = !phase.isEmpty
+        return result
+    }
+
+    static func pageAfterScroll(current: Int, pageCount: Int, step: Int) -> Int {
+        min(max(0, current + step), max(0, pageCount - 1))
+    }
+
+    /// The page that shows `id` — where Back from a detail page lands. 0 when `id` is nil or
+    /// filtered out, the same page a fresh grid opens on.
+    static func page(containing id: String?, in ids: [String], pageSize: Int) -> Int {
+        guard let id, let index = ids.firstIndex(of: id) else { return 0 }
+        return index / pageSize
+    }
+
+    private static func direction(_ deltaY: CGFloat) -> Int {
+        deltaY < 0 ? 1 : (deltaY > 0 ? -1 : 0)
+    }
+}
+
+/// Background view that feeds scroll events over its bounds to `onStep`. A local monitor (not a
+/// `scrollWheel(with:)` override) keeps clicks and hover on the cells above it untouched.
+private struct ScrollWheelPager: NSViewRepresentable {
+    let onStep: (Int) -> Void
+
+    func makeNSView(context: Context) -> PagerView { PagerView() }
+    func updateNSView(_ view: PagerView, context: Context) { view.onStep = onStep }
+
+    final class PagerView: NSView {
+        var onStep: ((Int) -> Void)?
+        private var pager = DexScrollPager()
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      self.bounds.contains(self.convert(event.locationInWindow, from: nil))
+                else { return event }
+                let step = self.pager.step(deltaY: event.scrollingDeltaY,
+                                           precise: event.hasPreciseScrollingDeltas,
+                                           phase: event.phase, momentumPhase: event.momentumPhase)
+                if step != 0 { self.onStep?(step) }
+                return nil
+            }
+        }
+    }
+}
+
+/// 도감 — 보유 종만 도감 번호순으로, 한 페이지 16칸(4열×4행) 고정 격자.
+@MainActor
 private struct DexGridView: View {
     let store: CompanionStore
-    @State private var selectedRarity: Rarity?
-    @State private var query = ""
-    @State private var page = 0
+    let searchText: String
+    let shinyOnly: Bool
+    let sortOption: CompanionStore.DexSortOption
+    @Binding var selectedRarity: Rarity?
+    @Binding var selectedRegion: PokedexRegion?
+    let onSelectSpecies: (CompanionStore.DexSpecies) -> Void
+    let onResetFilters: () -> Void
 
+    /// nil = the page that shows `returnAnchor` (Back from a detail page). Paging or filtering sets it.
+    @State private var page: Int?
+    /// The species whose detail page was just closed. Only picks the page; nothing is selected.
+    /// State, not a `let`: the parent clears its copy once the grid appears, which must not move the page.
+    @State private var returnAnchor: String?
     /// 선택한 칸 — 하단 줄에 희귀도를 띄우고, 이로치를 잡은 종이면 스프라이트를 그 색으로 바꾼다.
-    @State private var selectedID: Int?
+    @State private var selectedID: String?
 
     private static let columns = 4
-    private static let rows = 6
-    private static let pageSize = columns * rows      // 24
+    private static let rows = 4
+    private static let pageSize = columns * rows      // 16
     private static let spacing: CGFloat = 4
 
+    /// `returnAnchor` = the species whose detail page was just closed. The grid opens on its page,
+    /// set here rather than in `onAppear`, which would flash page 1 for a frame first.
+    init(store: CompanionStore, searchText: String, shinyOnly: Bool,
+         sortOption: CompanionStore.DexSortOption, selectedRarity: Binding<Rarity?>,
+         selectedRegion: Binding<PokedexRegion?>,
+         returnAnchor: String?,
+         onSelectSpecies: @escaping (CompanionStore.DexSpecies) -> Void,
+         onResetFilters: @escaping () -> Void) {
+        self.store = store
+        self.searchText = searchText
+        self.shinyOnly = shinyOnly
+        self.sortOption = sortOption
+        _selectedRarity = selectedRarity
+        _selectedRegion = selectedRegion
+        self.onSelectSpecies = onSelectSpecies
+        self.onResetFilters = onResetFilters
+        _returnAnchor = State(initialValue: returnAnchor)
+    }
+
     var body: some View {
-        // 종별 집계는 한 번만 훑고 하위로 넘긴다 — 칸마다 재집계하면 도감이 O(칸×도감) 이 된다.
         let all = store.dexSpecies
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = all.filter { species in
-            (selectedRarity == nil || selectedRarity == species.rarity)
-                && (needle.isEmpty || species.name.localizedCaseInsensitiveContains(needle)
-                    || "#\(species.id)".contains(needle))
-        }
+        let visible = store.filteredDexSpecies(
+            query: searchText,
+            rarity: selectedRarity,
+            shinyOnly: shinyOnly,
+            region: selectedRegion,
+            sort: sortOption
+        )
         let pageCount = max(1, (visible.count + Self.pageSize - 1) / Self.pageSize)
-        let current = min(page, pageCount - 1)   // 보유 종이 줄어든 경우(필터 등) 범위 방어
+        let current = min(page ?? DexScrollPager.page(containing: returnAnchor, in: visible.map(\.collectionID),
+                                                      pageSize: Self.pageSize),
+                          pageCount - 1)
         let slice = Array(visible.dropFirst(current * Self.pageSize).prefix(Self.pageSize))
-        VStack(alignment: .leading, spacing: 8) {
-            header(all, matching: visible.count)
-            if slice.isEmpty {
-                ContentUnavailableView(store.l.noResults, systemImage: "magnifyingglass")
+
+        VStack(alignment: .leading, spacing: 6) {
+            header(all)
+            if visible.isEmpty {
+                emptySearchResults
             } else {
                 grid(slice)
+                    .background(ScrollWheelPager { step in
+                        let next = DexScrollPager.pageAfterScroll(current: current, pageCount: pageCount, step: step)
+                        if next != current { page = next; selectedID = nil }
+                    })
+                footer(slice, current: current, pageCount: pageCount)
             }
-            footer(slice, current: current, pageCount: pageCount)
         }
-        // 이름이 저장돼 있지 않은 구버전 졸업분을 채운다 — 격자는 저장분만 읽으므로 이게 없으면
-        // 칸이 `#41` 로 남는다. 저장된 항목은 조회하지 않으므로 채워진 뒤로는 아무 일도 하지 않는다.
+        .onChange(of: searchText) { page = 0; selectedID = nil }
+        .onChange(of: shinyOnly) { page = 0; selectedID = nil }
+        .onChange(of: sortOption) { page = 0; selectedID = nil }
+        .onChange(of: selectedRarity) { page = 0; selectedID = nil }
+        .onChange(of: selectedRegion) { page = 0; selectedID = nil }
         .task { await store.backfillMissingDexNames() }
     }
 
-    /// 희귀도 필터 — 로그와 같은 RarityTally 를 쓰되 개수는 **종 단위**다.
-    /// (DexSummaryHeader 는 개체 수 dexCount 를 내부에서 직접 부르므로 재사용하려면 시그니처를 바꿔
-    ///  로그 경로까지 건드려야 한다. 캡슐 4개짜리 헤더라 여기서는 인라인으로 둔다.)
-    private func header(_ all: [CompanionStore.DexSpecies], matching: Int) -> some View {
+    private var emptySearchResults: some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 24))
+                .foregroundStyle(.tertiary)
+            Text(store.l.noSearchResults)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            Button(store.l.clearFilters) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    onResetFilters()
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func header(_ all: [CompanionStore.DexSpecies]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                DexSearchField(placeholder: store.l.searchDex, text: $query)
-                    .frame(height: 23)
-                    .onChange(of: query) { page = 0; selectedID = nil }
-                Text(store.l.dexSpeciesTotal(matching))
-                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    .fixedSize().padding(.horizontal, 4)
+                Text(store.l.dexTitle).font(.callout.weight(.semibold))
+                Text(store.l.dexSpeciesTotal(all.count)).font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                earnedMedals
             }
+            regionChips
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(rarityDisplayOrder, id: \.self) { r in
+                        let count = all.lazy.filter { $0.rarity == r }.count
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                selectedRarity = (selectedRarity == r) ? nil : r
+                                page = 0
+                                selectedID = nil
+                            }
+                        } label: {
+                            RarityTally(label: store.l.rarityLabel(r), count: count,
+                                        color: rarityColor(r), isSelected: selectedRarity == r)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(count == 0)
+                        .help(store.l.dexFilterHint)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// 세대(지역)별 진행 캡슐 — 탭하면 그 세대만 필터. 아직 한 마리도 없는 세대는 비활성.
+    private var regionChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                ForEach(rarityDisplayOrder, id: \.self) { r in
-                    let count = all.lazy.filter { $0.rarity == r }.count
+                ForEach(store.dexCompletions) { completion in
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) {
-                            selectedRarity = (selectedRarity == r) ? nil : r
-                            page = 0        // 필터가 바뀌면 페이지 범위도 바뀐다 — 항상 첫 페이지부터
-                            selectedID = nil // 선택한 칸이 필터 밖으로 나가면 하단 줄이 유령 정보를 남긴다
+                            selectedRegion = (selectedRegion == completion.region) ? nil : completion.region
+                            page = 0
+                            selectedID = nil
                         }
                     } label: {
-                        RarityTally(label: store.l.rarityLabel(r), count: count,
-                                    color: rarityColor(r), isSelected: selectedRarity == r)
+                        RegionTally(label: store.l.regionName(completion.region),
+                                    completion: completion,
+                                    isSelected: selectedRegion == completion.region)
                     }
                     .buttonStyle(.plain)
-                    .disabled(count == 0)          // 0종 희귀도는 필터 불가
-                    .help(store.l.dexFilterHint)
+                    .disabled(completion.owned == 0)
+                    .help(store.l.dexRegionProgressLabel(completion.region,
+                                                         owned: completion.owned, total: completion.total))
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 전국·안농 등 획득한 완성 메달 줄. 하나도 없으면 공간을 차지하지 않는다.
+    @ViewBuilder private var earnedMedals: some View {
+        let badges = store.earnedDexBadges.filter {
+            // 지역 메달은 지역 캡슐에서 이미 드러나므로 전국·안농 티어만 헤더에 모은다.
+            switch $0 { case .region, .regionShiny: return false; default: return true }
+        }
+        if !badges.isEmpty {
+            HStack(spacing: 3) {
+                ForEach(badges, id: \.notificationKey) { badge in
+                    DexBadgeMedal(emoji: medalEmoji(badge), help: store.l.dexBadgeLabel(badge))
                 }
             }
         }
     }
 
-    /// 고정 격자 — 남는 칸은 투명(테두리·물음표 없이 정렬만 유지).
-    /// 모든 행에 maxHeight 를 걸어 6행이 높이를 균등 분할하게 한다 — 빈 칸의 Color 는 유연 크기라,
-    /// 행마다 안 걸면 빈 행이 늘어나 채워진 행을 짓누른다(보유 종이 적을 때 첫 줄이 찌그러짐).
+    private func medalEmoji(_ badge: DexBadge) -> String {
+        switch badge {
+        case .region: return "🏅"
+        case .regionShiny: return "✨"
+        case .unown: return "🔤"
+        case .national: return "🌍"
+        case .nationalShiny: return "✨"
+        }
+    }
+
     private func grid(_ slice: [CompanionStore.DexSpecies]) -> some View {
-        VStack(spacing: Self.spacing) {
+        let formCounts = Dictionary(uniqueKeysWithValues: slice.lazy
+            .filter { PokemonForm.hasForms(speciesID: $0.id) }
+            .map { ($0.id, store.state.collectedForms(speciesID: $0.id).count) })
+        return VStack(spacing: Self.spacing) {
             ForEach(0..<Self.rows, id: \.self) { row in
                 HStack(spacing: Self.spacing) {
                     ForEach(0..<Self.columns, id: \.self) { col in
@@ -991,9 +1672,11 @@ private struct DexGridView: View {
                         if i < slice.count {
                             let sp = slice[i]
                             DexSpeciesCell(store: store, species: sp,
-                                           isSelected: selectedID == sp.id,
-                                           isRepresentative: store.representativeSpeciesID == sp.id) {
-                                selectedID = (selectedID == sp.id) ? nil : sp.id
+                                           isSelected: selectedID == sp.collectionID,
+                                           isRepresentative: store.isRepresentative(sp),
+                                           formCount: formCounts[sp.id]) {
+                                selectedID = sp.collectionID
+                                onSelectSpecies(sp)
                             }
                             .frame(maxWidth: .infinity)
                         } else {
@@ -1007,98 +1690,454 @@ private struct DexGridView: View {
         .frame(maxHeight: .infinity)
     }
 
-    /// 하단 한 줄 — 왼쪽은 선택한 칸의 희귀도, 오른쪽은 페이저.
-    /// 페이저가 1페이지라 안 보일 때도 이 줄을 **항상** 예약한다 — 페이지 수나 선택 여부에 따라
-    /// 격자 높이가 흔들리지 않게.
     private func footer(_ slice: [CompanionStore.DexSpecies],
                         current: Int, pageCount: Int) -> some View {
         HStack(spacing: 8) {
-            if let sel = slice.first(where: { $0.id == selectedID }) {
+            if let sel = slice.first(where: { $0.collectionID == selectedID }) {
                 // 칸은 번호·스프라이트·이름만 보여주므로 희귀도가 선택으로 얻는 정보다.
                 Text("#\(sel.id) \(sel.name) · \(store.l.rarityLabel(sel.rarity))")
-                    .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-                let isRepresentative = store.representativeSpeciesID == sel.id
-                RepresentativeFooterButton(localization: store.l,
-                                           isRepresentative: isRepresentative) {
-                    _ = store.setRepresentativeSpeciesID(isRepresentative ? nil : sel.id)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                if !PokemonForm.hasForms(speciesID: sel.id) {
+                    let isRepresentative = store.isRepresentative(sel)
+                    RepresentativeFooterButton(localization: store.l,
+                                               isRepresentative: isRepresentative) {
+                        _ = store.setRepresentativeSpeciesID(isRepresentative ? nil : sel.id)
+                    }
                 }
             }
             Spacer(minLength: 4)
             if pageCount > 1 {
-                Button { page = max(0, current - 1); selectedID = nil } label: {
-                    Image(systemName: "chevron.left")
+                // 넓힌 히트 영역의 여백이 곧 셰브론↔숫자 간격이다. 바깥 음수 패딩으로 글리프를
+                // 원래 자리(우측 끝)에 두고, 넘친 히트 영역은 팝오버 여백 쪽으로 뻗게 한다.
+                HStack(spacing: 0) {
+                    DexPageButton(forward: false, label: store.l.dexPagePrev) {
+                        page = max(0, current - 1); selectedID = nil
+                    }
+                    .disabled(current == 0)
+                    Text("\(current + 1) / \(pageCount)")
+                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(store.l.dexPageLabel(current + 1, pageCount))
+                    DexPageButton(forward: true, label: store.l.dexPageNext) {
+                        page = min(pageCount - 1, current + 1); selectedID = nil
+                    }
+                    .disabled(current == pageCount - 1)
                 }
-                .buttonStyle(.plain).disabled(current == 0)
-                .accessibilityLabel(store.l.dexPagePrev)
-                Text("\(current + 1) / \(pageCount)")
-                    .font(.system(size: 10, weight: .semibold)).monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(store.l.dexPageLabel(current + 1, pageCount))
-                Button { page = min(pageCount - 1, current + 1); selectedID = nil } label: {
-                    Image(systemName: "chevron.right")
-                }
-                .buttonStyle(.plain).disabled(current == pageCount - 1)
-                .accessibilityLabel(store.l.dexPageNext)
+                .padding(.horizontal, -DexPageButton.edgeInset)
             }
         }
-        .font(.system(size: 11, weight: .semibold))
+        .font(.system(size: 13, weight: .semibold))
         .frame(height: 18)
     }
 }
 
+/// Scrollable species + individual page. A Pokédex species may aggregate several catches, so the
+/// picker selects the exact persisted profile while the immutable PokéAPI section stays shared.
+@MainActor
+struct PokemonDetailView: View {
+    let store: CompanionStore
+    let species: CompanionStore.DexSpecies
+    let onBack: () -> Void
+    private let spriteStore: SpriteStore
+    @State private var selectedInstanceID = ""
+    @State private var selectedForm: PokemonForm?
+    @State private var selectedShiny: Bool?
+
+    init(store: CompanionStore, species: CompanionStore.DexSpecies,
+         onBack: @escaping () -> Void, selectedShiny: Bool? = nil,
+         spriteStore: SpriteStore = .shared) {
+        self.store = store
+        self.species = species
+        self.onBack = onBack
+        self.spriteStore = spriteStore
+        _selectedShiny = State(initialValue: selectedShiny)
+    }
+
+    private var formSpecies: [CompanionStore.DexSpecies] {
+        store.formSpecies(speciesID: species.id)
+    }
+
+    private var displayedSpecies: CompanionStore.DexSpecies {
+        let forms = formSpecies
+        return forms.first { $0.form == selectedForm }
+            ?? forms.first { store.isRepresentative($0) }
+            ?? forms.first ?? species
+    }
+
+    private var allIndividuals: [DexEntry] {
+        store.pokemonIndividuals(speciesID: species.id, form: displayedSpecies.form)
+    }
+    private var displayedShiny: Bool {
+        if let selectedShiny,
+           selectedShiny ? displayedSpecies.isShiny : displayedSpecies.hasNormal { return selectedShiny }
+        return allIndividuals.first?.isShiny ?? displayedSpecies.isShiny
+    }
+    private var individuals: [DexEntry] {
+        allIndividuals.filter { $0.isShiny == displayedShiny }
+    }
+    private var individual: DexEntry? {
+        individuals.first { $0.id == selectedInstanceID } ?? individuals.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button(action: onBack) {
+                    Label(store.l.back, systemImage: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Text("#\(species.id)").font(.callout).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if PokemonForm.hasForms(speciesID: species.id) { formPicker }
+                    if displayedSpecies.hasNormal && displayedSpecies.isShiny { appearancePicker }
+                    identityHeader
+                    if individuals.count > 1 { individualPicker }
+                    if individuals.isEmpty {
+                        Text(store.l.dexAppearancePreview).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let details = store.pokemonDetailsByID[species.id] {
+                        if let individual, let profile = individual.profile {
+                            individualSection(entry: individual, profile: profile, details: details)
+                        } else {
+                            baseStatsSection(details)
+                        }
+                        speciesSection(details)
+                        movesSection(details)
+                    } else if store.failedPokemonDetailIDs.contains(species.id) {
+                        VStack(spacing: 8) {
+                            Text(store.l.pokemonDetailsUnavailable).foregroundStyle(.secondary)
+                            Button(store.l.retry) { Task { await store.loadPokemonDetails(speciesID: species.id) } }
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 24)
+                    } else {
+                        HStack { Spacer(); ProgressView(); Text(store.l.loadingPokemonDetails); Spacer() }
+                            .foregroundStyle(.secondary).padding(.vertical, 30)
+                    }
+                }
+                .padding(.bottom, 8)
+                .reservesScrollerLane()
+            }
+        }
+        .task {
+            if selectedForm == nil { selectedForm = displayedSpecies.form }
+            if selectedInstanceID.isEmpty { selectedInstanceID = individuals.first?.id ?? "" }
+            await store.loadPokemonDetails(speciesID: species.id)
+        }
+    }
+
+    /// Unown's 28 letters fill seven columns; named forms get wider cells for their labels.
+    static func formPickerColumns(formCount: Int) -> Int {
+        formCount > 8 ? (formCount > 20 ? 7 : 6) : min(formCount, 4)
+    }
+
+    private var formPicker: some View {
+        let forms = formSpecies
+        let allForms = PokemonForm.forms(speciesID: species.id)
+        let selected = displayedSpecies.form
+        let columns = Self.formPickerColumns(formCount: allForms.count)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(store.l.formsCollected(forms.count, of: allForms.count)).font(.callout.weight(.semibold))
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: columns), spacing: 4) {
+                ForEach(allForms, id: \.self) { form in
+                    let owned = forms.first { $0.form == form }
+                    let label = PokemonForm.label(speciesID: species.id, form: form, language: store.language) ?? ""
+                    Button {
+                        selectedForm = form
+                        selectedInstanceID = ""
+                        selectedShiny = nil
+                    } label: {
+                        VStack(spacing: 0) {
+                            SpriteView(speciesID: species.id, size: 36,
+                                       shiny: owned?.isShiny == true, form: form)
+                                .frame(width: 36, height: 36)
+                                .overlay(alignment: .topTrailing) {
+                                    if owned?.isShiny == true { Text("✨").font(.system(size: 11)) }
+                                }
+                            // Wide grids hold short labels (letters, types); longer names wrap on two lines.
+                            Text(label).font(.system(size: 11, weight: .semibold))
+                                .multilineTextAlignment(.center)
+                                .lineLimit(columns > 4 ? 1 : 2, reservesSpace: columns <= 4)
+                                .minimumScaleFactor(0.6)
+                                .padding(.horizontal, 2)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 3)
+                        .opacity(owned == nil ? 0.25 : 1)
+                        .background(owned.map { store.isRepresentative($0) } == true
+                                    ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .overlay {
+                            if selected == form {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(owned == nil)
+                    .accessibilityLabel("\(species.name) [\(label)]")
+                    .accessibilityValue(owned == nil ? store.l.formNotCollected
+                                        : (owned?.isShiny == true ? store.l.dexShinyLabel : ""))
+                    .accessibilityAddTraits(selected == form ? .isSelected : [])
+                }
+            }
+        }
+        .task(id: species.id) { await store.loadFormNames(PokemonForm.nameResources(speciesID: species.id)) }
+    }
+
+    private var identityHeader: some View {
+        let species = displayedSpecies
+        return HStack(spacing: 14) {
+            SpriteView(speciesID: species.id, size: 104, animated: true,
+                       shiny: displayedShiny, spriteStore: spriteStore, form: species.form)
+                .frame(width: 104, height: 104)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(species.name).font(.title3.weight(.bold))
+                    Spacer(minLength: 8)
+                    Text(store.l.rarityLabel(species.rarity))
+                        .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                if let details = store.pokemonDetailsByID[species.id] {
+                    TypeBadges(types: details.types, language: store.language, size: 11,
+                               horizontalPadding: 7, verticalPadding: 2)
+                    if !PokemonForm.isDefault(species.form, speciesID: species.id) {
+                        Text(store.l.defaultFormDataNote)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if displayedShiny { Text("✨ \(store.l.dexShinyLabel)").font(.callout) }
+                if let individual, store.isActiveDexEntry(individual) { Text(store.l.dexRaising).font(.callout).foregroundStyle(Color.accentColor) }
+                let isRepresentative = store.isRepresentative(species)
+                RepresentativeFooterButton(localization: store.l,
+                                           isRepresentative: isRepresentative) {
+                    _ = store.setRepresentativeSpeciesID(isRepresentative ? nil : species.id,
+                                                         form: species.form)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var appearancePicker: some View {
+        Picker(store.l.dexAppearance, selection: Binding(
+            get: { displayedShiny }, set: { selectedShiny = $0; selectedInstanceID = "" })) {
+            Text(store.l.dexNormalLabel).tag(false)
+            Text("✨ \(store.l.dexShinyLabel)").tag(true)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private var individualPicker: some View {
+        Picker(store.l.pokemonIndividual, selection: Binding(
+            get: { individual?.id ?? "" }, set: { selectedInstanceID = $0 })) {
+            ForEach(Array(individuals.enumerated()), id: \.element.id) { index, entry in
+                Text(individualLabel(entry, index: index)).tag(entry.id)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private func individualLabel(_ entry: DexEntry, index: Int) -> String {
+        let appearance = entry.isShiny ? "✨ \(store.l.dexShinyLabel)" : store.l.dexNormalLabel
+        let date = entry.caughtAt.map {
+            $0.formatted(Date.FormatStyle(date: .numeric, time: .omitted)
+                .locale(Locale(identifier: store.language.rawValue)))
+        } ?? (store.isActiveDexEntry(entry) ? store.l.dexRaising : "—")
+        return "#\(index + 1) · \(appearance) · Lv. \(entry.profile?.level ?? 5) · \(date)"
+    }
+
+    private func individualSection(entry: DexEntry, profile: PokemonProfile,
+                                   details: PokemonDetails) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            detailTitle(store.l.pokemonIndividual)
+            HStack(spacing: 12) {
+                valuePair(store.l.level, "\(profile.level)")
+                valuePair(store.l.gender, store.l.genderLabel(profile.gender))
+                valuePair(store.l.nature, entry.nature?.name(store.language) ?? "—")
+            }
+            if let prayers = entry.prayers, prayers.count > 0 {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.l.prayerBornWith(prayers.count)).font(.callout)
+                    Text(store.l.prayerReachedHeaven)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(store.l.ability).font(.system(size: 11)).foregroundStyle(.secondary)
+                if let name = profile.abilityName {
+                    PokemonNameLabel(.ability, name, language: store.language,
+                                     suffix: profile.abilityIsHidden ? " · " + store.l.hiddenAbility : "")
+                        .font(.callout.weight(.semibold))
+                } else {
+                    Text("—").font(.callout.weight(.semibold))
+                }
+            }
+            statsSection(PokemonStatCalculator.stats(details: details, profile: profile, nature: entry.nature))
+            detailTitle(store.l.activeMoves)
+            if profile.moves.isEmpty {
+                Text(store.l.noLevelMoves).font(.callout).foregroundStyle(.secondary)
+            } else {
+                ForEach(profile.moves) { move in
+                    HStack {
+                        PokemonNameLabel(.move, move.name, language: store.language)
+                        Spacer()
+                        Text("Lv. \(move.learnedAtLevel)").foregroundStyle(.secondary)
+                    }
+                    .font(.callout)
+                }
+            }
+        }
+        .detailCard()
+    }
+
+    private func baseStatsSection(_ details: PokemonDetails) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            detailTitle(store.l.baseStats)
+            ForEach(PokemonStatCalculator.order, id: \.self) { stat in
+                if let value = details.baseStats[stat] {
+                    statRow(name: stat, value: value, iv: nil, scaleMaximum: 300)
+                }
+            }
+        }
+        .detailCard()
+    }
+
+    private func statsSection(_ stats: [PokemonComputedStat]) -> some View {
+        let scaleMaximum = PokemonStatCalculator.displayScaleMaximum(for: stats.map(\.value))
+        return VStack(alignment: .leading, spacing: 5) {
+            detailTitle(store.l.actualStats)
+            ForEach(stats) { stat in
+                statRow(name: stat.name, value: stat.value, iv: stat.iv, scaleMaximum: scaleMaximum)
+            }
+        }
+    }
+
+    private func statRow(name: String, value: Int, iv: Int?, scaleMaximum: Int) -> some View {
+        HStack(spacing: 6) {
+            Text(store.l.statLabel(name)).frame(width: 74, alignment: .leading)
+            ProgressView(value: Double(value), total: Double(scaleMaximum)).tint(Color.accentColor)
+            Text("\(value)").monospacedDigit().frame(width: 30, alignment: .trailing)
+            if let iv { Text("IV \(iv)").foregroundStyle(.secondary).frame(width: 38, alignment: .trailing) }
+        }
+        .font(.system(size: 12))
+    }
+
+    private func speciesSection(_ details: PokemonDetails) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            detailTitle(store.l.speciesData)
+            HStack(spacing: 14) {
+                valuePair(store.l.height, String(format: "%.1f m", Double(details.height) / 10))
+                valuePair(store.l.weight, String(format: "%.1f kg", Double(details.weight) / 10))
+                valuePair(store.l.baseStatTotal, "\(details.baseStatTotal)")
+            }
+            detailTitle(store.l.possibleAbilities)
+            PokemonNameLabel(items: details.abilities.map { option in
+                PokemonNameItem(resource: .init(kind: .ability, name: option.name),
+                                suffix: option.isHidden ? " (\(store.l.hidden))" : "")
+            }, language: store.language)
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .detailCard()
+    }
+
+    private func movesSection(_ details: PokemonDetails) -> some View {
+        LazyVStack(alignment: .leading, spacing: 6) {
+            detailTitle(store.l.completeMoveList(details.moves.count))
+            ForEach(details.moves) { move in
+                HStack(alignment: .firstTextBaseline) {
+                    PokemonNameLabel(.move, move.name, language: store.language)
+                    Spacer()
+                    Text(move.learnMethods.map(store.l.moveMethod).uniqued().joined(separator: " · "))
+                        .foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                }
+                .font(.callout)
+                Divider()
+            }
+        }
+        .detailCard()
+    }
+
+    private func detailTitle(_ text: String) -> some View {
+        Text(text).font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+    }
+
+    private func valuePair(_ label: String, _ value: String, suffix: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(value + (suffix.map { " · \($0)" } ?? "")).font(.callout.weight(.semibold))
+        }
+    }
+
+}
+
+private extension View {
+    func detailCard() -> some View {
+        self.padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+    }
+}
+
+private extension Array where Element == String {
+    func uniqued() -> [String] {
+        reduce(into: []) { result, value in if !result.contains(value) { result.append(value) } }
+    }
+}
+
 /// 도감 한 칸 — 도감 번호 + 스프라이트 + 종 이름. 종 정보만 담는다(성격·획득 횟수는 로그의 몫).
-/// 정적 스프라이트만 쓴다(animated 생략) — 한 페이지 24칸을 GIF 로 동시 재생하면 CPU 가 안 된다.
+/// 정적 스프라이트만 쓴다(animated 생략) — 한 페이지 16칸을 GIF 로 동시 재생하면 CPU 가 안 된다.
+@MainActor
 private struct DexSpeciesCell: View {
     let store: CompanionStore
     let species: CompanionStore.DexSpecies
     let isSelected: Bool
     let isRepresentative: Bool
+    /// Collected forms, nil for species with a single appearance.
+    let formCount: Int?
     let onTap: () -> Void
+    @State private var isHovered = false
 
-    /// 로그(56)보다 작다 — 24칸 격자에 이름까지 담아야 한다. 원본 96×96 픽셀아트를
-    /// interpolation(.none) 으로 축소하므로 이 크기에서도 식별에 문제없다.
-    private static let thumb: CGFloat = 41
+    private var formTotal: Int { PokemonForm.forms(speciesID: species.id).count }
+
+    /// Larger thumbnails remain static so a full page does not animate concurrently.
+    private static let thumb: CGFloat = 56
 
     var body: some View {
         Button(action: onTap) {
             VStack(spacing: 1) {
-                // 기본은 일반색. 이로치를 잡은 종은 선택하면 이로치색으로 바뀐다 —
-                // 일반·이로치를 둘 다 가진 종도 두 모습을 다 볼 수 있다(본가 HOME 의 이로치 토글과 같은 결).
+                // 이로치를 잡은 종은 이로치 스프라이트로 표시한다(상세 화면에서 일반/이로치 모습 전환 가능).
+                // 폼이 있는 종의 아이콘은 기본 폼 일반색으로 유지하고, 폼별 색은 상세 화면에서 보여준다.
                 SpriteView(speciesID: species.id, size: Self.thumb,
-                           shiny: species.isShiny && isSelected)
+                           shiny: formCount == nil && species.isShiny)
                     .frame(width: Self.thumb, height: Self.thumb)
-                    // 표식은 스프라이트 아래가 아니라 위에 겹친다 — 별도 줄로 빼면 칸 높이가 넘친다.
-                    // 이 줄은 번호·이로치와 폭을 다투지 않아 세 언어 모두 8pt 그대로 들어간다
-                    // (가장 긴 en "RAISING" 이 캡슐 포함 45pt, 칸 안쪽 폭 74pt).
-                    // `fixedSize` 필수 — 오버레이는 붙은 뷰(스프라이트 44)의 폭을 제안받아서, 없으면
-                    // 칸이 아니라 스프라이트 폭에 갇혀 "RAISIN/G" 로 줄바꿈된다.
+                    // Keep the raising badge over the sprite to leave room for the name.
                     .overlay(alignment: .bottom) {
                         if species.isRaising { raisingBadge.fixedSize() }
                     }
-                Text(species.name)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .lineLimit(1).minimumScaleFactor(0.8)
+                Text(formCount.map { "\(species.name) \($0)/\(formTotal)" } ?? species.name)
+                    .font(.system(size: 12))
+                    .lineLimit(2, reservesSpace: true)
+                    .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
-            // 번호·이로치는 스프라이트(44)가 아니라 **칸 안쪽 폭**(74)에 건다 — 스프라이트에 걸면
-            // 가운데 정렬된 44 기준이라 좌우 15 씩 안으로 밀려 번호가 칸 중앙 쪽에 떠 보인다.
-            // 칸 기준으로 두면 양 끝으로 붙고, 픽셀아트 몸통과 겹치는 폭도 줄어든다.
-            .overlay(alignment: .topLeading) {
-                if isRepresentative || species.name != "#\(species.id)" {
-                    numberTag
-                }
-            }
+            // Attach number and shiny markers to the full cell width.
+            .overlay(alignment: .topLeading) { numberTag }
             .overlay(alignment: .topTrailing) {
-                // ✨ = 이 종의 이로치를 잡은 적이 있다는 표식(탭하면 그 색으로 바뀐다).
+                // ✨ = 이 종의 이로치를 잡은 적이 있다는 표식.
                 if species.isShiny {
                     Text("✨")
-                        .font(.system(size: 8))
+                        .font(.system(size: 10))
                         .padding(.horizontal, 2)
                         .background(.regularMaterial, in: Capsule())
                         .accessibilityLabel(store.l.dexShinyLabel)
                 }
             }
-            .padding(3)
+            .padding(2)
             // 대표 = 영속적인 accent 배경, 방금 클릭한 칸 = 기존 accent 테두리.
             // 서로 다른 카드여도 같은 강조 두 개가 선택된 것처럼 보이지 않는다.
             .background(isRepresentative ? Color.accentColor.opacity(0.16)
@@ -1110,17 +2149,33 @@ private struct DexSpeciesCell: View {
                         .strokeBorder(Color.accentColor, lineWidth: 1.5)
                 }
             }
+            // 호버 = 클릭 가능 피드백. 확대는 격자 간격 안에 머무는 폭으로만.
+            // 그림자는 카드 모양에만 — 칸 전체에 `.shadow` 를 걸면 번호·이름·스프라이트 글자마다 그림자가 진다.
+            .background {
+                if isHovered {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                        .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
+                }
+            }
+            .scaleEffect(isHovered ? 1.04 : 1)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .help(tooltip)
         .accessibilityLabel(tooltip)
         .contextMenu {
-            Button {
-                _ = store.setRepresentativeSpeciesID(isRepresentative ? nil : species.id)
-            } label: {
-                Label(isRepresentative ? store.l.representativeFollowCurrent
-                                       : store.l.representativeSet,
-                      systemImage: isRepresentative ? "arrow.triangle.2.circlepath" : "star")
+            if formCount != nil {
+                Button(store.l.chooseForm, action: onTap)
+            } else {
+                Button {
+                    _ = store.setRepresentativeSpeciesID(isRepresentative ? nil : species.id)
+                } label: {
+                    Label(isRepresentative ? store.l.representativeFollowCurrent
+                                           : store.l.representativeSet,
+                          systemImage: isRepresentative ? "arrow.triangle.2.circlepath" : "star")
+                }
             }
         }
     }
@@ -1135,26 +2190,22 @@ private struct DexSpeciesCell: View {
             // 현지화된 툴팁·접근성 라벨이 보완한다.
             if isRepresentative {
                 Image(systemName: "star.fill")
-                    .font(.system(size: 6, weight: .bold))
+                    .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(Color.accentColor)
                     .accessibilityHidden(true)
             }
         }
-            .font(.system(size: 8, weight: .medium))
-            .foregroundStyle(.secondary)
+            // 번호 색 = 희귀도 — "전체" 보기에서도 칸마다 희귀도가 보인다.
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(rarityColor(species.rarity))
             .padding(.horizontal, 2)
             .background(.regularMaterial, in: Capsule())
     }
 
-    /// "키우는 중" — 아직 졸업 기록이 없어 사라질 수 있는 칸임을 알린다. 포획 로그의 같은 뱃지와
-    /// 글자·색을 맞춰 두 화면이 같은 말을 쓰게 한다. accent 틴트는 반투명이라 스프라이트가 비치므로
-    /// material 을 한 겹 깔아 대비를 확보한다(로그는 카드 배경 위라 필요 없었다).
+    /// "키우는 중"은 현재 개체의 현재 형태 한 칸에만 표시한다. accent 틴트는 반투명이라
+    /// 스프라이트가 비치므로 material 을 한 겹 깔아 대비를 확보한다(로그는 카드 배경 위라 불필요).
     private var raisingBadge: some View {
-        Text(store.l.dexRaising.uppercased())
-            .font(.system(size: 8, weight: .bold))
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .foregroundStyle(Color.accentColor)
-            .background(Color.accentColor.opacity(0.14), in: Capsule())
+        Badge(store.l.dexRaising.uppercased(), tint: .accent, style: .tinted, size: 10)
             .background(.regularMaterial, in: Capsule())
     }
 
@@ -1162,6 +2213,7 @@ private struct DexSpeciesCell: View {
     /// ✨ 는 이모지라 스크린리더가 일관되게 읽지 못하므로 명사로 함께 넣는다.
     private var tooltip: String {
         var parts = ["#\(species.id) \(species.name)", store.l.rarityLabel(species.rarity)]
+        if let formCount { parts.append(store.l.formsCollected(formCount, of: formTotal)) }
         if species.isShiny { parts.append(store.l.dexShinyLabel) }
         if species.isRaising { parts.append(store.l.dexRaising) }
         if isRepresentative { parts.append(store.l.representativeBadge) }
@@ -1171,9 +2223,12 @@ private struct DexSpeciesCell: View {
 
 /// 포획 로그 한 항목 — 희귀도·성격 헤더 + 진화 체인 스프라이트(각 밑에 종 이름) + 잡은 시각.
 /// 체인 각 종의 이름은 저장분이 있으면 body 에서 즉시(플래시 없음), 없으면(구버전) .task 로 조회 후 백필.
+@MainActor
 private struct DexEntryRow: View {
     let store: CompanionStore
     let entry: DexEntry
+    let dexLinks: [Int: String]
+    let onOpenDexEntry: (String) -> Void
     @State private var resolved: [Int: String] = [:]
 
     /// 카드 안쪽 여백. 진화 라인이 쓸 수 있는 폭 계산과 단일 소스를 공유한다.
@@ -1181,15 +2236,16 @@ private struct DexEntryRow: View {
 
     var body: some View {
         // 저장분 우선(즉시·언어대응), 없으면 async 로 채운 resolved 사용.
-        let names = resolved.isEmpty ? store.dexStoredChainNames(entry) : resolved
+        let names = store.dexStoredChainNames(entry) ?? (resolved.isEmpty ? nil : resolved)
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                HStack(spacing: 4) {
-                    Circle().fill(rarityColor(entry.rarity)).frame(width: 6, height: 6)
-                    Text(store.l.rarityLabel(entry.rarity)).font(.caption.weight(.medium))
-                }
+                Badge(store.l.rarityLabel(entry.rarity).uppercased(), tint: .rarity(entry.rarity), size: 10)
                 if store.isActiveDexEntry(entry) {
-                    Text(store.l.dexRaising).font(.caption).foregroundStyle(Color.accentColor)
+                    Badge(store.l.dexRaising.uppercased(), tint: .accent, style: .tinted, size: 10)
+                } else if entry.isReleased {
+                    // 놓아준 개체 — 종은 도감에 남지만 이 개체는 끝까지 키우지 않았다.
+                    // 중립색(secondary)으로 둔다: 실패가 아니라 다른 종류의 기록이라 경고색은 과하다.
+                    Badge(store.l.dexReleased.uppercased(), tint: .secondary, style: .tinted, size: 10)
                 }
                 if entry.isShiny {
                     // 이모지는 스크린리더가 일관되게 읽지 못해 명사 라벨을 붙인다(도감 칸과 동일 규칙).
@@ -1199,24 +2255,24 @@ private struct DexEntryRow: View {
                 Spacer()
                 if let nature = entry.nature {
                     Text(nature.name(store.language))
-                        .font(.system(size: 9)).foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
             EvoLineView(nodes: entry.chainOrder.map { EvoLineItem(.species($0), .done) },
-                        mysteryLabel: store.l.unknownNextEvolution, thumb: 56,
+                        mysteryLabel: store.l.unknownNextEvolution, language: store.language, thumb: 68,
                         shiny: entry.isShiny, names: names,
-                        maxWidth: PopoverMetrics.contentWidth - Self.cardPadding * 2)
+                        maxWidth: PopoverMetrics.scrollContentWidth - Self.cardPadding * 2, form: entry.form,
+                        nameFontSize: 11, nameLineLimit: 2, nameMinimumScaleFactor: 1,
+                        dexLinks: dexLinks, onOpenDexEntry: onOpenDexEntry)
             if let caughtAt = entry.caughtAt {
-                Text(caughtAt, style: .relative).font(.system(size: 9)).foregroundStyle(.tertiary)
+                Text(caughtAt, style: .relative).font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
         .padding(Self.cardPadding)
         .background(Color.secondary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .task(id: "\(entry.id)-\(store.language.rawValue)") {
-            if store.dexStoredChainNames(entry) == nil {   // 저장분 없으면(구버전) 조회
-                resolved = await store.dexResolveChainNames(entry)
-            }
+            resolved = await store.dexResolveChainNames(entry)
         }
     }
 }
