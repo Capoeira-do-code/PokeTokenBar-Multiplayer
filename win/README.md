@@ -1,17 +1,19 @@
-# PokeTokenBar for Windows
+# PokeTokenBar for Windows and Linux
 
-Raise a Pokémon with the Claude Code tokens you're already burning — in the
-Windows system tray.
+The shared Python desktop client tracks usage from local Claude Code and
+Codex sessions. It builds on
+[NMHK-134711's Windows client](https://github.com/NMHK-134711/PokeTokenBar-for-Windows)
+and the original
+[chattymin/PokeTokenBar](https://github.com/chattymin/PokeTokenBar).
+Windows and Linux share the same interface, save format and multiplayer code.
+The native macOS app lives in [../mac](../mac/).
 
-A from-scratch Windows implementation of the idea behind
-[chattymin/PokeTokenBar](https://github.com/chattymin/PokeTokenBar) (macOS,
-Swift 6, menu-bar only). No Swift code is ported; the data sources and the game
-rules are reimplemented in Python against the same public inputs.
+On first launch the interface follows a supported system language
+(English, Spanish or Korean). You can change it in Settings.
 
-[chattymin/PokeTokenBar](https://github.com/chattymin/PokeTokenBar) 위 깃허브 내용을 윈도우에서도 즐기고싶어 만든 코드입니다.
-기능과 내용을 윈도우에서 작동하도록 새로 코딩해 구현하였습니다.
+![New desktop dashboard with sample data](../docs/screenshots/desktop.png)
 
-UI는 한국어가 기본입니다 (설정에서 English로 바꿀 수 있습니다).
+The screenshots below show the earlier Windows interface.
 
 <table>
 <tr>
@@ -24,45 +26,72 @@ UI는 한국어가 기본입니다 (설정에서 English로 바꿀 수 있습니
 </tr>
 </table>
 
-## Install
+## Run from source
 
-**Option A — the executable (no Python needed).** Download
-`PokeTokenBar.exe` from the **[latest release](https://github.com/NMHK-134711/PokeTokenBar-for-Windows/releases/latest)** and run
-it. Single file, ~24 MB, no installer, no Python.
+Use Python 3.11 or newer with Tk. Run these commands from the `win/`
+directory on either platform.
 
-Windows will warn you the first time: the executable is unsigned, so SmartScreen
-shows a blue *"Windows protected your PC"* dialog — click **More info → Run
-anyway**. Some antivirus flags PyInstaller one-file builds for the same reason.
+The quick start option is `Iniciar.cmd` on Windows or `python3 start.py` on
+Linux. This prepares a local virtual environment on the first launch.
+Run `python build.py --source` to make the same starter available in
+`dist/PokeTokenBar-Windows-Linux.zip`. For manual installation follow the
+steps below.
 
-`dist/` is not committed, so building from source produces the exe locally
-instead.
+### Windows
 
-**Option B — from source.**
+Use PowerShell with a Python installation that includes Tcl/Tk.
 
-```bash
-pip install -r requirements.txt
-python -m poketokenbar
+```powershell
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m poketokenbar
 ```
 
-Requires Python 3.10+ with tkinter (bundled with the python.org installer).
+Closing the window leaves the app in the system tray. Select **Quit** in
+the tray menu to exit. If the icon is missing, check the taskbar overflow.
+When the tray is unavailable, the window stays accessible and closing it
+exits the app.
 
-### Building the executable yourself
+To start in the background, add `--tray` to a shortcut for the executable
+or `run.pyw`. Place the shortcut in `shell:startup` to launch it at sign-in.
 
-```bash
-pip install pyinstaller
-python build.py
+### Linux
+
+Use an X11 or XWayland desktop. On Ubuntu or Debian, install `python3-venv`
+and `python3-tk` first.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m poketokenbar
 ```
 
-Output lands in `dist/PokeTokenBar.exe`. The icon is drawn by the app itself at
-build time, so no Pokémon artwork is compiled into the binary. If a copy is
-running the build writes `PokeTokenBar-new.exe` beside it rather than failing.
+The main window opens directly and closing it exits the app. Minimize it to
+keep the floating pet or usage monitor running. No system tray is required.
+Data lives under `$XDG_DATA_HOME/poketokenbar`, which defaults to
+`~/.local/share/poketokenbar`. The client uses the Windows save schema and
+identifies as Windows in version 1 of the multiplayer protocol.
 
-**The tray icon starts hidden.** Windows puts new tray icons in the overflow —
-click the `^` chevron next to the clock and drag it onto the taskbar to pin it.
+### Build a single-file executable
 
-**Start with Windows:** press `Win+R`, run `shell:startup`, and put a shortcut
-to `PokeTokenBar.exe` (or `run.pyw`, if running from source) in the folder that
-opens.
+Build on the target operating system. On Windows run
+`.venv\Scripts\python -m pip install -r requirements-dev.txt` followed by
+`.venv\Scripts\python build.py`. Output lands in `dist/PokeTokenBar.exe`,
+or `dist/PokeTokenBar-new.exe` if the original executable is locked.
+
+On Linux run `.venv/bin/python -m pip install -r requirements-dev.txt`
+followed by `.venv/bin/python build.py`. The executable is
+`dist/PokeTokenBar`. CI archives it in a tarball to preserve executable
+permissions. The Windows icon is drawn at build time. Neither package
+includes downloaded artwork.
+
+### Verify the desktop client
+
+After installing the development dependencies, run `.venv/bin/python -m pytest -q`
+on Linux or `.venv\Scripts\python -m pytest -q` on Windows. Set
+`PTB_TEST_GUI=1` to include an isolated Tk launch and shutdown test.
+On a headless Linux machine with Xvfb installed, use
+`PTB_TEST_GUI=1 xvfb-run -a .venv/bin/python -m pytest -q`.
 
 ## What it does
 
@@ -72,18 +101,18 @@ official capture rate, so a legendary lands about **once in 136 hatches**. It
 grows through its real evolution line, graduates into your Pokédex, and a fresh
 egg arrives.
 
-Underneath the companion it's an exact usage tracker: today's tokens and cost,
-the current 5-hour block, 7- and 30-day rolling totals, and a burn-rate forecast.
+The dashboard tracks today's tokens and estimated API cost, the current
+5-hour block, 7- and 30-day totals, and a burn-rate forecast.
 
 | Surface | What's on it |
 |---|---|
-| **Tray icon** | Animated Gen-V sprite; hover for today's tokens, cost, and window % |
+| **Tray icon (Windows)** | Animated Gen-V sprite; hover for today's tokens, cost, and window % |
 | **Floating pet** | Optional always-on-top companion with the token count under it — drag anywhere, hover for detail, click to open the window, right-click for a menu, and it pipes up when something happens |
 | **Home** | Companion, growth bar, today's spend, 5-hour and weekly meters, burn rate |
 | **Pokédex** | Every species you've owned, plus a catch log of everything you've raised |
 | **Pin a favourite** | Click any owned species to pin it to the tray icon and desktop pet |
 | **Bag / Shop** | Rare Candy, Mints, Shiny Charms, and graded eggs, bought with tokens |
-| **Save Transfer** | Atomic portable backup/import between Windows and macOS, with preview and pre-import backup |
+| **Save Transfer** | Atomic portable backup/import between Windows, Linux and macOS, with preview and pre-import backup |
 | **Trade** | End-to-end encrypted, one-use-code LAN or Quick Tunnel trades of individual Pokemon, game tokens and bag items |
 | **Devices & Sync** | Event-based LAN/Internet merge with a concrete preview and approval on both devices |
 
@@ -127,7 +156,9 @@ default and runs no more often than every five minutes. Revocation requires a
 new pairing code. Internet sync deliberately never becomes trusted and always
 requires a fresh code.
 
-Internet hosting automatically downloads a pinned official `cloudflared` build
+On Linux, Internet hosting requires a working `cloudflared` on `PATH`. Joining a
+session and hosting on LAN work without it. On Windows, Internet hosting
+automatically downloads a pinned official `cloudflared` build
 to the current user's local app-data directory when no system installation is
 available. It verifies SHA-256 before execution and needs neither Winget nor
 administrator access. No Cloudflare account is required. The app binds the bridge to loopback,
@@ -240,7 +271,7 @@ Rare Candy. Nothing here ever reads your credentials.
 
 Settings lets you change the refresh interval, both budgets, the 5-hour and
 weekly reset points, the floating pet and its size, tooltip contents, and the UI language
-(한국어 / English). Species names, natures, and rarities all follow the chosen
+(한국어 / English / Español). Species names, natures, and rarities all follow the chosen
 language — saves store the English keys, so switching language never invalidates
 your Pokédex.
 
@@ -270,8 +301,8 @@ poketokenbar/
   game.py      egg → hatch → evolve → graduate, Pokédex, bag, shop
   app.py       config, background refresh, sprite frame loading
   ui.py        main window and floating pet (tkinter)
-  tray.py      system tray icon (pystray)
-  i18n.py      every UI string, in Korean and English
+  tray.py      Windows system tray icon (pystray)
+  i18n.py      interface strings in Korean, English and Spanish
 build.py       draws the icon and runs PyInstaller
 ```
 
@@ -298,7 +329,7 @@ trademarks of their respective owners. Provided as is, for personal use only.
 
 **No Pokémon artwork is bundled into the program.** Species data, Pokémon
 sprites, the egg, and every item icon are fetched at runtime from the public
-[PokéAPI](https://pokeapi.co) and cached under the user's own `%LOCALAPPDATA%`;
+[PokéAPI](https://pokeapi.co) and cached under the local data directory;
 none of it is compiled into the executable or shipped as a source asset. The app
 icon is a plain egg the program draws itself. PokéAPI has no mint sprite in any
 flavour, so the Mint item borrows the Ability Urge icon — also fetched, not

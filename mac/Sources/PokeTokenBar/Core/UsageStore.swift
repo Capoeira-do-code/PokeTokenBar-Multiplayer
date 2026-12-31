@@ -235,10 +235,23 @@ final class UsageStore {
         return snapshots.first
     }
 
-    var weekTotalTokens: Int { snapshots.reduce(0) { $0 + ($1.weekTotal?.totalTokens ?? 0) } }
-    var weekCostTotal: Double { costingSnapshots.reduce(0) { $0 + ($1.weekTotal?.totalCost ?? 0) } }
-    var monthTotalTokens: Int { snapshots.reduce(0) { $0 + ($1.monthTotal?.totalTokens ?? 0) } }
-    var monthCostTotal: Double { costingSnapshots.reduce(0) { $0 + ($1.monthTotal?.totalCost ?? 0) } }
+    // A provider can have substantial usage earlier this week without
+    // appearing in today's provider tabs. Keep its aggregates independently.
+    private struct Periods {
+        let week: PeriodUsage?
+        let month: PeriodUsage?
+        let reportsCost: Bool
+    }
+    private var periods: [String: Periods] = [:]
+    var weekTotalTokens: Int { periods.values.reduce(0) { $0 + ($1.week?.totalTokens ?? 0) } }
+    var monthTotalTokens: Int { periods.values.reduce(0) { $0 + ($1.month?.totalTokens ?? 0) } }
+    var weekCostTotal: Double { periods.values.reduce(0) { $0 + ($1.reportsCost ? ($1.week?.totalCost ?? 0) : 0) } }
+    var monthCostTotal: Double { periods.values.reduce(0) { $0 + ($1.reportsCost ? ($1.month?.totalCost ?? 0) : 0) } }
+    var showsPeriodCost: Bool {
+        showsCost || periods.values.contains {
+            $0.reportsCost && (($0.week?.totalTokens ?? 0) > 0 || ($0.month?.totalTokens ?? 0) > 0)
+        }
+    }
 
     /// Claude 의 활성 5h 블록 — 5h forecast·"현재 블록" 행은 Claude 공식 한도와 짝이므로
     /// providerID 로 명시 조회한다 (전 프로바이더가 블록을 갖게 된 후 first-with-block 은 오매칭).
@@ -595,11 +608,17 @@ final class UsageStore {
         handleEmptyUsageRetry(schedule: scheduleEmptyRetry, hasErrors: !errors.isEmpty)
 
         // ── Phase 2: 블록/주월 누적 상세 (best effort) — 실패 시 이전 값 유지
+        var nextPeriods = periods
         await withTaskGroup(of: (String, ProviderEnrichment).self) { group in
             for provider in providers {
                 group.addTask { (provider.id, await provider.fetchEnrichment()) }
             }
             for await (id, enrichment) in group {
+                guard let provider = providers.first(where: { $0.id == id }) else { continue }
+                if enrichment.periodsOK {
+                    nextPeriods[id] = Periods(week: enrichment.weekTotal, month: enrichment.monthTotal,
+                                              reportsCost: provider.reportsCost)
+                }
                 guard let index = snapshots.firstIndex(where: { $0.providerID == id }) else {
                     // 캐리어 스냅샷은 "**실제 활성 5h 블록**이 있을 때만" 만든다(어제 늦은밤 코딩이 5h
                     // 윈도우에 남아 자정 후 오늘 토큰 0인 경우 — burn/forecast/companion 보존). 주/월
@@ -607,7 +626,7 @@ final class UsageStore {
                     // 미사용 프로바이더까지 탭이 떠서 "안 썼는데 왜 뜨지" 회귀가 난다. 블록이 있을 때만
                     // 그 시점의 주/월도 함께 보존한다.
                     let hasActiveBlock = enrichment.blocksOK && enrichment.activeBlock != nil
-                    if hasActiveBlock, let provider = providers.first(where: { $0.id == id }) {
+                    if hasActiveBlock {
                         snapshots.append(ProviderSnapshot(
                             providerID: id, displayName: provider.displayName, today: nil,
                             activeBlock: enrichment.activeBlock,
@@ -625,6 +644,8 @@ final class UsageStore {
                 }
             }
         }
+
+        periods = nextPeriods
 
         // ── 한도 조회 (Keychain 프롬프트로 블로킹될 수 있어 마지막)
         if disableKeychainAccess {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import threading
 
 import pytest
 
@@ -80,6 +81,7 @@ class _Response(io.BytesIO):
 
 
 def test_managed_install_verifies_hash_and_publishes_atomically(monkeypatch, tmp_path):
+    monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", True)
     payload = b"official pinned cloudflared bytes"
     monkeypatch.setattr(cloudflared, "managed_directory", lambda: tmp_path)
     monkeypatch.setattr(cloudflared, "MANAGED_SHA256",
@@ -95,6 +97,7 @@ def test_managed_install_verifies_hash_and_publishes_atomically(monkeypatch, tmp
 
 def test_managed_install_rejects_hash_mismatch_without_leaving_binary(
         monkeypatch, tmp_path):
+    monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", True)
     monkeypatch.setattr(cloudflared, "managed_directory", lambda: tmp_path)
     monkeypatch.setattr(cloudflared, "MANAGED_SHA256", "0" * 64)
     monkeypatch.setattr(cloudflared, "urlopen",
@@ -108,6 +111,7 @@ def test_managed_install_rejects_hash_mismatch_without_leaving_binary(
 
 
 def test_tampered_managed_binary_is_replaced_before_use(monkeypatch, tmp_path):
+    monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", True)
     payload = b"verified cloudflared executable"
     target = tmp_path / f"cloudflared-{cloudflared.MANAGED_VERSION}.exe"
     target.write_bytes(b"tampered")
@@ -122,3 +126,57 @@ def test_tampered_managed_binary_is_replaced_before_use(monkeypatch, tmp_path):
     assert cloudflared.find_executable() is None
     assert cloudflared.install_managed() == target
     assert target.read_bytes() == payload
+
+
+def test_linux_requires_system_binary_and_never_fetches_windows_build(monkeypatch):
+    monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", False)
+    monkeypatch.setattr(cloudflared, "_COMMON_LOCATIONS", [])
+    monkeypatch.setattr(cloudflared.shutil, "which", lambda _: None)
+    monkeypatch.setattr(cloudflared, "urlopen", lambda *_a, **_kw: pytest.fail("download"))
+    with pytest.raises(cloudflared.CloudflaredError, match="PATH"):
+        cloudflared.CloudflaredManager().start(43123)
+
+
+def test_linux_accepts_system_cloudflared(monkeypatch, tmp_path):
+    executable = tmp_path / "cloudflared"
+    executable.write_text("test", encoding="utf-8")
+    executable.chmod(0o700)
+    monkeypatch.setattr(cloudflared, "_MANAGED_SUPPORTED", False)
+    monkeypatch.setattr(cloudflared.shutil, "which", lambda _: str(executable))
+    assert cloudflared.find_executable() == executable
+
+
+def test_cancel_during_binary_probe_never_opens_a_tunnel(monkeypatch, tmp_path):
+    manager = cloudflared.CloudflaredManager()
+    monkeypatch.setattr(cloudflared, "find_executable", lambda _: tmp_path / "cloudflared")
+
+    def version(_executable):
+        manager.stop()
+        return "test"
+
+    monkeypatch.setattr(cloudflared, "version", version)
+    monkeypatch.setattr(cloudflared.subprocess, "Popen",
+                        lambda *_a, **_kw: pytest.fail("launched after cancellation"))
+    with pytest.raises(cloudflared.CloudflaredError, match="cancelled"):
+        manager.start(43123)
+    assert manager.tunnel is None
+
+
+def test_output_reader_drains_after_first_tunnel_url(monkeypatch, tmp_path):
+    drained = threading.Event()
+
+    def lines():
+        yield "│ https://first.trycloudflare.com │\n"
+        for _ in range(50):
+            yield "running https://second.trycloudflare.com\n"
+        drained.set()
+
+    process = _FakeProcess([])
+    process.stdout = lines()
+    monkeypatch.setattr(cloudflared, "find_executable", lambda _: tmp_path / "cloudflared")
+    monkeypatch.setattr(cloudflared, "version", lambda _: "test")
+    monkeypatch.setattr(cloudflared.subprocess, "Popen", lambda *_a, **_kw: process)
+
+    with cloudflared.CloudflaredManager() as manager:
+        assert manager.start(43123).url == "https://first.trycloudflare.com"
+        assert drained.wait(timeout=2)

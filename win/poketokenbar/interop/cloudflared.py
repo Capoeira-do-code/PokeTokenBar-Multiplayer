@@ -5,7 +5,7 @@ account, it is torn down the moment the session it was opened for ends, and its
 URL is never shown to the user or written to disk - the invite code carries it
 inside a checksummed payload instead.
 
-If no system installation exists, the app downloads one pinned official build
+On Windows, if no system installation exists, the app downloads a pinned build
 into its private data directory. The SHA-256 digest is checked before the file
 is published or executed. This needs neither an administrator account nor a
 package manager, and replacing the app cannot strand a public tunnel process.
@@ -41,13 +41,14 @@ MANAGED_URL = (
 MANAGED_SHA256 = "c29eee2b121f5436a642eed69fd9767da7e7b8c510fa50aaa130337f931357b5"
 _MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 _INSTALL_LOCK = threading.Lock()
+_MANAGED_SUPPORTED = os.name == "nt"
 
 # Matched against cloudflared's own log lines, which it writes to stderr and
 # decorates with a box drawing. Anchored on the scheme and the fixed hostname so
 # a URL mentioned in unrelated output cannot be mistaken for the tunnel.
 _URL = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.IGNORECASE)
 
-# Where Windows and macOS package managers put it. PATH is checked first; these
+# Where package managers put it. PATH is checked first; these
 # are the fallbacks for a machine where the installer did not update PATH for
 # the current session.
 _COMMON_LOCATIONS = [
@@ -55,7 +56,7 @@ _COMMON_LOCATIONS = [
     r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
     r"C:\Program Files\cloudflared\cloudflared.exe",
     r"C:\ProgramData\chocolatey\bin\cloudflared.exe",
-    # Homebrew on Apple silicon and Intel
+] if _MANAGED_SUPPORTED else [
     "/opt/homebrew/bin/cloudflared",
     "/usr/local/bin/cloudflared",
     "/usr/bin/cloudflared",
@@ -91,6 +92,9 @@ def _has_managed_hash(path: Path) -> bool:
 
 def install_managed() -> Path:
     """Download, verify and atomically publish the pinned official executable."""
+    if not _MANAGED_SUPPORTED:
+        raise CloudflaredError(
+            "Install cloudflared on PATH to host over the Internet, or use LAN.")
     target = managed_executable()
     with _INSTALL_LOCK:
         if target.is_file() and _has_managed_hash(target):
@@ -148,14 +152,15 @@ def find_executable(extra: str | None = None) -> Path | None:
     found = shutil.which("cloudflared")
     if found:
         candidates.append(Path(found))
-    managed = managed_executable()
-    if _has_managed_hash(managed):
+    managed = managed_executable() if _MANAGED_SUPPORTED else None
+    if managed is not None and _has_managed_hash(managed):
         candidates.append(managed)
     candidates.extend(Path(p) for p in _COMMON_LOCATIONS)
 
     for candidate in candidates:
         try:
-            if (os.path.normcase(os.path.abspath(candidate))
+            if (managed is not None
+                    and os.path.normcase(os.path.abspath(candidate))
                     == os.path.normcase(os.path.abspath(managed))
                     and not _has_managed_hash(candidate)):
                 continue
@@ -179,7 +184,7 @@ def version(executable: Path, timeout: float = 5.0) -> str | None:
     """
     try:
         result = subprocess.run([str(executable), "--version"], capture_output=True,
-                                text=True, timeout=timeout,
+                                text=True, encoding="utf-8", errors="replace", timeout=timeout,
                                 creationflags=_no_window_flags())
     except (OSError, subprocess.SubprocessError):
         return None
@@ -225,6 +230,7 @@ class CloudflaredManager:
         self._tunnel: Tunnel | None = None
         self._starting_process: subprocess.Popen | None = None
         self._lock = threading.RLock()
+        self._generation = 0
 
     @property
     def tunnel(self) -> Tunnel | None:
@@ -232,7 +238,9 @@ class CloudflaredManager:
 
     def start(self, local_port: int, timeout: float = 30.0) -> Tunnel:
         """Open a tunnel to `127.0.0.1:local_port` and return once it has a URL."""
-        self.stop()                       # never run two at once
+        with self._lock:
+            self.stop()
+            generation = self._generation
         executable = find_executable(self.executable_override)
         if executable is None:
             executable = install_managed()
@@ -240,13 +248,18 @@ class CloudflaredManager:
             raise CloudflaredError(
                 "cloudflared was found but could not run. Reinstall it and try again.")
 
-        process = subprocess.Popen(
-            [str(executable), "tunnel",
-             "--url", f"http://127.0.0.1:{local_port}",
-             "--no-autoupdate"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, creationflags=_no_window_flags())
         with self._lock:
+            # Cancel may have happened during installation or the version
+            # probe. Never spawn a tunnel for an already-closed session.
+            if generation != self._generation:
+                raise CloudflaredError("Quick Tunnel startup was cancelled.")
+            process = subprocess.Popen(
+                [str(executable), "tunnel",
+                 "--url", f"http://127.0.0.1:{local_port}",
+                 "--no-autoupdate"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=_no_window_flags())
             self._starting_process = process
 
         url = self._await_url(process, timeout)
@@ -276,17 +289,23 @@ class CloudflaredManager:
         releases, and depending on that layout is how this breaks silently on an
         upgrade.
         """
-        lines: queue.Queue[str | None] = queue.Queue()
+        result: queue.Queue[str | None] = queue.Queue(maxsize=1)
 
         def read_output() -> None:
+            reported = False
             try:
                 if process.stdout is not None:
                     for line in process.stdout:
-                        lines.put(line)
+                        # Continue draining the pipe after startup without
+                        # retaining every subsequent log line in memory.
+                        if not reported and (match := _URL.search(line)):
+                            result.put(match.group(0))
+                            reported = True
             except (OSError, ValueError):
                 pass
             finally:
-                lines.put(None)
+                if not reported:
+                    result.put(None)
 
         # A direct readline can block forever when cloudflared is alive but
         # silent, defeating both the timeout and Cancel.  One dedicated reader
@@ -301,30 +320,15 @@ class CloudflaredManager:
                 if self._starting_process is not process:
                     return None
             try:
-                line = lines.get(timeout=0.1)
+                return result.get(timeout=0.1)
             except queue.Empty:
                 continue
-            if line is None:
-                return None
-            match = _URL.search(line)
-            if match:
-                # read_output keeps draining the pipe for the process lifetime.
-                return match.group(0)
         return None
-
-    @staticmethod
-    def _drain(process: subprocess.Popen) -> None:
-        try:
-            if process.stdout is None:
-                return
-            for _ in process.stdout:
-                pass
-        except (OSError, ValueError):
-            pass
 
     def stop(self) -> None:
         """Stop the tunnel, escalating to a kill if it does not go quietly."""
         with self._lock:
+            self._generation += 1
             tunnel = self._tunnel
             starting = self._starting_process
             self._tunnel = None

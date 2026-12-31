@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import threading
+import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,9 +16,9 @@ from PIL import Image
 
 from .config_store import ConfigStore, ConfigWriteFailed
 from .game import Game, SaveUnreadable
-from .i18n import set_lang, t
+from .i18n import default_language, set_lang, t
 from .pokedata import Pokedex
-from .usage import (CLAUDE_PROJECTS, UsageReader, compact, parse_anchor,
+from .usage import (UsageReader, compact, parse_anchor,
                     parse_week_anchor, week_window)
 
 ALL = "all"          # scope key for the combined view
@@ -93,7 +95,7 @@ def egg_image(size: int, dex=None) -> Image.Image:
         except OSError:
             src = None
     if src is None and dex is not None:
-        path = dex.egg_sprite_path()
+        path = dex.cached_item_sprite_path("egg")
         if path is not None:
             try:
                 src = Image.open(path).convert("RGBA")
@@ -101,10 +103,9 @@ def egg_image(size: int, dex=None) -> Image.Image:
                 src = None
 
     if src is None:
-        img = _draw_egg(size)
-    else:
-        box = src.getbbox()            # the sprite sits in a lot of empty space
-        img = _fit(src.crop(box) if box else src, size)
+        return _draw_egg(size)
+    box = src.getbbox()            # the sprite sits in a lot of empty space
+    img = _fit(src.crop(box) if box else src, size)
     _EGG_CACHE[size] = img
     return img
 
@@ -168,8 +169,14 @@ def _draw_item_icon(item_key: str, size: int) -> Image.Image:
 
 
 def data_dir() -> Path:
-    root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    return Path(root) / "PokeTokenBarWin"
+    """Keep the original Windows save location and honour XDG on Linux."""
+    if sys.platform == "win32":
+        root = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+        return Path(root) / "PokeTokenBarWin"
+    root = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not root.is_absolute():
+        root = Path.home() / ".local" / "share"
+    return root / "poketokenbar"
 
 
 @dataclass
@@ -185,7 +192,7 @@ class Config:
     # Weekday and time the weekly limit resets, e.g. "Thu 04:00". Empty counts a
     # rolling 7 days instead, which never resets.
     week_anchor: str = ""
-    language: str = "ko"            # "ko" or "en"
+    language: str = field(default_factory=default_language)
     show_cost: bool = True
     show_percent: bool = True
     floating_pet: bool = False
@@ -245,6 +252,7 @@ class ScopeStats:
 
     today_tokens: int = 0
     today_cost: float = 0.0
+    daily_tokens: list[int] = field(default_factory=lambda: [0] * 7)
     week_tokens: int = 0
     week_cost: float = 0.0
     month_tokens: int = 0
@@ -277,6 +285,7 @@ class Snapshot:
     scopes: dict[str, ScopeStats] = field(default_factory=dict)
     providers: list[tuple[str, str]] = field(default_factory=list)  # (name, label)
     no_logs: bool = False
+    refreshed_at: datetime | None = None
 
     def scope(self, name: str) -> ScopeStats:
         return self.scopes.get(name) or self.scopes.get(ALL) or ScopeStats()
@@ -303,8 +312,8 @@ class Snapshot:
 class App:
     """Owns the data, the game, and the background refresh."""
 
-    def __init__(self) -> None:
-        self.dir = data_dir()
+    def __init__(self, *, directory: Path | None = None) -> None:
+        self.dir = directory if directory is not None else data_dir()
         self.dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.dir / "config.json"
 
@@ -315,7 +324,8 @@ class App:
         # produced the truncated config that used to reset everything.
         self.config_store = ConfigStore(self.config_path, Config)
         self.config, self.config_warning = self.config_store.load_or_default()
-        if not self.config.matches_file(self.config_path):
+        if (not self.config.matches_file(self.config_path)
+                and not (self.config_warning and self.config_path.exists())):
             # First run, or a file from an older version missing newer keys.
             # A failure here is reported rather than ignored: if settings cannot
             # be written at all, the user needs to know before they change any.
@@ -362,6 +372,10 @@ class App:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._sprite_wake = threading.Event()
+        self._sprite_requests: set[tuple[int, bool]] = set()
+        self._request_items = False
+        self.sprite_revision = 0
         self._frame_cache: dict[tuple[int, bool], list[Image.Image]] = {}
         self._still_cache: dict[tuple[int, bool, int], Image.Image] = {}
         self._item_cache: dict[tuple[str, int], Image.Image] = {}
@@ -369,11 +383,13 @@ class App:
     # ---- lifecycle -------------------------------------------------
 
     def start(self) -> None:
+        threading.Thread(target=self._sprite_loop, name="poke-assets", daemon=True).start()
         threading.Thread(target=self._loop, name="poke-refresh", daemon=True).start()
 
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._sprite_wake.set()
         if self.trade is not None:
             self.trade.close()
         if self.sync is not None:
@@ -383,19 +399,18 @@ class App:
         self._wake.set()
 
     def _loop(self) -> None:
-        try:
-            self.dex.load()
-        except Exception as exc:                      # network or disk failure
-            self.error = t("err.dexload", err=_brief(exc))
-            self._notify()
-            return
-
         while not self._stop.is_set():
             try:
-                self.refresh()
+                self.dex.load()
             except Exception as exc:
-                self.error = t("err.refresh", err=_brief(exc))
+                self.error = t("err.dexload", err=_brief(exc))
                 self._notify()
+            else:
+                try:
+                    self.refresh()
+                except Exception as exc:
+                    self.error = t("err.refresh", err=_brief(exc))
+                    self._notify()
             interval = max(1, self.config.refresh_minutes) * 60
             self._wake.wait(interval)
             self._wake.clear()
@@ -406,13 +421,25 @@ class App:
         now = datetime.now(timezone.utc)
 
         detected = self.reader.detected()
-        snap = Snapshot(providers=[(s.name, s.label) for s in detected])
-        snap.no_logs = not self.reader.entries and not CLAUDE_PROJECTS.exists()
+        snap = Snapshot(providers=[(s.name, s.label) for s in detected], refreshed_at=now)
+        snap.no_logs = not self.reader.entries
 
         names = [ALL] + [s.name for s in detected]
         for name in names:
             provider = None if name == ALL else name
             snap.scopes[name] = self._scope_stats(provider, anchor, now)
+
+        # The chart is seven local calendar days. Include empty days, and
+        # exclude future dates rather than mislabelling a rolling 168h sum.
+        today = now.astimezone().date()
+        for entry in reversed(self.reader.entries):
+            age = (today - entry.ts.astimezone().date()).days
+            if age > 6:
+                break
+            if age >= 0:
+                snap.combined.daily_tokens[6 - age] += entry.total
+                if entry.provider in snap.scopes and entry.provider != ALL:
+                    snap.scopes[entry.provider].daily_tokens[6 - age] += entry.total
 
         if not self.game.initialized:
             try:
@@ -439,25 +466,31 @@ class App:
             b for b in self.reader.blocks(anchor)
             if not b.is_active(now) and b.tokens >= limit
         ]
-        new_events = self.game.update(snap.lifetime_tokens, filled)
-        if self.multiplayer is not None and self._multiplayer_initialized:
-            try:
-                self.multiplayer.capture_refresh(snap.lifetime_tokens)
-            except Exception as exc:
-                self.multiplayer_error = _brief(exc)
+        store = self.multiplayer if self._multiplayer_initialized else None
+        with store.game_transaction() if store else nullcontext():
+            new_events = self.game.update(snap.lifetime_tokens, filled)
+            if store:
+                try:
+                    store.capture_refresh(snap.lifetime_tokens)
+                except Exception as exc:
+                    self.multiplayer_error = _brief(exc)
 
-        wanted = set(self.game.pokedex)
-        for rec in self.game.catch_log:
-            wanted.update(rec.get("line", []))
-        self.prefetch(sorted(wanted))
-
-        with self._lock:
-            self.snapshot = snap
-            self.events.extend(new_events)
-            self.events = self.events[-50:]
-            self.ready = True
-            self.error = None
+            with self._lock:
+                self.snapshot = snap
+                self.events.extend(new_events)
+                self.events = self.events[-50:]
+                self.ready = True
+                self.error = None
         self._notify(new_events)
+        # Downloading an imported collection can take minutes. Never hold
+        # back a new snapshot, manual refresh, or the Tk thread for artwork.
+        wanted = {(sid, bool(rec.get("shiny"))) for sid, rec in self.game.pokedex.items()}
+        for rec in self.game.catch_log[:60]:
+            wanted.update((sid, bool(rec.get("shiny"))) for sid in rec.get("line", []))
+        companion = self.game.companion
+        wanted.update((sid, companion.shiny and i <= companion.stage)
+                      for i, sid in enumerate(companion.path))
+        self.prefetch_sprites(wanted, items=True)
 
     def _scope_stats(self, provider: str | None, anchor, now) -> ScopeStats:
         r = self.reader
@@ -545,7 +578,7 @@ class App:
         """Animated sprite frames, scaled with nearest-neighbour to stay crisp."""
         key = (species_id, shiny)
         if key not in self._frame_cache:
-            path = self.dex.sprite_path(species_id, shiny)
+            path = self.dex.cached_sprite_path(species_id, shiny)
             if path is None:
                 return []
             try:
@@ -559,6 +592,10 @@ class App:
                     img.seek(img.tell() + 1)
             except EOFError:
                 pass
+            except OSError:
+                return []
+            finally:
+                img.close()
             # Trim the margin the whole animation shares, so a small sprite is
             # not left rattling around inside a mostly-empty canvas. Using one
             # box for every frame keeps the animation from jittering.
@@ -612,12 +649,12 @@ class App:
         self._still_cache[key] = img
         return img
 
-    def prefetch_sprites(self, sprites) -> None:
-        """Warm an explicit set of (species, shiny) pairs off the UI thread."""
-        for species_id, shiny in sprites:
-            if self._stop.is_set():
-                return
-            self.dex.sprite_path(int(species_id), bool(shiny))
+    def prefetch_sprites(self, sprites, *, items=False) -> None:
+        """Schedule downloads for a single background worker."""
+        with self._lock:
+            self._sprite_requests.update(sprites)
+            self._request_items |= items
+        self._sprite_wake.set()
 
     def item_image(self, item_key: str, size: int) -> Image.Image | None:
         """Icon for a bag/shop item.
@@ -652,21 +689,42 @@ class App:
             img = _fit(src, size)
         else:
             img = _draw_item_icon(item_key, size)
-        self._item_cache[cache_key] = img
+        if src is not None and not item_key.startswith("egg_"):
+            self._item_cache[cache_key] = img
         return img
 
-    def prefetch(self, species_ids) -> None:
-        """Pull sprites onto disk from the refresh thread.
-
-        Downloading during a render would freeze the UI, so the background loop
-        warms the cache for everything the Pokedex is about to draw.
-        """
-        for sid in species_ids:
-            if self._stop.is_set():
-                return
-            self.dex.sprite_path(sid, False)
-        self.dex.egg_sprite_path()
-        for key, name in ITEM_SPRITES.items():
-            if self._stop.is_set():
-                return
-            self.dex.item_sprite_path(name)
+    def _sprite_loop(self) -> None:
+        """Coalesce requests and refresh visible surfaces as files arrive."""
+        while not self._stop.is_set():
+            self._sprite_wake.wait()
+            self._sprite_wake.clear()
+            with self._lock:
+                sprites, self._sprite_requests = self._sprite_requests, set()
+                items, self._request_items = self._request_items, False
+            requests = []
+            if items:
+                requests.append(("egg", self.dex.egg_sprite_path, ()))
+                requests.extend((name, self.dex.item_sprite_path, (name,))
+                                for name in ITEM_SPRITES.values())
+            current = self.display_sprite()
+            requests.extend((None, self.dex.sprite_path, pair)
+                            for pair in sorted(sprites, key=lambda pair: pair != current))
+            changed, published = False, 0.0
+            for name, load, args in requests:
+                if self._stop.is_set():
+                    return
+                cached = (self.dex.cached_item_sprite_path(name) if name else
+                          self.dex.cached_sprite_path(*args))
+                if cached:
+                    continue
+                try:
+                    changed |= load(*args) is not None
+                except OSError:
+                    continue  # Disk cache failures must not stop later downloads.
+                if changed and time.monotonic() - published >= 1:
+                    self.sprite_revision += 1
+                    self._notify()
+                    changed, published = False, time.monotonic()
+            if changed:
+                self.sprite_revision += 1
+                self._notify()

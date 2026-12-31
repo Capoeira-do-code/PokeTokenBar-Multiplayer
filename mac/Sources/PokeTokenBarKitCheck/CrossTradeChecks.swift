@@ -92,7 +92,7 @@ enum CrossTradeChecks {
 
         for frame in try driver.startAsJoiner(hostPublicKey: invitePayload.hostPublicKey,
                                               inviteSecret: invitePayload.inviteSecret) {
-            socket.write(frame)
+            try socket.write(frame)
         }
 
         let trace = ProcessInfo.processInfo.environment["PTB_TRACE"] != nil
@@ -114,17 +114,17 @@ enum CrossTradeChecks {
                 for frame in try driver.setOffer(
                     pokemon: [dragonite.id], tokens: 0,
                     items: PortableInventory(mint: 1)) {
-                    socket.write(frame)
+                    try socket.write(frame)
                 }
                 offered = true
             }
             // Both offers have to be on the table before locking; locking
             // earlier pins a proposal the peer has not seen.
             if offered, driver.peerOfferSeen, !driver.session.selfLocked {
-                for frame in try driver.lock() { socket.write(frame) }
+                for frame in try driver.lock() { try socket.write(frame) }
             }
             if driver.session.bothLocked, !driver.session.selfConfirmed {
-                for frame in try driver.confirm() { socket.write(frame) }
+                for frame in try driver.confirm() { try socket.write(frame) }
             }
         }
 
@@ -135,7 +135,9 @@ enum CrossTradeChecks {
                 if trace {
                     FileHandle.standardError.write(Data("[swift] in  \(peekType(body))\n".utf8))
                 }
-                for reply in try driver.handle(frameBody: body) { socket.write(reply) }
+                for reply in try driver.handle(frameBody: body) {
+                    try socket.write(reply, afterCommit: driver.applied != nil)
+                }
                 try advance()
                 if trace {
                     FileHandle.standardError.write(Data("[swift]     state=\(driver.session.state) peerColl=\(driver.peerCollection.count) peerOfferSeen=\(driver.peerOfferSeen) selfLocked=\(driver.session.selfLocked) peerLocked=\(driver.session.peerLocked) selfConf=\(driver.session.selfConfirmed) peerConf=\(driver.session.peerConfirmed)\n".utf8))
@@ -250,6 +252,14 @@ final class TCPClient {
     init?(host: String, port: UInt16) {
         fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        // A host can close once it has committed. Return EPIPE on a late
+        // acknowledgement instead of terminating the whole test process.
+        var noSignal: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
+                         socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = port.bigEndian
@@ -262,13 +272,20 @@ final class TCPClient {
         guard result == 0 else { Darwin.close(fd); return nil }
     }
 
-    func write(_ data: Data) {
-        data.withUnsafeBytes { raw in
+    func write(_ data: Data, afterCommit: Bool = false) throws {
+        try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var sent = 0
             while sent < data.count {
                 let n = send(fd, base.advanced(by: sent), data.count - sent, 0)
-                if n <= 0 { return }
+                guard n > 0 else {
+                    let code = n == 0 ? EPIPE : errno
+                    if code == EINTR { continue }
+                    // We still require the peer's independent commit result
+                    // and compare both projections below the protocol layer.
+                    if afterCommit && (code == EPIPE || code == ECONNRESET) { return }
+                    throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                }
                 sent += n
             }
         }

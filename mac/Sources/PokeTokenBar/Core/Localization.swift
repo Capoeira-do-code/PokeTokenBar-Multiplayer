@@ -28,7 +28,7 @@ struct L {
     var thisMonth: String { t("이번 달", "This month", "今月", "Este mes") }
 
     // MARK: 한도 섹션
-    var limitsOfficial: String { t("한도 (공식)", "Limits (official)", "上限（公式）", "Límites (oficial)") }
+    var limitsOfficial: String { t("한도 (공식)", "Limits (official)", "上限（公式）", "Límites oficiales") }
     var fiveHourSession: String { t("5시간 세션", "5-hour session", "5時間セッション", "Sesión de 5 horas") }
     var weekly: String { t("주간", "Weekly", "週間", "Semanal") }
     var weeklyOpus: String { t("주간 Opus", "Weekly Opus", "週間 Opus", "Opus semanal") }
@@ -107,13 +107,15 @@ struct L {
     var menuBarItems: String { t("메뉴바 표시 항목 (복수 선택)", "Menu bar items (multi-select)", "メニューバー表示項目（複数選択）", "Elementos de la barra de menús (selección múltiple)") }
     var todayTokensShort: String { t("오늘 토큰", "Today's tokens", "本日のトークン", "Tokens de hoy") }
     var todayCost: String { t("오늘 비용 ($)", "Today's cost ($)", "本日のコスト ($)", "Coste de hoy ($)") }
+    var trainerCard: String { t("트레이너 카드", "Trainer card", "トレーナーカード", "Ficha de entrenador") }
+    var apiEstimate: String { t("API 예상 비용", "Estimated API costs", "API の推定コスト", "Costes estimados de API") }
     var costEstimateNote: String { t(
         "API 정가 기준 추정치입니다. ChatGPT/Codex 구독 청구액은 다를 수 있습니다.",
         "Estimated API list-price equivalent; ChatGPT/Codex subscription billing may differ.",
         "API 定価換算の推定値です。ChatGPT/Codex のサブスクリプション請求とは異なる場合があります。",
-        "Estimación equivalente al precio de API; la facturación de la suscripción ChatGPT/Codex puede ser distinta.") }
-    var limitPercent: String { t("한도 %", "Limit %", "上限 %", "Límite %") }
-    var limitDisplayModeLabel: String { t("한도 표시 방식", "Limit display", "上限の表示", "Visualización del límite") }
+        "Coste estimado con tarifas de API. Tu suscripción de ChatGPT o Codex puede tener otro precio.") }
+    var limitPercent: String { t("한도 %", "Limit %", "上限 %", "Porcentaje del límite") }
+    var limitDisplayModeLabel: String { t("한도 표시 방식", "Limit display", "上限の表示", "Mostrar límite") }
     var limitDisplayUsed: String { t("사용량", "Used", "使用量", "Usado") }
     var limitDisplayRemaining: String { t("남은 양", "Remaining", "残量", "Restante") }
     /// 팝오버 한도 행의 remaining 모드 표시 — %에 자기설명 접미사를 붙인다.
@@ -123,10 +125,10 @@ struct L {
     var allOffHint: String { t("전부 끄면 캐릭터만 표시됩니다", "All off shows only the character", "すべてオフにするとキャラクターのみ表示", "Si desactivas todo, solo se mostrará el personaje") }
     // MARK: 대표 포켓몬
     var representativePokemonLabel: String {
-        t("대표 포켓몬", "Representative Pokémon", "代表ポケモン", "Pokémon representativo")
+        t("대표 포켓몬", "Representative Pokémon", "代表ポケモン", "Pokémon visible")
     }
     var representativeFollowCurrent: String {
-        t("현재 포켓몬 따라가기", "Follow current companion", "現在のポケモンに合わせる", "Seguir al compañero actual")
+        t("현재 포켓몬 따라가기", "Follow current companion", "現在のポケモンに合わせる", "Compañero actual")
     }
     var representativeChooseFromDex: String {
         t("도감에서 선택…", "Choose in Pokédex…", "図鑑で選ぶ…", "Elegir en la Pokédex…")
@@ -167,8 +169,8 @@ struct L {
     var disableKeychainHint: String { t("켜면 Keychain 접근 허용 팝업이 더 안 뜹니다 — 공식 한도(%)만 숨겨지고 토큰·비용은 그대로", "When on, no more Keychain permission pop-ups — only official limits (%) are hidden; tokens/cost stay", "オンにするとKeychain許可のポップアップが出なくなります — 公式上限(%)のみ非表示、トークン・費用はそのまま", "Al activarlo, ya no aparecerán los avisos de permiso de Keychain — solo se ocultan los límites oficiales (%), los tokens y el coste se mantienen") }
     var refreshLimitToken: String { t("한도 토큰 캐시 갱신", "Refresh limit token cache", "上限トークンキャッシュを更新", "Actualizar caché del token de límite") }
     var onlyOnPress: String { t("누를 때만 Keychain 을 읽어요 — 자동 폴링은 안 읽어 팝업이 안 떠요. 토큰 만료 후 이 버튼으로 한도 갱신", "Reads Keychain only when pressed — auto-polling never does, so no pop-ups. Refresh limits here after the token expires", "押した時のみKeychainを読みます — 自動更新では読まずポップアップも出ません。トークン期限切れ後はこのボタンで上限を更新", "Solo lee Keychain al pulsar — el sondeo automático nunca lo hace, así que no aparecen avisos. Usa este botón para actualizar los límites tras la expiración del token") }
-    var launchAtLogin: String { t("로그인 시 자동 시작", "Launch at login", "ログイン時に自動起動", "Iniciar al arrancar sesión") }
-    var bundledOnly: String { t(".app 번들로 설치된 경우에만 사용 가능 (scripts/build-app.sh)", "Available only when installed as an .app bundle (scripts/build-app.sh)", ".appバンドルでインストールした場合のみ利用可能 (scripts/build-app.sh)", "Disponible solo si se instaló como paquete .app (scripts/build-app.sh)") }
+    var launchAtLogin: String { t("로그인 시 자동 시작", "Launch at login", "ログイン時に自動起動", "Abrir al iniciar sesión") }
+    var bundledOnly: String { t(".app 번들로 설치된 경우에만 사용 가능 (scripts/build-app.sh)", "Available only when installed as an .app bundle (scripts/build-app.sh)", ".appバンドルでインストールした場合のみ利用可能 (scripts/build-app.sh)", "Disponible al abrir la aplicación instalada en Aplicaciones.") }
     var notificationsSection: String { t("알림", "Notifications", "通知", "Notificaciones") }
     var limitNotificationsLabel: String { t("한도 알림", "Limit alerts", "上限通知", "Alertas de límite") }
     var companionNotificationsLabel: String { t("Companion 이벤트 (부화·진화·졸업)", "Companion events (hatch / evolve / graduate)", "コンパニオンイベント（孵化・進化・卒業）", "Eventos del compañero (eclosión / evolución / graduación)") }
@@ -186,15 +188,15 @@ struct L {
         t("도감·누적 토큰·가방·현재 포켓몬을 파일 하나로 저장해요",
           "Saves your Pokédex, lifetime tokens, Bag, and current Pokémon as one file",
           "図鑑・累計トークン・バッグ・現在のポケモンを1つのファイルに保存します",
-          "Guarda tu Pokédex, tokens acumulados, Bolsa y Pokémon actual en un solo archivo")
+          "Guarda tu colección, tus fichas y tu compañero en un archivo .ptbsave.")
     }
     var exportSaveButton: String { t("내보내기…", "Export…", "書き出す…", "Exportar…") }
     var importSaveLabel: String { t("세이브 불러오기", "Import save", "セーブを読み込む", "Importar partida") }
     var importSaveHint: String {
-        t("다른 Mac에서 내보낸 파일을 골라 이 Mac으로 이어서 키워요",
-          "Pick a file exported from another Mac and continue here",
-          "他のMacから書き出したファイルを選んでこのMacで続けます",
-          "Elige un archivo exportado desde otro Mac y continúa aquí")
+        t("다른 기기의 세이브를 확인한 후 현재 진행을 교체해요.",
+          "Review a save from another device before replacing this one.",
+          "別のデバイスのセーブを確認してから現在の進行を置き換えます。",
+          "Revisa la partida de otro equipo antes de reemplazar la actual.")
     }
     var importSaveButton: String { t("불러오기…", "Import…", "読み込む…", "Importar…") }
     var importConfirmTitle: String {
@@ -365,8 +367,8 @@ struct L {
           "\(name) 卒業 → 図鑑に保存。新しいToken Eggが届きました！",
           "\(name) se graduó → guardado en la Pokédex. ¡Ha llegado un nuevo Token Egg!")
     }
-    var dexEmptyTitle: String { t("아직 잡은 포켓몬이 없어요!", "No Pokémon caught yet!", "まだ捕まえたポケモンがいません！", "¡Todavía no has capturado ningún Pokémon!") }
-    var dexEmptyHint: String { t("토큰을 써서 첫 포켓몬을 부화시켜 보세요.", "Spend tokens to hatch your first Pokémon.", "トークンを使って最初のポケモンを孵化させましょう。", "Usa tokens para eclosionar tu primer Pokémon.") }
+    var dexEmptyTitle: String { t("아직 잡은 포켓몬이 없어요!", "No Pokémon caught yet!", "まだ捕まえたポケモンがいません！", "Tu colección empieza con un huevo") }
+    var dexEmptyHint: String { t("토큰을 써서 첫 포켓몬을 부화시켜 보세요.", "Spend tokens to hatch your first Pokémon.", "トークンを使って最初のポケモンを孵化させましょう。", "Cuando tu primer huevo eclosione, aquí verás la ficha de tu compañero.") }
 
     // MARK: 도감 요약 헤더
     var dexTitle: String { t("도감", "Pokédex", "図鑑", "Pokédex") }
@@ -418,7 +420,7 @@ struct L {
         t("로컬 AI 코딩 도구의 사용량으로 자라요. 약 5M 토큰을 쓰면 알이 부화해요.",
           "Grows from your local AI coding usage. Your egg hatches after ~5M tokens.",
           "ローカルの AI コーディング使用量で育ちます。約5Mトークンでタマゴが孵化します。",
-          "Crece con el uso de tus herramientas locales de programación con IA. Tu huevo eclosiona tras unos 5M de tokens.") }
+          "Tu huevo crece mientras programas con IA en este equipo.") }
     var notifEvolveTitle: String { t("✨ 진화!", "✨ Evolved!", "✨ 進化！", "✨ ¡Evolucionó!") }
     func notifEvolveBody(_ name: String) -> String { t("\(name)(으)로 진화했어요!", "Evolved into \(name)!", "\(name) に進化しました！", "¡Evolucionó a \(name)!") }
     // 메타몽 위장 리빌 — 진화 못 하는 메타몽이 첫 진화 순간 정체를 드러낸다.
@@ -509,7 +511,7 @@ struct L {
 
     // MARK: 가방 / 아이템
     var bag: String { t("가방", "Bag", "バッグ", "Bolsa") }
-    var bagEmptyTitle: String { t("아직 가방이 비어있어요!", "Your bag is empty!", "バッグはまだ空っぽです！", "¡Tu bolsa todavía está vacía!") }
+    var bagEmptyTitle: String { t("가방이 비어있어요", "Your bag is empty", "バッグは空です", "Tu bolsa está vacía") }
     var useItem: String { t("사용하기", "Use", "つかう", "Usar") }
     var use: String { t("사용", "Use", "つかう", "Usar") }
     var cancel: String { t("취소", "Cancel", "キャンセル", "Cancelar") }
@@ -553,10 +555,10 @@ struct L {
     // MARK: 상점 (재화 = 사용한 토큰)
     var shop: String { t("상점", "Shop", "ショップ", "Tienda") }
     var spendableTokens: String { t("쓸 수 있는 토큰", "Spendable tokens", "使えるトークン", "Tokens disponibles") }
-    var shopHint: String { t("사용한 토큰으로 아이템을 살 수 있어요.", "Spend the tokens you've used on items.", "使ったトークンでアイテムを購入できます。", "Usa los tokens que has consumido para comprar objetos.") }
+    var shopHint: String { t("사용한 토큰으로 아이템을 살 수 있어요.", "Spend the tokens you've used on items.", "使ったトークンでアイテムを購入できます。", "Compra objetos con las fichas que ganas al programar.") }
     var buy: String { t("구매", "Buy", "購入", "Comprar") }
     func buyConfirm(_ name: String) -> String { t("\(name) 구매할까요?", "Buy \(name)?", "\(name) を購入しますか？", "¿Comprar \(name)?") }
-    var notEnoughTokens: String { t("토큰이 부족해요", "Not enough tokens", "トークンが足りません", "No tienes suficientes tokens") }
+    var notEnoughTokens: String { t("토큰이 부족해요", "Not enough tokens", "トークンが足りません", "Te faltan fichas") }
     func ownedCount(_ n: Int) -> String { t("보유 ×\(n)", "Owned ×\(n)", "所持 ×\(n)", "En posesión ×\(n)") }
     var shopPriceLabel: String { t("가격", "Price", "価格", "Precio") }
     var ownedAlready: String { t("보유 중", "Owned", "所持済み", "En posesión") }
@@ -612,4 +614,32 @@ struct L {
           "\(window)のトークン上限を使い切りました。がんばったごほうびです — ポケモンに使って進化させよう！",
           "Has agotado tu límite de tokens \(window). Un premio por el esfuerzo — ¡úsalo para evolucionar a tu Pokémon!")
     }
+}
+
+extension L {
+    var trade: String { t("교환", "Trade", "交換", "Intercambio") }
+    var devices: String { t("기기 동기화", "Devices & Sync", "デバイス同期", "Dispositivos") }
+    var backups: String { t("백업", "Saves", "セーブ", "Partidas") }
+    var tokenInput: String { t("입력", "Input", "入力", "Entrada") }
+    var tokenOutput: String { t("출력", "Output", "出力", "Salida") }
+    var cacheWrite: String { t("캐시 쓰기", "Cache write", "キャッシュ書込", "Caché escrita") }
+    var cacheRead: String { t("캐시 읽기", "Cache read", "キャッシュ読込", "Caché leída") }
+    var localActivityHint: String {
+        t("Codex, Claude Code 등의 로컬 로그를 자동으로 읽습니다.",
+          "Activity from local coding tools like Codex and Claude Code appears automatically.",
+          "Codex や Claude Code などのローカル利用履歴を自動で読み込みます。",
+          "Cuando uses Codex o Claude Code en este equipo, aquí verás el consumo.")
+    }
+    var tokensTodayEmpty: String {
+        t("오늘 로컬에서 기록된 사용량이 없습니다.", "No local usage recorded today.",
+          "今日のローカル利用記録はありません。", "Sin actividad hoy")
+    }
+    var searchDex: String { t("이름 또는 번호", "Name or number", "名前または番号", "Nombre o número") }
+    var noResults: String { t("검색 결과 없음", "No matches", "該当なし", "Sin resultados") }
+    var sessionBusy: String {
+        t("진행 중인 교환 또는 동기화를 먼저 완료하세요.", "Finish the active trade or sync first.",
+          "先に交換または同期を完了してください。", "Termina primero el intercambio o la sincronización en curso.")
+    }
+    var gameBalance: String { t("게임 토큰", "Game tokens", "ゲームトークン", "Fichas del juego") }
+    var eggTitle: String { t("토큰 알", "Token Egg", "トークンタマゴ", "Huevo de tokens") }
 }

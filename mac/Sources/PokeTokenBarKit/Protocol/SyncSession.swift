@@ -228,9 +228,16 @@ public final class SyncDriver {
             }
             return session.state == .reconciled ? try goReady() : []
         case .ready:
+            guard let journal, payload.str("stateHash") == journal.stateHash else {
+                throw SyncProtocol.SyncError.malformed("The peer approved a different sync preview.")
+            }
             session.readyPeer()
             return session.state == .ready ? try commit() : []
         case .commit:
+            guard session.selfReady, session.peerReady,
+                  payload.str("stateHash") == session.selfStateHash else {
+                throw SyncProtocol.SyncError.malformed("Both devices must approve the same preview first.")
+            }
             return try commit()
         case .committed:
             session.markCommitted()
@@ -253,6 +260,9 @@ public final class SyncDriver {
     private func verifyPeerIdentity(_ payload: CanonicalValue) throws {
         guard let peerDevice = payload.uuidOrNil("deviceId") else {
             throw SyncProtocol.SyncError.malformed("peer did not identify its device")
+        }
+        guard peerDevice != deviceID else {
+            throw SyncProtocol.SyncError.malformed("Sync requires two different device identities.")
         }
         let publicHex = payload.strOrNil("identityPublicKeyHex")
         if let publicHex, Data(ptbHex: publicHex)?.count == PTBCrypto.keyBytes {
@@ -288,7 +298,7 @@ public final class SyncDriver {
     private func reconcile() throws -> [Data] {
         let before = Reconciler.reconcile(ledger: ledger, profileID: profileID).state
         let outgoing = ledger.events(missingFrom: session.peerWatermarks).count
-        let added = (try? ledger.insert(contentsOf: incoming)) ?? 0
+        let added = try ledger.insert(contentsOf: incoming)
         let result = Reconciler.reconcile(ledger: ledger, profileID: profileID)
         mergedState = result.state
         preview = buildPreview(before: before, after: result.state,
@@ -372,13 +382,13 @@ public final class SyncDriver {
         guard let mergedState else {
             throw SyncProtocol.SyncError.malformed("sync reached commit without a merged state")
         }
-        // The native backup/projection must succeed before COMMIT is sent. The
-        // ready journal stays in place if it fails, so restart can recover.
-        try applyProjection?(mergedState, ledger)
-        committed = true
+        // Only a journal persisted after both approvals can safely be
+        // replayed after interruption. A local READY alone is insufficient.
         journal?.stage = .committed
         journal?.updatedAtMs = clock()
         try persistJournal?(journal)
+        try applyProjection?(mergedState, ledger)
+        committed = true
         // Watermarks only advance once the merge is durable; acknowledging
         // events that were not persisted is how a device silently loses them.
         ledger.mergeWatermarks(session.peerWatermarks)

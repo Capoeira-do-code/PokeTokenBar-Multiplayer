@@ -108,8 +108,9 @@ wallet, inventory, active/egg state, trades, devices and pending recovery XP.
 
 Before applying, each device stores a `preview`/`ready` journal containing
 session/profile/peer IDs, agreed hash, merged events and peer vector, and creates
-a timestamped native backup (latest five retained). A `preview` journal can be
-discarded after restart. A ready/committed journal is replayed from its events;
-the hash is rechecked and projection is idempotently completed. Watermarks move
+a timestamped native backup (latest five retained). On restart, the app discards
+`preview` and `ready` journals because neither proves both devices approved.
+After both approvals, the app persists a `committed` journal before applying
+the native save. Recovery rechecks its hash and replays its events. Watermarks move
 only after durable projection, so an interrupted acknowledgment cannot lose an
 event.

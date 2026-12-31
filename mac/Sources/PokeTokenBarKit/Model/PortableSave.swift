@@ -159,6 +159,24 @@ public struct PortableSave: Equatable, Sendable {
             throw PortableError.unreadablePayload
         }
 
+        // These arrays are keyed by identity in the live application.
+        // Validate before constructing dictionaries or adding wallet columns.
+        let wallet = payload.wallet
+        let limit = 1_000_000_000_000_000
+        let columns = [wallet.earned, wallet.shopSpent, wallet.tradeReceived, wallet.tradeSent]
+        let counts = ["rareCandy", "mint", "shinyCharm"].map {
+            rawPayload["inventory"]?.int($0) ?? 0
+        }
+        let owned = Set(payload.collection.map(\.id))
+        guard owned.count == payload.collection.count,
+              payload.active.map({ owned.contains($0.pokemonID) }) ?? true,
+              Set(payload.devices.map(\.deviceID)).count == payload.devices.count,
+              Set(payload.tradeHistory.map(\.tradeID)).count == payload.tradeHistory.count,
+              (columns + counts).allSatisfy({ (0...limit).contains($0) }),
+              (-limit...limit).contains(wallet.adjustments), wallet.spendable >= 0 else {
+            throw PortableError.unreadablePayload
+        }
+
         let save = PortableSave(
             appVersion: root.str("appVersion"),
             sourcePlatform: PortablePlatform(rawValue: root.str("sourcePlatform")) ?? .macOS,

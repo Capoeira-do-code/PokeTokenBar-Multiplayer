@@ -144,6 +144,8 @@ enum SaveTransfer {
         var s = state
         s.usedSinceInstall = clampToken(s.usedSinceInstall)
         s.spentTokens = clampToken(s.spentTokens)
+        s.tradeCredits = min(max(-maxTokenValue, s.tradeCredits), maxTokenValue)
+        s.inventory = s.inventory.mapValues(clampToken)
         s.eggUsage = clampToken(s.eggUsage)
         s.claimedTodayTokensByProvider = s.claimedTodayTokensByProvider?.reduce(into: [:]) { result, entry in
             result[entry.key] = clampToken(entry.value)

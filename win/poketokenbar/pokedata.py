@@ -88,7 +88,9 @@ class Pokedex:
         resp = requests.get(f"{CSV_BASE}/{name}.csv", timeout=30)
         resp.raise_for_status()
         text = resp.content.decode("utf-8")
-        path.write_text(text, encoding="utf-8")
+        temp = path.with_suffix(".tmp")
+        temp.write_text(text, encoding="utf-8")
+        temp.replace(path)
         return text
 
     def load(self) -> None:
@@ -96,6 +98,9 @@ class Pokedex:
         if self.species:
             return
 
+        # A connection loss while reading names must not leave the next
+        # refresh with a seemingly loaded table but no evolution roots.
+        species: dict[int, Species] = {}
         rows = csv.DictReader(io.StringIO(self._fetch_csv("pokemon_species")))
         for row in rows:
             gen = int(row["generation_id"])
@@ -103,7 +108,7 @@ class Pokedex:
                 continue
             sid = int(row["id"])
             parent = row["evolves_from_species_id"]
-            self.species[sid] = Species(
+            species[sid] = Species(
                 id=sid,
                 identifier=row["identifier"],
                 generation=gen,
@@ -117,19 +122,22 @@ class Pokedex:
         names = csv.DictReader(io.StringIO(self._fetch_csv("pokemon_species_names")))
         for row in names:
             sid = int(row["pokemon_species_id"])
-            sp = self.species.get(sid)
+            sp = species.get(sid)
             if sp and row["local_language_id"] in (LANG_EN, LANG_KO):
                 sp.names[row["local_language_id"]] = row["name"]
 
-        for sp in self.species.values():
+        for sp in species.values():
             if sp.evolves_from is not None:
-                parent = self.species.get(sp.evolves_from)
+                parent = species.get(sp.evolves_from)
                 if parent:
                     parent.children.append(sp.id)
 
         self.bases = sorted(
-            sid for sid, sp in self.species.items() if sp.evolves_from is None
+            sid for sid, sp in species.items() if sp.evolves_from is None
         )
+        if not self.bases:
+            raise ValueError("The species table is empty.")
+        self.species = species
 
     # ---- evolution -------------------------------------------------
 
@@ -194,5 +202,7 @@ class Pokedex:
             except requests.RequestException:
                 return None
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(resp.content)
+            temp = path.with_suffix(".tmp")
+            temp.write_bytes(resp.content)
+            temp.replace(path)
         return path

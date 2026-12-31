@@ -23,6 +23,7 @@ final class TradeWindowRouter {
 
 @MainActor
 final class TradeWindowCloseDelegate: NSObject, NSWindowDelegate {
+    var language: AppLanguage = .en
     var shouldConfirm: () -> Bool = { false }
     var cancelTrade: () -> Void = {}
 
@@ -30,11 +31,13 @@ final class TradeWindowCloseDelegate: NSObject, NSWindowDelegate {
         guard shouldConfirm() else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Cancel this trade?"
-        alert.informativeText = "Closing this window will cancel the trade for both trainers. Nothing will be exchanged."
-        alert.addButton(withTitle: "Cancel Trade and Close")
-        alert.addButton(withTitle: "Stay in Trade")
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        let l = L(language)
+        alert.messageText = l.session("Cancel this trade?", "¿Cancelar el intercambio?")
+        alert.informativeText = l.session("Closing the window ends the session for both trainers.",
+                                          "Al cerrar la ventana terminará la sesión para ambos entrenadores.")
+        alert.addButton(withTitle: l.session("Keep trading", "Continuar"))
+        alert.addButton(withTitle: l.session("Cancel trade and close", "Cancelar intercambio y cerrar"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
         cancelTrade()
         return true
     }
@@ -111,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onOpenPopover: { [weak self] in self?.openPopover() },
             onHide: { [weak self] in self?.store.floatingPetEnabled = false }
         )   // 데스크톱 플로팅 펫(옵트인)
-        Task { await updater.check() }                    // 기동 시 1회 업데이트 확인
+        if store.updateNotificationsEnabled { Task { await updater.check() } }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -387,7 +390,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         try? fm.moveItem(at: old, to: new)
     }
 
-    /// 스프라이트가 아직 없을 때(부화 전/로딩 중) 메뉴바에 표시하는 알 글리프.
     private static func eggImage(up: Bool) -> NSImage {
         let h: CGFloat = 22
         let img = NSImage(size: NSSize(width: h, height: h))
@@ -419,7 +421,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func openTradeWindow() {
+        if popover.isShown { popover.performClose(nil) }
         if let window = tradeWindow {
+            window.title = companion.l.trade
+            tradeWindowCloseDelegate?.language = companion.language
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -427,16 +432,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controller = NSHostingController(
             rootView: MultiplayerView()
                 .environment(companion).environment(multiplayer).environment(trade)
-                .environment(\.locale, companion.language.displayLocale))
+                .environment(sync))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 360),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        window.title = "Pokémon Trade"
+        window.title = companion.l.trade
         window.contentViewController = controller
-        window.minSize = NSSize(width: 700, height: 600)
+        window.contentMinSize = NSSize(width: 560, height: 300)
         window.isReleasedWhenClosed = false
         let closeDelegate = TradeWindowCloseDelegate()
+        closeDelegate.language = companion.language
         closeDelegate.shouldConfirm = { [weak trade] in
             guard let trade else { return false }
             return trade.isActive && !trade.committed
@@ -449,6 +455,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         tradeWindow = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard statusItem != nil else { return false }
+        if trade?.isActive == true {
+            openTradeWindow()
+        } else {
+            openPopover()
+        }
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -469,7 +485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
             syncMenuAnimation()   // 팝오버 열림 → 메뉴바 애니메이션 정지(중복 + WindowServer 부하 회피)
             store.requestNotificationAuthorizationIfNeeded()   // 알림 권한은 사용자가 앱을 처음 열 때 요청
-            Task { await updater.check() }   // 팝오버 열 때 재확인(내부 minInterval 디바운스)
+            if store.updateNotificationsEnabled { Task { await updater.check() } }
         }
     }
 

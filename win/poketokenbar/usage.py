@@ -220,10 +220,12 @@ def parse_anchor(text: str) -> datetime | None:
     return local.astimezone(timezone.utc)
 
 
-# Weekday names accepted in the weekly anchor, Korean and English.
+# Weekday names accepted in the weekly anchor, Korean, English and Spanish.
 _WEEKDAYS = {
     "mon": 0, "월": 0, "tue": 1, "화": 1, "wed": 2, "수": 2, "thu": 3, "목": 3,
     "fri": 4, "금": 4, "sat": 5, "토": 5, "sun": 6, "일": 6,
+    "lun": 0, "mar": 1, "mié": 2, "mie": 2, "jue": 3,
+    "vie": 4, "sáb": 5, "sab": 5, "dom": 6,
 }
 
 

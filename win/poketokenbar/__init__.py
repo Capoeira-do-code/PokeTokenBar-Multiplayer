@@ -1,3 +1,3 @@
-"""PokeTokenBar for Windows — raise Pokemon with your Claude Code tokens."""
+"""PokeTokenBar desktop client for Windows and Linux."""
 
 __version__ = "0.2.0"

@@ -408,7 +408,7 @@ def to_mac(save: PortableSave, language: str = "en",
     state: dict = {
         "usedSinceInstall": payload.wallet.earned,
         "spentTokens": payload.wallet.shop_spent,
-        "tradeCredits": payload.wallet.trade_credits,
+        "tradeCredits": payload.wallet.trade_credits + payload.wallet.adjustments,
         # A device ledger, not progress: the receiving Mac re-seeds it from its
         # own usage rather than inheriting another machine's daily baseline.
         "installBaselineSet": False,
@@ -552,7 +552,7 @@ def to_windows(save: PortableSave, lifetime_tokens: int,
     state["mints"] = payload.inventory.mint
     state["shiny_charms"] = payload.inventory.shiny_charm
     state["spent"] = payload.wallet.shop_spent
-    state["trade_credits"] = payload.wallet.trade_credits
+    state["trade_credits"] = payload.wallet.trade_credits + payload.wallet.adjustments
     # Solve the anchor so `lifetime - anchor - spent` reproduces what the profile
     # actually earned, whatever this PC's own history happens to be.
     state["currency_anchor"] = lifetime_tokens - payload.wallet.earned

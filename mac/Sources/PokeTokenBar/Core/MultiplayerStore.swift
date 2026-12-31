@@ -33,6 +33,7 @@ final class MultiplayerStore {
     private var knownInventory = PortableInventory()
     private var knownPinnedSpeciesID: Int?
     private var hasNativeSnapshot = false
+    private(set) var isAvailable = true
 
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
@@ -60,6 +61,7 @@ final class MultiplayerStore {
         } catch {
             // Never overwrite unreadable multiplayer state. The original file
             // remains available for recovery and product actions are refused.
+            isAvailable = false
             errorMessage = error.localizedDescription
             AppLog.write("multiplayer state unavailable: \(error)")
         }
@@ -110,15 +112,17 @@ final class MultiplayerStore {
     }
 
     func spendableTokens() throws -> Int {
-        tradeLedger.availableTokens(walletSpendable: try currentPortableSave().payload.wallet.spendable)
+        tradeLedger.availableTokens(walletSpendable: companion.availableTokens)
     }
 
     func tradeableInventory() throws -> PortableInventory {
-        tradeLedger.availableItems(ownedItems: try currentPortableSave().payload.inventory)
+        tradeLedger.availableItems(ownedItems: try currentInventory())
     }
 
     func currentInventory() throws -> PortableInventory {
-        try currentPortableSave().payload.inventory
+        PortableInventory(rareCandy: companion.itemCount(.rareCandy),
+                          mint: companion.itemCount(.mint),
+                          shinyCharm: companion.itemCount(.shinyCharm))
     }
 
     func replaceTradeLedger(_ value: TradeLedger) throws {
@@ -127,6 +131,13 @@ final class MultiplayerStore {
     }
 
     func setPendingSyncJournal(_ value: SyncJournal?) throws {
+        if let value, value.stage != .preview {
+            let included = Set(value.mergedEvents.map(\.eventID))
+            guard ledger.events.keys.allSatisfy(included.contains) else {
+                throw MultiplayerStoreError.invalidProjection(
+                    "Local progress changed during sync. Reconnect for a fresh preview.")
+            }
+        }
         pendingSyncJournal = value
         try persist()
     }
@@ -233,7 +244,9 @@ final class MultiplayerStore {
                     PortableActiveCompanion(pokemonID: $0,
                                             stageProgressPpm: state.activeStageProgressPpm)
                 },
-                egg: state.egg, dex: Array(state.dex.values),
+                egg: state.activePokemonID == nil && companion.isEgg
+                    ? try currentPortableSave().payload.egg : state.egg,
+                dex: Array(state.dex.values),
                 inventory: state.inventory, wallet: state.wallet,
                 pinnedSpeciesID: state.pinnedSpeciesID,
                 tradeHistory: Array(state.trades.values), ledger: mergedLedger))
@@ -255,7 +268,7 @@ final class MultiplayerStore {
         lastSyncNotes = state.notes
         pendingSyncJournal = nil
 
-        var stored = try currentPortableSave()
+        var stored = save
         stored.payload.ledger = finalLedger
         stored.payload.tradeHistory = tradeHistory
         stored.payload.devices = baseDeviceRecords
@@ -265,7 +278,14 @@ final class MultiplayerStore {
     }
 
     func reloadAfterImport() throws {
+        let previousProfile = identity.profileID
         identity = PortableTransfer.identity(deviceName: displayName)
+        if previousProfile != identity.profileID {
+            trustedKeys.removeAll()
+            deviceAliases.removeAll()
+        }
+        pendingSyncJournal = nil
+        lastSyncNotes = []
         if let imported = PortableTransfer.currentMetadata() {
             ledger = imported.payload.ledger
             tradeHistory = imported.payload.tradeHistory
@@ -347,6 +367,7 @@ final class MultiplayerStore {
     /// provider parsers and UI remain unchanged, while every durable outcome is
     /// appended exactly once to the shared ledger.
     func captureRefresh() {
+        guard isAvailable else { return }
         do {
             let save = try currentPortableSave()
             let now = Self.nowMs
@@ -442,7 +463,9 @@ final class MultiplayerStore {
 
     @discardableResult
     func buy(_ kind: ItemKind) -> Bool {
-        guard let price = kind.shopPrice, companion.buy(kind) else { return false }
+        guard let price = kind.shopPrice,
+              tradeLedger.availableTokens(walletSpendable: companion.availableTokens) >= price,
+              companion.buy(kind) else { return false }
         do {
             try ledger.append(
                 profileID: identity.profileID, deviceID: identity.deviceID,
@@ -463,7 +486,9 @@ final class MultiplayerStore {
     func buyEgg(_ tier: Rarity?) -> Bool {
         let activeBefore = try? currentPortableSave().payload.active?.pokemonID
         let price = FreshEgg.price(guaranteeing: tier)
-        guard companion.buyEgg(tier) else { return false }
+        guard tradeLedger.availableTokens(walletSpendable: companion.availableTokens) >= price,
+              activeBefore.map({ !tradeLedger.reservedPokemon.contains($0) }) ?? true,
+              companion.buyEgg(tier) else { return false }
         do {
             try ledger.append(
                 profileID: identity.profileID, deviceID: identity.deviceID,
@@ -593,6 +618,15 @@ final class MultiplayerStore {
                                     atMs: pokemon.caughtAtMs ?? now))
             }
         }
+        if let active = save.payload.active,
+           let pokemon = save.payload.collection.first(where: { $0.id == active.pokemonID }) {
+            try ledger.append(profileID: identity.profileID, deviceID: identity.deviceID,
+                              timestampMs: now, type: .pokemonProgressed,
+                              payload: EventPayload.pokemonProgressed(
+                                pokemonID: active.pokemonID, amount: 0,
+                                stageIndexAfter: pokemon.stageIndex,
+                                stageProgressPpmAfter: active.stageProgressPpm))
+        }
         for (item, count) in [("rare_candy", save.payload.inventory.rareCandy),
                               ("mint", save.payload.inventory.mint),
                               ("shiny_charm", save.payload.inventory.shinyCharm)] where count > 0 {
@@ -601,6 +635,13 @@ final class MultiplayerStore {
                               payload: EventPayload.itemGranted(
                                 grantID: "migration:\(identity.deviceID.ptbString):\(item)",
                                 item: item, count: count))
+        }
+        let credits = save.payload.wallet.tradeCredits + save.payload.wallet.adjustments
+        if credits != 0 {
+            try ledger.append(profileID: identity.profileID, deviceID: identity.deviceID,
+                              timestampMs: now, type: .currencyAdjustment,
+                              payload: EventPayload.currencyAdjustment(
+                                amount: credits, reason: "pre-ledger game credit"))
         }
         if save.payload.wallet.shopSpent > 0 {
             try ledger.append(profileID: identity.profileID, deviceID: identity.deviceID,
@@ -619,13 +660,20 @@ final class MultiplayerStore {
         for action in tradeLedger.pendingRecovery() {
             switch action {
             case .finishApplying(let tradeID):
-                _ = try tradeLedger.apply(tradeID: tradeID, nowMs: Self.nowMs,
-                                          project: applyTrade)
+                // applyTrade persists the current journal before closing the
+                // idempotency gate. Avoid accessing the same inout property
+                // in the projection callback while it is being mutated.
+                var recovered = tradeLedger
+                _ = try recovered.apply(tradeID: tradeID, nowMs: Self.nowMs, project: applyTrade)
+                tradeLedger = recovered
             case .releaseReservations(let tradeID):
                 try tradeLedger.abort(tradeID: tradeID, nowMs: Self.nowMs)
             }
         }
         if let journal = pendingSyncJournal, journal.stage == .committed {
+            guard journal.profileID == identity.profileID else {
+                throw MultiplayerStoreError.invalidProjection("Pending sync belongs to another profile.")
+            }
             var recovered = EventLedger()
             try recovered.insert(contentsOf: journal.mergedEvents)
             recovered.mergeWatermarks(journal.peerWatermarks)
@@ -635,7 +683,8 @@ final class MultiplayerStore {
                 throw MultiplayerStoreError.invalidProjection("pending sync hash mismatch")
             }
             try applyReconciled(state, mergedLedger: recovered)
-        } else if pendingSyncJournal?.stage == .preview {
+        } else {
+            // A local READY alone is not proof of the other user's approval.
             pendingSyncJournal = nil
         }
     }
@@ -713,8 +762,11 @@ final class MultiplayerStore {
         ledger = EventLedger(stored: root["ledger"] ?? .object([:]))
         tradeLedger = TradeLedger(stored: root["tradeLedger"] ?? .object([:]))
         tradeHistory = root.list("tradeHistory").compactMap(PortableTradeRecord.init(stored:))
-        devices = Dictionary(uniqueKeysWithValues: root.list("devices")
-            .compactMap(PortableDeviceRecord.init(stored:)).map { ($0.deviceID, $0) })
+        let records = root.list("devices").compactMap(PortableDeviceRecord.init(stored:))
+        guard Set(records.map(\.deviceID)).count == records.count else {
+            throw MultiplayerStoreError.unknownFormat
+        }
+        devices = Dictionary(uniqueKeysWithValues: records.map { ($0.deviceID, $0) })
         if let keyHex = root.strOrNil("identityPrivateKey"), let keyData = Data(ptbHex: keyHex) {
             identityKey = try PTBCrypto.DeviceIdentityKey(rawPrivateKey: keyData)
         }
@@ -730,7 +782,8 @@ final class MultiplayerStore {
                 return (id, text)
             })
         if let raw = root["pendingSyncJournal"], !raw.isNull {
-            pendingSyncJournal = SyncJournal(stored: raw)
+            guard let journal = SyncJournal(stored: raw) else { throw MultiplayerStoreError.unknownFormat }
+            pendingSyncJournal = journal
         }
         lastSyncNotes = root.list("lastSyncNotes").compactMap { value in
             guard let kind = ReconciliationNote.Kind(rawValue: value.str("kind")) else { return nil }
@@ -739,14 +792,18 @@ final class MultiplayerStore {
                                       amount: value.intOrNil("amount"))
         }
         observedEarned = max(0, root.int("observedEarned"))
-        knownCollection = Dictionary(uniqueKeysWithValues: root.list("knownCollection")
-            .compactMap(TradePokemon.init(stored:)).map { ($0.id, $0) })
+        let collection = root.list("knownCollection").compactMap(TradePokemon.init(stored:))
+        guard Set(collection.map(\.id)).count == collection.count else {
+            throw MultiplayerStoreError.unknownFormat
+        }
+        knownCollection = Dictionary(uniqueKeysWithValues: collection.map { ($0.id, $0) })
         knownInventory = PortableInventory(stored: root["knownInventory"] ?? .object([:]))
         knownPinnedSpeciesID = root.intOrNil("knownPinnedSpeciesId")
         hasNativeSnapshot = root.bool("hasNativeSnapshot")
     }
 
     func persist() throws {
+        guard isAvailable else { throw MultiplayerStoreError.unknownFormat }
         let root = CanonicalValue.object([
             "format": .string(Self.format), "schema": .int(Self.schema),
             "identity": identity.canonical, "ledger": ledger.canonical,
@@ -771,8 +828,7 @@ final class MultiplayerStore {
     }
 
     private static var fileURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("PokeTokenBar", isDirectory: true)
+        CompanionStore.defaultURL().deletingLastPathComponent()
             .appendingPathComponent("multiplayer-state.json")
     }
 
@@ -800,10 +856,18 @@ final class MultiplayerStore {
     private static var nowMs: Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
 }
 
-enum MultiplayerStoreError: Error {
+enum MultiplayerStoreError: LocalizedError {
     case unknownFormat
     case newerSchema
     case invalidProjection(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unknownFormat: return "Multiplayer data could not be read. The original file was kept."
+        case .newerSchema: return "Please update PokeTokenBar to open this multiplayer data."
+        case .invalidProjection(let reason): return reason
+        }
+    }
 }
 
 private extension String {

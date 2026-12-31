@@ -157,7 +157,7 @@ public enum SaveConverter {
             earned: max(0, NativeJSON.int(state, "usedSinceInstall")),
             shopSpent: max(0, NativeJSON.int(state, "spentTokens")),
             tradeReceived: max(0, NativeJSON.int(state, "tradeCredits")),
-            tradeSent: max(0, -NativeJSON.int(state, "tradeCredits")))
+            tradeSent: max(0, -max(Int.min + 1, NativeJSON.int(state, "tradeCredits"))))
 
         let payload = PortableSave.Payload(
             identity: identity,
@@ -297,7 +297,7 @@ public enum SaveConverter {
         let wallet = PortableWallet(
             earned: max(0, lifetimeTokens - NativeJSON.int(state, "currency_anchor")),
             shopSpent: max(0, NativeJSON.int(state, "spent")),
-            tradeReceived: max(0, credits), tradeSent: max(0, -credits))
+            tradeReceived: max(0, credits), tradeSent: max(0, -max(Int.min + 1, credits)))
 
         let payload = PortableSave.Payload(
             identity: identity,
@@ -332,7 +332,7 @@ public enum SaveConverter {
 
         state["usedSinceInstall"] = payload.wallet.earned
         state["spentTokens"] = payload.wallet.shopSpent
-        state["tradeCredits"] = payload.wallet.tradeCredits
+        state["tradeCredits"] = payload.wallet.tradeCredits + payload.wallet.adjustments
         // A device ledger, not progress: the receiving Mac re-seeds it from its
         // own usage rather than inheriting another machine's daily baseline.
         state["installBaselineSet"] = false
@@ -357,6 +357,9 @@ public enum SaveConverter {
                 "isShiny": mon.isShiny,
             ]
             if let nature = mon.nature { row["nature"] = nature }
+            if let names = mon.names {
+                row["names"] = Dictionary(uniqueKeysWithValues: names.map { (String($0.key), $0.value) })
+            }
             if let ms = mon.caughtAtMs {
                 // macOS's own encoder writes this as an interval from 2001.
                 row["caughtAt"] = Date(timeIntervalSince1970: Double(ms) / 1000)
@@ -473,7 +476,7 @@ public enum SaveConverter {
         state["mints"] = payload.inventory.mint
         state["shiny_charms"] = payload.inventory.shinyCharm
         state["spent"] = payload.wallet.shopSpent
-        state["trade_credits"] = payload.wallet.tradeCredits
+        state["trade_credits"] = payload.wallet.tradeCredits + payload.wallet.adjustments
         // Solve the anchor so `lifetime - anchor - spent` reproduces what the
         // profile actually earned, whatever this PC's own history happens to be.
         state["currency_anchor"] = lifetimeTokens - payload.wallet.earned

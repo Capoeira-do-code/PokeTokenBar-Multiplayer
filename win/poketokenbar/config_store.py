@@ -66,9 +66,10 @@ class ConfigUnreadable(Exception):
     told their settings "reset themselves".
     """
 
-    def __init__(self, message: str, backup: Path | None) -> None:
+    def __init__(self, message: str, backup: Path | None, recovered=None) -> None:
         super().__init__(message)
         self.backup = backup
+        self.recovered = recovered
 
 
 # One lock per config path, shared by every `ConfigStore` pointing at it.
@@ -118,16 +119,32 @@ class ConfigStore:
                 return self.config_cls()
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError) as exc:
+            except OSError as exc:
+                # Permission failures are not evidence of corrupted data.
+                raise ConfigUnreadable(str(exc), None) from exc
+            except ValueError as exc:
                 backup = self._preserve_damaged()
                 raise ConfigUnreadable(str(exc), backup) from exc
             if not isinstance(raw, dict):
                 backup = self._preserve_damaged()
                 raise ConfigUnreadable("config is not a JSON object", backup)
             known = {k: v for k, v in raw.items() if k in self.config_cls.__annotations__}
+            # Dataclasses accept arbitrary JSON values despite annotations.
+            # Bad types can otherwise break the refresh loop or turn the
+            # literal string "false" into enabled automatic synchronization.
+            defaults = self.config_cls()
+            invalid = {k for k, v in known.items() if type(v) is not type(getattr(defaults, k))}
+            for key, low, high in (("pet_size", 48, 192), ("refresh_minutes", 1, 60)):
+                if key in known and key not in invalid and not low <= known[key] <= high:
+                    invalid.add(key)
+            if invalid:
+                # Preserve valid settings when only some fields are unusable.
+                recovered = self.config_cls(**{k: v for k, v in known.items() if k not in invalid})
+                raise ConfigUnreadable(", ".join(sorted(invalid)), self._preserve_damaged(),
+                                       recovered)
             try:
                 return self.config_cls(**known)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 backup = self._preserve_damaged()
                 raise ConfigUnreadable(str(exc), backup) from exc
 
@@ -140,13 +157,13 @@ class ConfigStore:
         try:
             return self.load(), None
         except ConfigUnreadable as exc:
-            return self.config_cls(), (
-                f"Settings could not be read and have been reset to defaults. "
-                f"The previous file was kept at {exc.backup}." if exc.backup
-                else "Settings could not be read and have been reset to defaults.")
+            kept = f" The previous file was kept at {exc.backup}." if exc.backup else ""
+            if exc.recovered is not None:
+                return exc.recovered, f"Only invalid settings were reset to defaults ({exc}).{kept}"
+            return self.config_cls(), f"Settings could not be read and have been reset to defaults.{kept}"
 
     def _preserve_damaged(self) -> Path | None:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S-%f")
         backup = self.path.with_name(f"config.corrupt-{stamp}.json")
         try:
             self.path.replace(backup)
@@ -168,10 +185,9 @@ class ConfigStore:
         with self._lock:
             payload = asdict(config)
             text = json.dumps(payload, indent=1, ensure_ascii=False, sort_keys=True)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-
             tmp_path = None
             try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
                 # `delete=False` because the file has to outlive the handle in
                 # order to be renamed into place.
                 with tempfile.NamedTemporaryFile(
@@ -201,6 +217,8 @@ class ConfigStore:
             except (OSError, ValueError) as exc:
                 raise ConfigWriteFailed(
                     f"settings were written but could not be read back: {exc}") from exc
+            if not isinstance(written, dict):
+                raise ConfigWriteFailed("settings did not survive the write")
             if written != payload:
                 differing = sorted(k for k in set(written) | set(payload)
                                    if written.get(k) != payload.get(k))
@@ -311,8 +329,8 @@ def validate_settings(raw: dict, parse_anchor, parse_week_anchor) -> tuple[dict,
 
     if "language" in raw:
         text = str(raw["language"]).strip()
-        if text not in ("ko", "en"):
-            errors["language"] = "Language must be Korean or English."
+        if text not in ("ko", "en", "es"):
+            errors["language"] = "Language must be Korean, English or Spanish."
         else:
             clean["language"] = text
 

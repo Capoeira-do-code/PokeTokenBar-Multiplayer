@@ -60,7 +60,8 @@ class TradeDriver:
                  display_name: str, platform: str, ledger: TradeLedger,
                  owned_pokemon: dict[str, TradePokemon], wallet_spendable: int,
                  owned_items: Inventory | None = None,
-                 clock=None, persist_callback=None, apply_callback=None) -> None:
+                 clock=None, persist_callback=None, apply_callback=None,
+                 validate_live_offer=None) -> None:
         self.session_id = session_id
         self.is_host = is_host
         self.trainer_id = trainer_id
@@ -76,6 +77,7 @@ class TradeDriver:
         # Tests and pure protocol users can continue omitting it.
         self.persist_callback = persist_callback or (lambda: None)
         self.apply_callback = apply_callback
+        self.validate_live_offer = validate_live_offer
 
         self.session = tp.Session(trainer_id, is_host)
         self.channel: wire.SecureChannel | None = None
@@ -187,7 +189,7 @@ class TradeDriver:
     def abort_trade(self, reason: str = "cancelled by trainer") -> list[bytes]:
         """Tell the peer the user cancelled, then release local reservations."""
         frames = [self._send(tp.ABORT, {"reason": reason})]
-        self._release()
+        self.release_uncommitted()
         self.session.abort()
         return frames
 
@@ -298,7 +300,7 @@ class TradeDriver:
 
     def _on_abort(self, payload: dict) -> list[bytes]:
         self.error = payload.get("reason") or "the other trainer cancelled"
-        self._release()
+        self.release_uncommitted()
         self.session.abort()
         return []
 
@@ -317,8 +319,13 @@ class TradeDriver:
     def _begin_prepare(self) -> list[bytes]:
         """Reserve, journal, then announce readiness with a fresh nonce."""
         proposal = self._proposal()
-        incoming = [p for p in self.peer_collection
-                    if p.id in set(proposal.counter_offer_for(self.trainer_id).pokemon)]
+        wanted = set(proposal.counter_offer_for(self.trainer_id).pokemon)
+        incoming = [p for p in self.peer_collection if p.id in wanted]
+        if ({p.id for p in incoming} != wanted or len(incoming) != len(wanted)
+                or not wanted.isdisjoint(self.owned)):
+            raise ValueError("The offered collection changed. Reconnect and review it.")
+        if self.validate_live_offer is not None:
+            self.validate_live_offer(self.self_offer)
         self.ledger.reserve(
             trade_id=proposal.trade_id, proposal=proposal, self_trainer=self.trainer_id,
             peer_trainer=self.session.peer_trainer or "",
@@ -344,22 +351,23 @@ class TradeDriver:
         self.session.mark_committed()
         return [self._send(tp.COMMITTED, {"tradeId": proposal.trade_id})]
 
-    def _release(self) -> None:
+    def release_uncommitted(self) -> None:
         proposal = self.session.proposal
-        if proposal is None:
+        journal = self.ledger.journals.get(proposal.trade_id) if proposal else None
+        if journal is None or journal.certificate is not None or journal.stage == tp.ABORTED:
             return
-        try:
-            self.ledger.abort(proposal.trade_id, self.clock())
-            self.persist_callback()
-        except Exception:
-            pass                            # already past the commit point
+        self.ledger.abort(proposal.trade_id, self.clock())
+        self.persist_callback()
 
     # ---- helpers -------------------------------------------------------
 
     def _absorb_peer(self, payload: dict) -> None:
         trainer = payload.get("trainerId")
-        if isinstance(trainer, str):
-            self.session.connected(trainer)
+        if not isinstance(trainer, str) or not trainer:
+            raise ValueError("The other trainer did not provide an identity.")
+        if trainer == self.trainer_id:
+            raise ValueError("These devices share a trainer. Use Devices & Sync instead.")
+        self.session.connected(trainer)
         self.peer_display_name = payload.get("displayName") or ""
         self.peer_platform = payload.get("platform") or ""
 

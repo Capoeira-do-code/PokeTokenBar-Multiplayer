@@ -202,6 +202,8 @@ class SyncDriver:
         which is what makes revocation mean something.
         """
         peer_device = payload.get("deviceId")
+        if not peer_device or peer_device == self.device_id:
+            raise sp.SyncError("Sync requires two different device identities.")
         expected_key = self.trusted_peers.get(peer_device)
         public_hex = payload.get("identityPublicKeyHex")
         if isinstance(public_hex, str) and len(public_hex) == 64:
@@ -344,6 +346,8 @@ class SyncDriver:
         return out
 
     def _on_ready(self, payload: dict) -> list[bytes]:
+        if self.journal is None or self.journal.state_hash != payload.get("stateHash"):
+            raise sp.SyncError("The peer approved a different sync preview.")
         self.session.ready_peer()
         if self.session.state == sp.READY:
             return self._commit()
@@ -352,15 +356,15 @@ class SyncDriver:
     def _commit(self) -> list[bytes]:
         if self.committed:
             return []
-        # The application backup and native projection must succeed before the
-        # peer can receive COMMIT. A failure leaves the ready journal intact.
-        if self.apply_callback is not None:
-            self.apply_callback(self.merged_state, self.ledger)
-        self.committed = True
+        # A local READY alone is not consent from both users. Only after
+        # both approvals is it safe to persist a replayable decision.
         if self.journal is not None:
             self.journal.stage = "committed"
             self.journal.updated_at_ms = self.clock()
             self.persist_journal_callback(self.journal)
+        if self.apply_callback is not None:
+            self.apply_callback(self.merged_state, self.ledger)
+        self.committed = True
         # Watermarks only advance once the merge is durable; acknowledging
         # events that were not persisted is how a device silently loses them.
         self.ledger.watermarks = self.ledger.watermarks.merged(self.session.peer_watermarks)
@@ -370,6 +374,9 @@ class SyncDriver:
                 self._send(sp.SYNC_COMMITTED, {})]
 
     def _on_commit(self, payload: dict) -> list[bytes]:
+        if (not self.session.self_ready or not self.session.peer_ready or
+                self.session.self_state_hash != payload.get("stateHash")):
+            raise sp.SyncError("Both devices must approve the same preview first.")
         return self._commit()
 
     def _on_committed(self, payload: dict) -> list[bytes]:

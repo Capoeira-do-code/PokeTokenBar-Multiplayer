@@ -1,103 +1,50 @@
 # PokeTokenBar Multiplayer
 
-Cross-platform interoperability work for the macOS and Windows editions of
-PokeTokenBar. This repository is a monorepo: both applications and the shared
-protocol fixtures are committed as ordinary source files, not nested Git
-repositories or submodules.
+Track local coding usage, grow a companion, manage a collection and trade with other trainers. The native SwiftUI menu-bar app and the Python desktop client share a portable save format and a multiplayer protocol.
 
-## Repository layout
+**[Guía de inicio en español](docs/inicio.md)** · [Build from source](#run-from-source) · [Test the clients](#verify-the-clients)
 
-- `mac/` — macOS app plus the Swift `PokeTokenBarKit` interoperability
-  core.
-- `win/` — Windows app plus the matching Python
-  `poketokenbar.interop` implementation.
-- `scripts/test-interop.sh` — runs the Windows tests and the cross-language
-  Swift verification suite.
+<table>
+<tr>
+<td width="31%"><img src="docs/screenshots/macos.png" alt="Mac menu-bar dashboard with incubation progress, token mix and usage limits"></td>
+<td width="69%"><img src="docs/screenshots/desktop.png" alt="Windows and Linux desktop dashboard with seven days of activity and personal budgets"></td>
+</tr>
+<tr><td align="center">macOS</td><td align="center">Windows and Linux</td></tr>
+</table>
 
-The two cores implement the same canonical save format, event ledger,
-reconciliation rules, encrypted wire framing, invite codes, trade protocol and
-sync protocol. Shared JSON fixtures and real TCP tests keep their byte-level
-behaviour aligned.
+The screenshots use sample data. The desktop client was captured on a Mac using Tk. Fonts and window controls vary by platform.
 
-## Current status
+Click the egg or companion in the macOS popover to open your trainer card and check exact growth progress. On the Windows and Linux dashboard, hover over a day in the chart for exact usage. See the [light appearance](docs/screenshots/day.png), [shop](docs/screenshots/shop.png), [bag](docs/screenshots/bag.png), [collection](docs/screenshots/collection.png) and trade screens for [macOS](docs/screenshots/trade.png) and [Windows or Linux](docs/screenshots/desktop-trade.png).
 
-The interoperability core is implemented and verified across Swift and Python.
-Both applications now use it for portable save import/export, real encrypted
-LAN or Internet trades against the player's live collection, item inventory
-and wallet, and
-confirmed event-ledger sync with a preview on both devices. On macOS, **Trade**
-opens a persistent standalone window; on both platforms, device synchronization
-lives inside **Settings → Devices & Sync**. A successful coded LAN sync pairs device identity keys for later
-one-click discovery; optional automatic local sync is off by default and never
-opens Cloudflare. Internet sync always requires a fresh code. Cross-language
-tests exercise real TCP trade and sync frames.
+## Play across devices
 
-Open **Save Transfer** to move or back up progress, or **Trade** to host/join a
-one-use `PTB1` session. Offers can contain Pokémon, PokeTokenBar game tokens,
-Rare Candy, Mints and Shiny Charms. Both trainers review offers, lock them, then confirm. A
-certificate-backed transaction journal makes restart recovery idempotent. See
-the normative [trade protocol](docs/trade-protocol-v1.md),
-[sync protocol](docs/sync-protocol-v1.md), and
-[portable save](docs/portable-save.md) specifications.
+- **Move a save** with **Settings → Saves** on macOS or **Save transfer** on the desktop client. Export a `.ptbsave`, import it on the other device, then review the replacement before confirming. Back up both saves first if each has progress you want to keep.
+- **Sync the same profile** from **Devices & Sync**. On the desktop client this lives in **Settings**. Host on LAN and enter the one-time `PTBSYNC1` code on the other device. Review both previews and approve. A successful LAN pairing allows direct sync with a reachable trusted device later. Optional automatic LAN sync starts disabled. Internet sync always needs a fresh code.
+- **Trade with another trainer** from **Trade**. The host chooses LAN or Internet. Share the one-use `PTB1` code privately. Both trainers can review the available collections, inventories and game balances. Edit a live offer of Pokémon, game tokens, Rare Candy, Mints or Shiny Charms. Changes release both locks. Lock both offers, review the final exchange and confirm on both devices.
 
-PokeTokenBar game tokens are not Claude, OpenAI, or Anthropic account credits.
-They are a local game balance only; trading never changes provider usage,
-billing, rate limits, or coding history.
+Version 1 keeps local incubation progress when both devices have eggs. A portable transfer carries the egg and its progress. The two clients use different growth thresholds.
 
-The usage screens estimate ChatGPT/Codex prompts at the corresponding public
-API list price, including cached input. This is a comparison estimate; an
-individual ChatGPT/Codex subscription can be billed differently.
+Game tokens are local currency. Trading never changes provider accounts, billing, rate limits or coding history. Cost estimates use API list prices, including cached input where supported. ChatGPT/Codex subscription charges can differ.
 
-## Set up and verify
+## Run from source
 
-Requirements:
-
-- macOS 14 or newer with Swift 6 Command Line Tools
-- Python 3.11 or newer
-
-Create the Windows environment once:
-
-```sh
-cd win
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
-cd ..
-```
-
-Then run the complete interoperability gate from the repository root:
-
-```sh
-scripts/test-interop.sh
-```
-
-The normal macOS application test target additionally needs a full Xcode
-installation because the app uses SwiftUI macros. The standalone
-`PokeTokenBarKitCheck` target intentionally works with Command Line Tools.
-
-## Run it from source
+For a shareable Windows and Linux source package, run `python3 win/build.py --source` from the repository root. Extract `win/dist/PokeTokenBar-Windows-Linux.zip` into a writable folder. With Python 3.11+ and Tk installed, open `Iniciar.cmd` on Windows or run `python3 start.py` on Linux. The first launch needs Internet access to install the dependencies in a private `.venv`.
 
 ### macOS
 
-```sh
-cd mac
-swift run PokeTokenBar
-```
-
-For the normal `.app` bundle (full Xcode required):
+Use macOS 14 or newer and Xcode with Swift 6. Click the icon in the menu bar to open the dashboard.
 
 ```sh
 cd mac
-./scripts/build-app.sh
-open /Applications/PokeTokenBar.app
+./scripts/build-app.sh --no-install
+open build/PokeTokenBar.app
 ```
 
-The script leaves a bundle at `mac/build/PokeTokenBar.app` and installs a copy
-at `/Applications/PokeTokenBar.app`; its compiled executable is produced under
-`mac/.build/release/`.
+The command above also creates `build/PokeTokenBar-macOS.zip` and verifies the signature after extracting it. Omit `--no-install` to replace the copy in `/Applications` and stop an existing instance. The login agent launches the copy installed there. For development, `swift run PokeTokenBar` starts the raw executable.
 
 ### Windows
 
-Run in PowerShell or Command Prompt on Windows:
+Use Python 3.11 or newer with Tcl/Tk. From PowerShell or Command Prompt run
 
 ```powershell
 cd win
@@ -106,22 +53,52 @@ py -m venv .venv
 .venv\Scripts\python -m poketokenbar
 ```
 
-Build the standalone executable with:
+The main window opens on startup. Closing it minimizes to the system tray when available. Add `--tray` to start minimized. To build `win\dist\PokeTokenBar.exe` run
 
 ```powershell
 .venv\Scripts\python -m pip install -r requirements-dev.txt
 .venv\Scripts\python build.py
 ```
 
-The artifact is `win\dist\PokeTokenBar.exe` (or `PokeTokenBar-new.exe` if an
-existing executable is running).
+If the existing executable is locked, the new file is named `PokeTokenBar-new.exe`.
 
-Internet hosting installs a pinned official `cloudflared` build automatically
-inside the current user's application-data directory when no system copy is
-available. Its SHA-256 is verified before execution; no administrator account
-or package manager is required. LAN mode never launches Cloudflare. Quick
-Tunnels require no account and are closed on commit, cancel, expiry, process
-failure, or app exit.
+### Linux
+
+The same Python client runs on X11 or XWayland. Use Python 3.11+ with Tk and venv support. For Debian or Ubuntu the packages include `python3-tk` and `python3-venv`.
+
+```sh
+cd win
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m poketokenbar
+```
+
+Minimize to keep tracking. Closing the main window exits the app. User data lives in `$XDG_DATA_HOME/poketokenbar` or `~/.local/share/poketokenbar`. Linux uses the Windows platform identifier in v1 saves and sessions. Install `requirements-dev.txt` and run `.venv/bin/python build.py` on Linux to create `win/dist/PokeTokenBar`.
+
+### Internet hosting
+
+LAN and joining an existing session work without Cloudflare. Internet hosting uses a temporary Cloudflare Quick Tunnel. On macOS and Windows the app can install a pinned official `cloudflared` build and verify its SHA-256 if a system copy is unavailable. Linux hosts need `cloudflared` on PATH. The app closes the tunnel after the session.
+
+## Verify the clients
+
+From the repository root on macOS, use Python 3.11+ and Swift 6 for the cross-language checks. The native app tests and screenshot script also require Xcode.
+
+```sh
+python3 -m venv win/.venv
+win/.venv/bin/python -m pip install -r win/requirements-dev.txt
+scripts/test-interop.sh
+mac/scripts/test-gate.sh
+mac/scripts/capture-ui.sh
+```
+
+The interoperability gate runs Python tests, Swift fixture checks and real loopback TCP exchanges. Set `PTB_TEST_GUI=1` on a graphical desktop to include Tk tests. The screenshot script renders SwiftUI with isolated sample data in `mac/build/previews/`. CI has separate build jobs for the macOS app archive, Windows executable and Linux executable tarball. The Windows and Linux jobs open the packaged application with `--check-ui` using temporary data before uploading it.
+
+## Repository layout
+
+- `mac/` contains the SwiftUI app and `PokeTokenBarKit`.
+- `win/` contains the Windows and Linux Tk client and `poketokenbar.interop`.
+- `docs/` describes [portable saves](docs/portable-save.md), [trades](docs/trade-protocol-v1.md) and [device sync](docs/sync-protocol-v1.md).
+- `scripts/test-interop.sh` exercises both implementations against the same protocol fixtures.
 
 ## Upstream projects
 

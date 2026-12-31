@@ -1,0 +1,204 @@
+import XCTest
+import SwiftUI
+import PokeTokenBarKit
+@testable import PokeTokenBar
+
+@MainActor
+final class DashboardTests: XCTestCase {
+    func testTradeRejectsMalformedDraftInsteadOfOfferingDifferentAmount() {
+        for input in ["", "-5", "1.5", "1e2", "+2", "1 0", "11", String(repeating: "9", count: 30)] {
+            XCTAssertNil(SessionInput.tokens(input, available: 10), input)
+        }
+        XCTAssertEqual(SessionInput.tokens(" 10 ", available: 10), 10)
+        XCTAssertEqual(SessionInput.tokens("0", available: 0), 0)
+    }
+
+    func testInviteFeedbackBeforeConnecting() throws {
+        let id = UUID()
+        let now = Date()
+        let code = try InviteCode.encode(.init(
+            kind: .sync, sessionID: UUID(), hostPublicKey: Data(repeating: 1, count: 32),
+            inviteSecret: Data(repeating: 2, count: 16), expiresAt: now.addingTimeInterval(60),
+            endpoint: "tcp://127.0.0.1:8800", profileID: id))
+        try SessionInput.validate(code, for: .sync, profileID: id, now: now)
+        XCTAssertThrowsError(try SessionInput.validate(code, for: .sync, profileID: UUID())) {
+            XCTAssertEqual($0 as? SessionInput.Problem, .differentProfile)
+        }
+        XCTAssertThrowsError(try SessionInput.validate(code, for: .trade, profileID: id)) {
+            XCTAssertEqual($0 as? SessionInput.Problem, .wrongKind)
+        }
+        XCTAssertThrowsError(try SessionInput.validate(code, for: .sync, profileID: id,
+                                                       now: now.addingTimeInterval(120))) {
+            XCTAssertEqual($0 as? SessionInput.Problem, .expired)
+        }
+        XCTAssertThrowsError(try SessionInput.validate("PTB1-bad", for: .trade, profileID: id)) {
+            XCTAssertEqual($0 as? SessionInput.Problem, .invalid)
+        }
+    }
+
+    func testImportCapsReadAtEightMiB() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data(repeating: 65, count: SaveTransfer.maxFileBytes)
+        try bytes.write(to: url)
+        XCTAssertEqual(try SettingsView.readSave(at: url).count, bytes.count)
+        try (bytes + Data([0])).write(to: url)
+        XCTAssertThrowsError(try SettingsView.readSave(at: url)) { error in
+            guard case SaveTransferError.fileTooLarge = error else { return XCTFail("\(error)") }
+        }
+    }
+
+    func testDeviceShortcutAndSettingsAreIndependent() {
+        let nav = PopoverNavigation()
+        nav.openSettings(.devices)
+        XCTAssertTrue(nav.showSettings)
+        XCTAssertEqual(nav.settingsPage, .devices)
+        nav.showsTrainerCard = true
+        nav.reset()
+        XCTAssertFalse(nav.showsTrainerCard)
+        nav.openSettings()
+        XCTAssertEqual(nav.settingsPage, .general)
+    }
+
+    func testUsageFitsEveryLanguage() {
+        for lang in AppLanguage.allCases {
+            let view = TokenMix(daily: DashboardProvider().daily, l: L(lang))
+            let width = PopoverMetrics.contentWidth - 24
+            let size = NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: width, height: 300))
+            XCTAssertLessThanOrEqual(size.width, width)
+            XCTAssertLessThan(size.height, 60)
+        }
+    }
+}
+
+private struct DashboardProvider: UsageProvider {
+    var id = "codex"
+    var displayName = "Codex"
+    var daily = DailyUsage(date: LocalUsageReader.todayKey(), inputTokens: 305000,
+                           outputTokens: 72000, cacheCreationTokens: 0, cacheReadTokens: 1078000,
+                           totalTokens: 1455000, totalCost: 2.31)
+    func fetchDaily() async throws -> DailyUsage? { daily }
+    func fetchEnrichment() async -> ProviderEnrichment {
+        ProviderEnrichment(weekTotal: PeriodUsage(period: "w", totalTokens: 12300500, totalCost: 18.72),
+                           monthTotal: PeriodUsage(period: "m", totalTokens: 49000000, totalCost: 74.92),
+                           periodsOK: true)
+    }
+}
+
+private struct PreviewLimits: CodexLimitsProviding {
+    func fetch() async throws -> CodexRateLimitStatus? {
+        let json = #"{"rateLimits":{"primary":{"usedPercent":38,"windowDurationMins":300},"secondary":{"usedPercent":65,"windowDurationMins":10080},"planType":"plus"}}"#
+        return try JSONDecoder().decode(CodexRateLimitStatus.self, from: Data(json.utf8))
+    }
+}
+
+extension DashboardTests {
+    func testRenderPreviews() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let out = env["PTB_RENDER_DIR"], let base = env["PTB_STATE_DIR"] else {
+            throw XCTSkip("Run scripts/capture-ui.sh to render an isolated desktop preview.")
+        }
+        let directory = URL(fileURLWithPath: base, isDirectory: true).standardizedFileURL
+        guard directory.lastPathComponent.hasPrefix("ptb-render."),
+              try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty,
+              CompanionStore.defaultURL().deletingLastPathComponent().standardizedFileURL == directory else {
+            return XCTFail("The preview needs an empty, isolated state directory.")
+        }
+        let name = "PTB.preview.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(0, forKey: "refreshInterval")
+        defaults.set(false, forKey: "limitNotifications")
+        defaults.set(true, forKey: "disableKeychainAccess")
+        defaults.set(false, forKey: "statusChecksEnabled")
+        let second = DashboardProvider(id: "claude_code", displayName: "Claude Code",
+            daily: DailyUsage(date: LocalUsageReader.todayKey(), inputTokens: 15900, outputTokens: 13100,
+                              cacheCreationTokens: 45000, cacheReadTokens: 455000, totalTokens: 529000,
+                              totalCost: 0.55))
+        let usage = UsageStore(providers: [DashboardProvider(), second], codexLimitsProvider: PreviewLimits(),
+                               autoRefresh: false, defaults: defaults)
+        await usage.refresh(scheduleEmptyRetry: false)
+        var state = CompanionState()
+        state.eggUsage = 3150000
+        state.usedSinceInstall = 185500000
+        state.language = .es
+        state.inventory = ["rareCandy": 3, "mint": 2]
+        try JSONEncoder().encode(state).write(to: CompanionStore.defaultURL())
+        let companion = CompanionStore()
+        let mp = MultiplayerStore(companion: companion, usage: usage)
+        let sync = MacSyncController(store: mp)
+        let trade = MacTradeController(store: mp)
+        let nav = PopoverNavigation()
+        let router = TradeWindowRouter()
+        let updater = UpdateChecker()
+        func render(_ view: some View, file: String, scheme: ColorScheme, size: CGSize? = nil) throws {
+            let root = view.environment(usage).environment(companion).environment(mp).environment(sync)
+                .environment(trade).environment(nav).environment(router).environment(updater)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, scheme)
+            let host = NSHostingController(rootView: root)
+            let rect = CGRect(origin: .zero, size: size ?? host.view.fittingSize)
+            let window = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            window.contentViewController = host
+            window.setContentSize(rect.size)
+            host.view.layoutSubtreeIfNeeded()
+            let bounds = host.view.bounds
+            XCTAssertEqual(bounds.width, size?.width ?? PopoverMetrics.width, accuracy: 1)
+            XCTAssertGreaterThan(bounds.height, 200)
+            XCTAssertLessThanOrEqual(bounds.height, size?.height ?? 660)
+            let rep = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: bounds))
+            host.view.cacheDisplay(in: bounds, to: rep)
+            let bytes = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try bytes.write(to: URL(fileURLWithPath: out).appendingPathComponent("\(file).png"))
+        }
+        nav.providerID = "codex"
+        try render(PopoverView(), file: "dashboard", scheme: .dark)
+        try render(PopoverView(), file: "day", scheme: .light)
+        nav.showsTrainerCard = true
+        try render(PopoverView(), file: "trainer", scheme: .dark)
+        nav.reset()
+        let empty = CompanionStore(fileURL: directory.appendingPathComponent("empty.json"))
+        empty.setLanguage(.es)
+        let fresh = UsageStore(providers: [], autoRefresh: false, defaults: defaults)
+        try render(PopoverView().environment(empty).environment(fresh), file: "first-run", scheme: .dark)
+        let example = directory.appendingPathComponent("active.json")
+        state.eggUsage = 0
+        state.active = MonState(baseID: 1, pathIDs: [1], stageIndex: 0,
+                                usedAtStage: 80_000_000, rarity: .common, totalForms: 3)
+        state.dex = (4...28).map { id in
+            DexEntry(baseID: id, finalID: id, chainOrder: [id], rarity: rarityDisplayOrder[id % 4],
+                     caughtAt: nil, names: [id: ["es": "N.º "+String(id)]])
+        }
+        try JSONEncoder().encode(state).write(to: example)
+        let active = CompanionStore(fileURL: example)
+        try render(PopoverView().environment(active), file: "active", scheme: .dark)
+        nav.tab = .collection
+        try render(PopoverView().environment(active), file: "grid", scheme: .dark)
+        nav.showingCollectionLog = true
+        try render(PopoverView().environment(active), file: "log", scheme: .light)
+        nav.showingCollectionLog = false
+        nav.tab = .shop
+        try render(PopoverView(), file: "shop", scheme: .dark)
+        nav.tab = .bag
+        try render(PopoverView(), file: "bag", scheme: .dark)
+        try render(PopoverView().environment(empty), file: "empty-bag", scheme: .light)
+        nav.tab = .collection
+        try render(PopoverView(), file: "collection", scheme: .dark)
+        nav.openSettings(.devices)
+        try render(PopoverView(), file: "devices", scheme: .dark)
+        nav.openSettings(.general)
+        try render(PopoverView(), file: "settings", scheme: .light)
+        nav.openSettings(.saves)
+        try render(PopoverView(), file: "saves", scheme: .dark)
+        try render(MultiplayerView(), file: "trade", scheme: .dark, size: CGSize(width: 620, height: 360))
+        try render(MultiplayerView(), file: "trade-light", scheme: .light, size: CGSize(width: 560, height: 300))
+        for language in AppLanguage.allCases where language != .es {
+            nav.reset()
+            companion.setLanguage(language)
+            try render(PopoverView(), file: "home-\(language.rawValue)", scheme: .light)
+            nav.tab = .shop
+            try render(PopoverView(), file: "shop-\(language.rawValue)", scheme: .dark)
+        }
+    }
+}

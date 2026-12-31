@@ -794,6 +794,34 @@ final class UsageStoreTests: XCTestCase {
                        "오늘·최근 미사용 프로바이더는 탭이 뜨면 안 됨")
     }
 
+    func testPeriodsIncludeQuietProvidersWithoutCreatingTabsOrDuplicateCosts() async {
+        let quiet = FakeUsageProvider(id: "quiet", displayName: "Quiet")
+        let flat = FakeUsageProvider(id: "flat", displayName: "Flat", reportsCost: false)
+        quiet.enrichment = ProviderEnrichment(
+            weekTotal: PeriodUsage(period: "w", totalTokens: 700, totalCost: 2),
+            monthTotal: PeriodUsage(period: "m", totalTokens: 2300, totalCost: 5), periodsOK: true)
+        flat.enrichment = quiet.enrichment
+        let store = makeStore(providers: [quiet, flat])
+        store.statusChecksEnabled = false
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertTrue(store.snapshots.isEmpty)
+        XCTAssertTrue(store.showsPeriodCost)
+        XCTAssertFalse(store.showsCost)
+        XCTAssertEqual(store.weekTotalTokens, 1400)
+        XCTAssertEqual(store.monthTotalTokens, 4600)
+        XCTAssertEqual(store.weekCostTotal, 2)
+        XCTAssertEqual(store.monthCostTotal, 5)
+        quiet.daily = todayDaily(100)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.snapshots.count, 1)
+        XCTAssertEqual(store.weekTotalTokens, 1400)
+        XCTAssertEqual(store.monthCostTotal, 5)
+        quiet.enrichment = ProviderEnrichment(periodsOK: true)
+        await store.refresh(scheduleEmptyRetry: false)
+        XCTAssertEqual(store.weekTotalTokens, 700)
+        XCTAssertEqual(store.monthCostTotal, 0)
+    }
+
     /// 여러 프로바이더의 burn 은 합산된다 (60k + 60k = 120k → fast).
     func testBurnTierCombinesProviders() async {
         let claude = FakeUsageProvider(id: "claude_code", displayName: "Claude Code", daily: todayDaily(10_000_000))

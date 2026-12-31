@@ -3,6 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+INSTALL=1
+case "$*" in
+    --no-install) INSTALL=0 ;;
+    "") ;;
+    *) echo "Usage: $0 [--no-install]" >&2; exit 2 ;;
+esac
+
 VERSION="2.5.1"
 APP_NAME="PokeTokenBar"
 BUILD_DIR="build"
@@ -14,12 +21,13 @@ SOURCE_COMMIT="$(git rev-parse --verify HEAD 2>/dev/null || true)"
 if [[ ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then SOURCE_COMMIT=""; fi
 
 echo "==> swift build -c release"
-swift build -c release
+SWIFT_BUILD_DIR="${PTB_SWIFT_BUILD_DIR:-.build}"
+swift build --scratch-path "$SWIFT_BUILD_DIR" -c release --product "$APP_NAME"
 
 echo "==> $APP 조립"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp ".build/release/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
+cp "$SWIFT_BUILD_DIR/release/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
 # 심볼 strip — 릴리스 바이너리 1.84MB → 0.80MB(-57%). codesign 전에 수행(서명 무효화 방지).
 strip -rSTx "$APP/Contents/MacOS/$APP_NAME" 2>/dev/null || strip -rSx "$APP/Contents/MacOS/$APP_NAME"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -39,6 +47,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSUIElement</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>Connect to nearby trainers and sync your game with your own devices.</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -93,10 +102,23 @@ else
     codesign --force -s - "$APP"
 fi
 
-echo "==> 빌드 결과 게시 + 기존 인스턴스 종료 + /Applications 설치"
+# File Provider may attach FinderInfo again under Documents. Perform the strict
+# check and create the ZIP from the clean signed staging bundle.
+codesign --verify --deep --strict "$APP"
+echo "==> $OUTPUT_APP"
 mkdir -p "$BUILD_DIR"
 rm -rf "$OUTPUT_APP"
 COPYFILE_DISABLE=1 cp -R "$APP" "$OUTPUT_APP"
+codesign --verify --deep "$OUTPUT_APP"
+if [[ "$INSTALL" == "0" ]]; then
+    ZIP="$BUILD_DIR/$APP_NAME-macOS.zip"
+    ditto -c -k --norsrc --keepParent "$APP" "$STAGING_DIR/$APP_NAME.zip"
+    ditto -x -k "$STAGING_DIR/$APP_NAME.zip" "$STAGING_DIR/check"
+    codesign --verify --deep --strict "$STAGING_DIR/check/$APP_NAME.app"
+    mv -f "$STAGING_DIR/$APP_NAME.zip" "$ZIP"
+    echo "Bundle ready: $OUTPUT_APP and $ZIP"
+    exit 0
+fi
 pkill -x "$APP_NAME" 2>/dev/null || true
 rm -rf "/Applications/$APP_NAME.app"
 COPYFILE_DISABLE=1 cp -R "$APP" /Applications/

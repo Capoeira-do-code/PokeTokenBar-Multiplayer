@@ -36,6 +36,15 @@ jobs:
         run: swift build
       - name: Unit tests and coverage gate
         run: ./scripts/test-gate.sh
+      - name: Render SwiftUI screens with isolated sample data
+        run: ./scripts/capture-ui.sh
+      - name: Package native app
+        run: ./scripts/build-app.sh --no-install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeTokenBar-macOS
+          path: mac/build/PokeTokenBar-macOS.zip
+          if-no-files-found: error
 
   windows-app:
     runs-on: windows-latest
@@ -50,13 +59,52 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Test on Windows
+        env:
+          PTB_TEST_GUI: "1"
         run: python -m pytest -q
       - name: Build executable
         run: python build.py
+      - name: Open the packaged window with a temporary save
+        run: |
+          $app = Start-Process -FilePath '.\dist\PokeTokenBar.exe' -ArgumentList '--check-ui' -PassThru -Wait
+          exit $app.ExitCode
+        timeout-minutes: 2
       - uses: actions/upload-artifact@v4
         with:
           name: PokeTokenBar-Windows
           path: win/dist/PokeTokenBar.exe
+          if-no-files-found: error
+
+  linux-app:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: win
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb xauth
+          python -m pip install -r requirements-dev.txt
+      - name: Test on Linux with a virtual display
+        env:
+          PTB_TEST_GUI: "1"
+        run: xvfb-run -a python -m pytest -q
+      - name: Build and preserve executable permissions
+        run: |
+          python build.py
+          test -x dist/PokeTokenBar
+          xvfb-run -a timeout 90s dist/PokeTokenBar --check-ui
+          tar -czf dist/PokeTokenBar-Linux-x86_64.tar.gz -C dist PokeTokenBar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeTokenBar-Linux-x86_64
+          path: win/dist/PokeTokenBar-Linux-x86_64.tar.gz
+          if-no-files-found: error
 
   secret-scan:
     runs-on: ubuntu-latest

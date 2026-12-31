@@ -1,0 +1,30 @@
+PokeTokenBar Multiplayer para Windows y Linux
+
+Extrae la carpeta completa en un lugar donde puedas guardar archivos.
+Necesitas Python 3.11 o posterior con Tcl/Tk y conexión a Internet la
+primera vez. El iniciador prepara las dependencias de requirements.txt
+en una carpeta .venv privada dentro de esta copia de PokeTokenBar.
+
+Windows
+  Abre Iniciar.cmd. También puedes ejecutar py -3 start.py.
+  Cierra la ventana para pasar a la bandeja del sistema si está disponible.
+  Para salir, usa el menú del icono.
+
+Linux
+  Usa X11 o XWayland. En Debian o Ubuntu instala python3-tk y python3-venv.
+  Desde la carpeta extraída ejecuta python3 start.py.
+  Minimiza la ventana para mantener la aplicación en marcha.
+
+Primeros pasos
+  Puedes elegir Español en Ajustes. Usa Codex o Claude Code en este equipo
+  y pulsa Actualizar. El coste mostrado es una estimación con tarifas de API.
+  Las fichas de juego solo sirven dentro de PokeTokenBar.
+
+  En Partidas puedes importar o exportar archivos .ptbsave. Guarda una
+  copia antes de reemplazar una partida. Para usar la misma en dos equipos,
+  sincronízalos desde Ajustes. Para jugar con otra persona usa Intercambio.
+  Comparte cada código solo con la persona que quieras conectar.
+
+  Si la partida ya tenía progreso, se conserva en tu perfil del sistema.
+  Windows usa %LOCALAPPDATA%\PokeTokenBarWin. Linux usa la carpeta
+  poketokenbar de XDG_DATA_HOME o ~/.local/share/poketokenbar.

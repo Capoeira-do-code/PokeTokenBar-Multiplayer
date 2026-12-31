@@ -97,7 +97,8 @@ final class SaveTransferTests: XCTestCase {
     // MARK: 봉투
 
     func testRoundTripPreservesProgress() throws {
-        let original = oldMacState(today: "2026-08-03")
+        var original = oldMacState(today: "2026-08-03")
+        original.tradeCredits = -125_000
         let data = try SaveTransfer.encode(state: original, appVersion: "2.5.0",
                                            deviceName: "Old Mac", now: transferNow)
         let envelope = try SaveTransfer.decode(data)
@@ -106,6 +107,7 @@ final class SaveTransferTests: XCTestCase {
         XCTAssertEqual(envelope.sourceDevice, "Old Mac")
         XCTAssertEqual(envelope.state.usedSinceInstall, original.usedSinceInstall)
         XCTAssertEqual(envelope.state.spentTokens, original.spentTokens)
+        XCTAssertEqual(envelope.state.tradeCredits, original.tradeCredits)
         XCTAssertEqual(envelope.state.inventory, original.inventory)
         XCTAssertEqual(envelope.state.dex.count, 1)
         XCTAssertEqual(envelope.state.collectedFinals, original.collectedFinals)
@@ -512,7 +514,7 @@ final class SaveTransferTests: XCTestCase {
     /// 딸려 들어간다(`language` 가 실제로 그랬다). 필드 목록을 테스트로 고정해 **분류를 강제**한다.
     func testEveryCompanionStateFieldIsClassifiedForTransfer() {
         // eggTier(알 등급 보증) = 진행 — 산 물건이지 이 기기의 장부가 아니라 기기를 옮겨도 따라간다.
-        let progress: Set<String> = ["usedSinceInstall", "spentTokens", "eggUsage", "eggTier",
+        let progress: Set<String> = ["usedSinceInstall", "spentTokens", "tradeCredits", "eggUsage", "eggTier",
                                      "pendingHatchID", "active", "representativeSpeciesID", "dex",
                                      "collectedFinals", "inventory"]
         let deviceLedger: Set<String> = ["installBaselineSet", "claimedTodayTokensByProvider", "lastDate"]

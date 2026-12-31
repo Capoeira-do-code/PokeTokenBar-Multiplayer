@@ -60,7 +60,7 @@ final class CompanionStore {
         if state.active != nil { displayState = .idle }
     }
 
-    static func defaultURL() -> URL {
+    nonisolated static func defaultURL() -> URL {
         // 상태 파일 위치. 기본은 Application Support/PokeTokenBar. `PTB_STATE_DIR` 환경변수가 있으면
         // 그 디렉토리를 쓴다 — 개발/QA 격리용(실제 companion 상태를 건드리지 않고 데모 상태로 실행).
         // 프로덕션은 이 변수가 없어 무영향.
@@ -133,8 +133,15 @@ final class CompanionStore {
     var eggTokensToHatch: Int { max(0, PokemonBalance.eggHatchThreshold - state.eggUsage) }
 
     var displayName: String {
-        guard let a = state.active, let line = currentLine else { return "Token Egg" }
-        return line.localizedName(a.currentID, state.language)
+        guard let active = state.active else { return "Token Egg" }
+        if let currentLine { return currentLine.localizedName(active.currentID, state.language) }
+        let species = active.currentID
+        for entry in state.dex.reversed() {
+            if let names = entry.names?[species], let name = state.language.resolveName(names) {
+                return name
+            }
+        }
+        return "#\(species)"
     }
     var currentSpeciesID: Int? { state.active?.currentID }
     var isFinalStage: Bool {
@@ -665,7 +672,7 @@ final class CompanionStore {
 
     /// 상점에서 쓸 수 있는 토큰(재화) = 실사용 누적 − 상점 지출 누적. 성장 미터(usedSinceInstall)는
     /// 여기선 읽기만 — 구매는 spentTokens 만 올려 잔액을 깎는다(진화 진행·오늘/주/월 통계 무영향).
-    var availableTokens: Int { max(0, state.usedSinceInstall - state.spentTokens) }
+    var availableTokens: Int { max(0, state.usedSinceInstall - state.spentTokens + state.tradeCredits) }
 
     /// 상점 판매 아이템 — shopPrice 있는 것만. 가격 저렴한 순, 단 구매 완료한 보유형은 맨 아래로.
     var purchasableItems: [ItemKind] {
@@ -1163,11 +1170,16 @@ final class CompanionStore {
     func applySave(_ envelope: SaveEnvelope, todayTokensByProvider: [String: Int], todayDate: String,
                    hasUsageData: Bool) throws {
         try backupStateBeforeImport()
-        state = SaveTransfer.rebasedForThisDevice(envelope.state,
+        let replacement = SaveTransfer.rebasedForThisDevice(envelope.state,
                                                   current: state,
                                                   todayTokensByProvider: todayTokensByProvider,
                                                   todayDate: todayDate,
                                                   hasUsageData: hasUsageData)
+        // Only publish a transaction once its native projection is durable.
+        // A best-effort save() here hid disk failures from the trade journal.
+        try JSONEncoder().encode(replacement).write(to: fileURL, options: .atomic)
+        state = replacement
+        refreshRepresentativeSubject()
         // 이전 개체 기준으로 진행 중이던 비동기·연출을 전부 무효화한다. activeGeneration 을 올리지
         // 않으면 먼저 떠 있던 라인 로드가 완료되며 새로 불러온 개체를 덮어쓴다.
         activeGeneration += 1
@@ -1182,7 +1194,6 @@ final class CompanionStore {
         candyFeedbackAmount = 0
         mintFeedbackNature = nil
         displayState = state.active != nil ? .idle : .egg
-        save()
         if state.active != nil { Task { await loadCurrentLine() } }
         AppLog.write("save imported from \(envelope.sourceDevice): dex=\(state.dex.count) lifetime=\(state.usedSinceInstall)")
     }

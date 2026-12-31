@@ -18,7 +18,14 @@ enum PopoverMetrics {
 @MainActor
 @Observable
 final class PopoverNavigation {
+    enum SettingsPage { case general, devices, saves }
+    var settingsPage = SettingsPage.general
     var showSettings = false
+    var showsTrainerCard = false
+    func openSettings(_ page: SettingsPage = .general) {
+        settingsPage = page
+        showSettings = true
+    }
     var tab: PopoverTab = .home
     /// 일반적인 컬렉션 재진입에는 마지막 세그먼트를 유지하되, 대표 포켓몬 선택 진입점은 도감으로 강제한다.
     var showingCollectionLog = false
@@ -26,6 +33,7 @@ final class PopoverNavigation {
     var providerID: String?
 
     func reset() {
+        showsTrainerCard = false
         showSettings = false
         tab = .home
     }
@@ -40,18 +48,22 @@ final class PopoverNavigation {
 }
 
 struct PopoverView: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(MacSyncController.self) private var sync
+    @Environment(MacTradeController.self) private var trade
+    @Environment(MultiplayerStore.self) private var multiplayer
     @Environment(UsageStore.self) private var store
     @Environment(CompanionStore.self) private var companion
     @Environment(UpdateChecker.self) private var updater
     @Environment(TradeWindowRouter.self) private var tradeWindow
     @Environment(PopoverNavigation.self) private var nav
+    @State private var showsPricing = false
 
     private var l: L { companion.l }
 
     var body: some View {
         // NOTE: 설정을 .sheet 로 띄우면 transient 팝오버가 닫힐 때 시트가 고아로 남아
         // 이후 팝오버의 모든 버튼 클릭을 차단할 수 있음 — 팝오버 내부 화면 전환으로 처리
-        @Bindable var nav = nav
         Group {
             if nav.showSettings {
                 SettingsView(
@@ -94,8 +106,7 @@ struct PopoverView: View {
 
     private var mainContent: some View {
         @Bindable var nav = nav
-        return VStack(alignment: .leading, spacing: 12) {
-            updateBanner
+        return VStack(spacing: 10) {
             Picker("", selection: $nav.tab) {
                 Text(l.home).tag(PopoverTab.home)
                 Text(l.shop).tag(PopoverTab.shop)
@@ -105,79 +116,141 @@ struct PopoverView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            if nav.tab == .collection {
-                CollectionView(store: companion, navigation: nav)
-            } else if nav.tab == .bag {
-                BagView(store: companion, nav: nav)
-            } else if nav.tab == .shop {
-                ShopView(store: companion, nav: nav)
-            } else {
-                CompanionHeader(store: companion)
-                Divider()
-                header
-                Divider()
-                providerStatusBanner   // 인시던트 있을 때만 — 한도 가용 여부와 무관(API 다운=한도 nil 케이스에도)
-                if selectedProviderHasLimits {
-                    limitsSection
-                    Divider()
-                }
+            if (trade.isActive || sync.isActive) && (nav.tab == .shop || nav.tab == .bag) {
+                Label(l.sessionBusy, systemImage: "lock.fill").font(.callout)
             }
+            switch nav.tab {
+            case .collection: CollectionView(store: companion, navigation: nav)
+            case .bag: BagView(store: companion, nav: nav)
+            case .shop: ShopView(store: companion, nav: nav)
+            case .home:
+                ViewThatFits(in: .vertical) {
+                    dashboard.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { dashboard }
+                }.frame(maxHeight: 506).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
             footer
         }
         .padding(PopoverMetrics.padding)
     }
 
-    // MARK: 헤더 — 오늘 합계 + provider/토큰타입 분해
+    private var dashboard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            updateBanner
+            CompanionHeader(store: companion)
+            if nav.showsTrainerCard { trainerCard }
+            if let error = multiplayer.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            Divider()
+            header
+            if let snap = selectedSnapshot {
+                VStack(alignment: .leading, spacing: 9) {
+                    if store.snapshots.count > 1 { providerTabBar }
+                    if let today = snap.today, today.date == LocalUsageReader.todayKey() {
+                        providerRow(snapshot: snap, today: today)
+                    } else {
+                        Text(snap.displayName).font(.headline)
+                        Text(l.tokensTodayEmpty).font(.callout).foregroundStyle(.secondary)
+                    }
+                    providerStatusBanner
+                    if selectedProviderHasLimits {
+                        Divider()
+                        limitsSection
+                    }
+                }
+            } else if !store.isRefreshing {
+                HStack(spacing: 10) {
+                    Image(systemName: "chart.bar.xaxis").font(.title2).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l.tokensTodayEmpty).font(.callout.weight(.medium))
+                        Text(store.lastErrorDescription ?? l.localActivityHint)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var trainerCard: some View {
+        let earned = companion.state.active?.usedAtStage ?? companion.state.eggUsage
+        let goal = companion.isEgg ? PokemonBalance.eggHatchThreshold : companion.threshold
+        return VStack(spacing: 8) {
+            HStack {
+                Label(multiplayer.displayName, systemImage: "person.crop.circle")
+                    .font(.headline).lineLimit(1)
+                Button { nav.openSettings(.devices) } label: {
+                    Image(systemName: "pencil")
+                }
+                .buttonStyle(.borderless)
+                .help(l.devices).accessibilityLabel(l.devices)
+                Spacer(minLength: 4)
+                Text(TokenFormatter.grouped(earned) + " / " + TokenFormatter.grouped(goal))
+                    .monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+            }
+            HStack {
+                Button { nav.tab = .collection } label: {
+                    Label(l.dexSpeciesTotal(companion.dexSpecies.count), systemImage: "square.grid.2x2")
+                }
+                Spacer()
+                Button { nav.tab = .shop } label: {
+                    Label(TokenFormatter.compact(companion.availableTokens), systemImage: "bag")
+                }.help(l.gameBalance)
+                Spacer()
+                Button { tradeWindow.openTrade() } label: {
+                    Label(String(multiplayer.tradeHistory.count), systemImage: "arrow.left.arrow.right")
+                }.help(l.trade)
+            }
+            .buttonStyle(.borderless)
+        }
+        .font(.callout)
+        .padding(.top, 2)
+    }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(l.todayTokens)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline) {
-                Text(TokenFormatter.compact(store.todayTotalTokens))
-                    .font(.system(size: 28, weight: .bold))
-                    .monospacedDigit()
-                Text(TokenFormatter.grouped(store.todayTotalTokens))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Spacer()
+        VStack(alignment: .leading, spacing: 5) {
+            Text(l.todayTokens).font(.callout).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                let total = store.todayTotalTokens
+                Text(TokenFormatter.compact(total))
+                    .font(.system(size: 28, weight: .semibold)).monospacedDigit()
+                if total >= 1000 {
+                    Text(TokenFormatter.grouped(total))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
                 if store.showsCost {
-                    Text(TokenFormatter.cost(todayCost))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Text(TokenFormatter.cost(store.todayCostTotal)).monospacedDigit()
+                        .help(l.costEstimateNote)
+                }
+                if store.showsPeriodCost {
+                    Button { showsPricing.toggle() } label: {
+                        Image(systemName: showsPricing ? "info.circle.fill" : "info.circle")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(l.apiEstimate)
+                    .accessibilityValue(showsPricing ? l.costEstimateNote : "")
+                    .help(l.costEstimateNote)
                 }
             }
-            if store.showsCost {
-                Text(l.costEstimateNote)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+            .lineLimit(1).minimumScaleFactor(0.75)
+            HStack(spacing: 12) {
+                periodLabel(l.thisWeek, tokens: store.weekTotalTokens, cost: store.weekCostTotal)
+                periodLabel(l.thisMonth, tokens: store.monthTotalTokens, cost: store.monthCostTotal)
             }
-
-            // 주간/월간 누적 (전 서비스 합산 — 오늘 합계와 함께 통합 통계)
-            if store.weekTotalTokens > 0 || store.monthTotalTokens > 0 {
-                HStack(spacing: 14) {
-                    periodLabel(l.thisWeek, tokens: store.weekTotalTokens, cost: store.showsCost ? store.weekCostTotal : nil)
-                    periodLabel(l.thisMonth, tokens: store.monthTotalTokens, cost: store.showsCost ? store.monthCostTotal : nil)
-                    Spacer()
-                }
-                .padding(.top, 2)
-            }
-
-            // 연결된 서비스가 2개 이상이면 작은 탭으로 서비스별 상세를 넘나든다
-            // (합계는 위에 유지 — 상세·한도만 탭 스코프).
-            if store.snapshots.count > 1 {
-                providerTabBar
-                    .padding(.top, 6)
-            }
-            if let snap = selectedSnapshot, let today = snap.today {
-                providerRow(snapshot: snap, today: today)
+            if showsPricing && store.showsPeriodCost {
+                Text(l.costEstimateNote).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 3)
             }
         }
     }
 
-    /// 현재 선택된 프로바이더 스냅샷 — 선택이 없거나 연결 해제됐으면 첫 번째로 폴백.
     private var selectedSnapshot: ProviderSnapshot? {
         store.snapshot(preferring: nav.providerID)
     }
@@ -189,60 +262,35 @@ struct PopoverView: View {
             onSelect: { nav.providerID = $0 })
     }
 
-    private func periodLabel(_ name: String, tokens: Int, cost: Double?) -> some View {
-        HStack(spacing: 4) {
-            Text(name)
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-            Text(TokenFormatter.compact(tokens))
-                .font(.caption.weight(.semibold))
-                .monospacedDigit()
-            if let cost {
-                Text(TokenFormatter.cost(cost))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    private func periodLabel(_ name: String, tokens: Int, cost: Double) -> some View {
+        HStack(spacing: 5) {
+            Text(name).foregroundStyle(.secondary)
+            Text(TokenFormatter.compact(tokens)).monospacedDigit().fontWeight(.medium)
+            if store.showsPeriodCost {
+                Text(TokenFormatter.cost(cost)).foregroundStyle(.secondary).monospacedDigit()
             }
         }
-    }
-
-    private var todayCost: Double {
-        store.costingSnapshots.reduce(0) { $0 + ($1.today?.totalCost ?? 0) }
+        .font(.caption).lineLimit(1).minimumScaleFactor(0.8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .help(TokenFormatter.grouped(tokens))
     }
 
     private func providerRow(snapshot: ProviderSnapshot, today: DailyUsage) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(snapshot.displayName)
-                    .font(.callout.weight(.semibold))
+                Text(snapshot.displayName).font(.headline)
                 Spacer()
-                Text(TokenFormatter.compact(today.totalTokens))
-                    .font(.callout)
-                    .monospacedDigit()
-                if snapshot.reportsCost {
-                    Text(TokenFormatter.cost(today.totalCost))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if store.snapshots.count > 1 {
+                    Text(TokenFormatter.compact(today.totalTokens))
+                        .font(.callout.weight(.medium)).monospacedDigit()
+                    if snapshot.reportsCost {
+                        Text(TokenFormatter.cost(today.totalCost))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                 }
             }
-            HStack(spacing: 10) {
-                tokenTypeLabel("in", today.inputTokens)
-                tokenTypeLabel("out", today.outputTokens)
-                tokenTypeLabel("cache w", today.cacheCreationTokens)
-                tokenTypeLabel("cache r", today.cacheReadTokens)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    private func tokenTypeLabel(_ name: String, _ value: Int) -> some View {
-        HStack(spacing: 3) {
-            Text(name)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-            Text(TokenFormatter.compact(value))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+            TokenMix(daily: today, l: l)
         }
     }
 
@@ -295,9 +343,15 @@ struct PopoverView: View {
     @ViewBuilder
     private var limitsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(l.limitsOfficial)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text(l.limitsOfficial).font(.callout).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if selectedSnapshot?.providerID == "codex", let status = store.codexLimits {
+                    codexMetaRow(status)
+                } else if selectedSnapshot?.providerID == "claude_code", let plan = store.limits?.planDisplay {
+                    Text(l.plan(plan)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if selectedSnapshot?.providerID == "claude_code", store.limitsAuthExpired {
                 claudeAuthExpiredNotice
             } else if selectedSnapshot?.providerID == "claude_code",
@@ -308,12 +362,6 @@ struct PopoverView: View {
                 claudeLimitsRefreshRow
             }
             if selectedSnapshot?.providerID == "claude_code", let limits = store.limits {
-                // 플랜(계정 속성) — Codex codexMetaRow 와 동일 스타일. 구독 정보 있을 때만 노출.
-                if let plan = limits.planDisplay {
-                    Text(l.plan(plan))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
                 // 세션 만료 시 표시값은 만료 전 기준 → 흐리게 처리해 "현재 값 아님"을 시각적으로 전달
                 VStack(alignment: .leading, spacing: 8) {
                     limitRow(name: l.fiveHourSession, window: limits.fiveHour)
@@ -349,7 +397,6 @@ struct PopoverView: View {
             if selectedSnapshot?.providerID == "codex",
                let codexStatus = store.codexLimits, codexStatus.hasVisibleLimit {
                 let buckets = codexStatus.visibleSnapshots
-                codexMetaRow(codexStatus)
                 // id 는 offset — limitId 가 nil 인 bucket 이 2개 이상이면 \.limitId 는 충돌(행 누락)한다.
                 // snapshots 순서는 결정적(sorted)이라 offset 안정. (scopedLimitEntries 와 동일 방식)
                 ForEach(Array(buckets.enumerated()), id: \.offset) { _, bucket in
@@ -379,7 +426,7 @@ struct PopoverView: View {
     @ViewBuilder
     private func limitRow(name: String, window: LimitWindow?) -> some View {
         if let window, let utilization = window.utilization {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(name)
                         .font(.callout)
@@ -391,12 +438,10 @@ struct PopoverView: View {
                     if let reset = window.resetDate {
                         Text("· \(reset, style: .relative)")
                             .font(.caption)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                ProgressView(value: min(utilization, 100), total: 100)
-                    .tint(limitColor(utilization))
-                    .controlSize(.small)
+                limitBar(utilization)
             }
         }
     }
@@ -409,9 +454,9 @@ struct PopoverView: View {
         if planType != nil || reached || store.codexLimitsStale {
             HStack(spacing: 8) {
                 if let plan = planType {
-                    Text(l.plan(plan))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    Text(l.plan(plan.prefix(1).uppercased() + String(plan.dropFirst())))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
                 if reached {
                     Text(l.limitReached)
@@ -497,7 +542,7 @@ struct PopoverView: View {
     private func codexLimitRow(name: String, window: CodexRateLimitWindow?) -> some View {
         if let window {
             let utilization = Double(window.usedPercent)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(name)
                         .font(.callout)
@@ -509,12 +554,10 @@ struct PopoverView: View {
                     if let reset = window.resetDate {
                         Text("· \(reset, style: .relative)")
                             .font(.caption)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                ProgressView(value: min(utilization, 100), total: 100)
-                    .tint(limitColor(utilization))
-                    .controlSize(.small)
+                limitBar(utilization)
             }
         }
     }
@@ -540,9 +583,7 @@ struct PopoverView: View {
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
-                ProgressView(value: min(utilization, 100), total: 100)
-                    .tint(limitColor(utilization))
-                    .controlSize(.small)
+                limitBar(utilization)
             }
         }
     }
@@ -571,64 +612,90 @@ struct PopoverView: View {
         return f
     }()
 
+    private func limitBar(_ utilization: Double) -> some View {
+        ProgressView(value: min(100, max(0, utilization)), total: 100)
+            .progressViewStyle(.linear)
+            .controlSize(.small)
+            .tint(utilization >= store.warnThreshold ? limitColor(utilization) : .accentColor)
+            .accessibilityHidden(true)
+    }
+
     private func limitColor(_ utilization: Double) -> Color {
-        if utilization >= store.critThreshold { return .red }
-        if utilization >= store.warnThreshold { return .orange }
-        return .green
+        // The small figures need more contrast on light popover material.
+        if utilization >= store.critThreshold {
+            return scheme == .dark ? .red : Color(red: 0.79, green: 0.12, blue: 0.10)
+        }
+        if utilization >= store.warnThreshold {
+            return scheme == .dark ? .orange : Color(red: 0.64, green: 0.32, blue: 0.01)
+        }
+        return scheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.20)
     }
 
     // MARK: 푸터
 
     private var footer: some View {
-        HStack(spacing: 10) {
-            // 갱신·"Updated" 시각·에러 삼각형은 사용량 신선도 UI — 사용량을 표시하지 않는 탭(도감/가방/상점)에선
-            // "뭘 갱신하라는 건지" 혼란만 줘서 홈 탭에서만 노출한다. 설정/종료는 전역이라 아래에 그대로 둔다.
+        HStack(spacing: 8) {
             if nav.tab == .home {
-                // 스피너 스왑을 두지 않는다 — 로컬 파싱이 보이는 오늘 숫자를 즉시 갱신하는데
-                // enrichment/한도(네트워크)까지 기다리는 스피너가 데이터보다 오래 돌아 불필요해 보였다.
-                // 중복 클릭은 refresh() 의 재진입 guard 가 무시하고, 피드백은 아래 "Updated" 시각이 준다.
-                Button {
-                    Task { await store.refresh() }
-                } label: {
+                Button { Task { await store.refresh() } } label: {
                     Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help(l.refreshNow)
+                        .frame(width: 18, height: 20)
+                }.help(l.refreshNow).accessibilityLabel(l.refreshNow).disabled(store.isRefreshing)
                 if let updated = store.lastUpdated {
                     (Text("\(l.updated) ") + Text(updated, style: .relative))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .font(.caption).lineLimit(1).minimumScaleFactor(0.8)
+                } else if store.isRefreshing {
+                    ProgressView().controlSize(.mini)
                 }
-                if store.lastErrorDescription != nil {
-                    Image(systemName: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                        .help(store.lastErrorDescription ?? "")
+                if let error = store.lastErrorDescription {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).help(error)
                 }
+                Spacer(minLength: 0)
             }
-            Spacer()
-            Button {
-                tradeWindow.openTrade()
-            } label: {
-                Image(systemName: "arrow.left.arrow.right.circle")
-                    .foregroundStyle(Color.secondary)
-            }
-            .buttonStyle(.borderless)
-            .help("Open Pokémon Trade window")
-            Button {
-                nav.showSettings = true
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .buttonStyle(.borderless)
-            .help(l.settings)
-            Button {
-                NSApplication.shared.terminate(nil)
-            } label: {
-                Image(systemName: "power")
-            }
-            .buttonStyle(.borderless)
-            .help(l.quit)
+            Button { tradeWindow.openTrade() } label: {
+                Label(l.trade, systemImage: trade.isActive ? "dot.radiowaves.left.and.right" : "arrow.left.arrow.right")
+                    .font(.callout)
+                    .foregroundStyle(trade.isActive ? Color.accentColor : Color.secondary)
+                    .fixedSize()
+            }.help(l.trade)
+            if nav.tab != .home { Spacer() }
+            Button { nav.openSettings(.devices) } label: {
+                Image(systemName: sync.isActive ? "arrow.triangle.2.circlepath" : "laptopcomputer.and.iphone")
+                    .foregroundStyle(sync.isActive ? Color.accentColor : Color.secondary)
+                    .frame(width: 22, height: 20)
+            }.help(l.devices).accessibilityLabel(l.devices)
+            Button { nav.openSettings() } label: {
+                Image(systemName: "gearshape").frame(width: 22, height: 20)
+            }.help(l.settings).accessibilityLabel(l.settings)
+            Button { NSApplication.shared.terminate(nil) } label: {
+                Image(systemName: "power").frame(width: 22, height: 20)
+            }.help(l.quit).accessibilityLabel(l.quit)
+        }.buttonStyle(.borderless).foregroundStyle(.secondary)
+    }
+}
+
+struct TokenMix: View {
+    let daily: DailyUsage
+    let l: L
+
+    var body: some View {
+        HStack(spacing: 8) {
+            amount(l.tokenInput, daily.inputTokens)
+            amount(l.tokenOutput, daily.outputTokens)
+            amount(l.cacheWrite, daily.cacheCreationTokens)
+            amount(l.cacheRead, daily.cacheReadTokens)
         }
+    }
+
+    private func amount(_ label: String, _ tokens: Int) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(TokenFormatter.compact(tokens)).font(.callout.monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .accessibilityElement(children: .combine)
+        .help(TokenFormatter.grouped(tokens))
     }
 }
 

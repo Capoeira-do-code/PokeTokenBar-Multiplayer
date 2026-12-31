@@ -233,6 +233,20 @@ class PortableSave:
         if payload is None:
             raise NotASaveFile("save payload is unreadable")
 
+        wallet = payload.wallet
+        columns = [wallet.earned, wallet.shop_spent, wallet.trade_received, wallet.trade_sent]
+        inventory = root["payload"].get("inventory") or {}
+        counts = [inventory.get(k, 0) for k in ("rareCandy", "mint", "shinyCharm")]
+        owned = {p.id for p in payload.collection}
+        limit = 1_000_000_000_000_000
+        if (len(owned) != len(payload.collection)
+                or (payload.active and payload.active.pokemon_id not in owned)
+                or len({d.device_id for d in payload.devices}) != len(payload.devices)
+                or len({t.trade_id for t in payload.trade_history}) != len(payload.trade_history)
+                or any(type(n) is not int or not 0 <= n <= limit for n in columns + counts)
+                or abs(wallet.adjustments) > limit or wallet.spendable < 0):
+            raise NotASaveFile("Invalid ownership, device, trade or wallet records.")
+
         save = cls(
             app_version=root.get("appVersion") or "",
             source_platform=root.get("sourcePlatform") or MACOS,

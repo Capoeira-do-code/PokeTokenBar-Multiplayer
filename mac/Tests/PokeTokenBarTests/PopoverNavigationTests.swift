@@ -45,7 +45,7 @@ final class RepresentativeLocalizationTests: XCTestCase {
             (.en, "Representative Pokémon", "Follow current companion", "Choose in Pokédex…",
              "Set as representative"),
             (.ja, "代表ポケモン", "現在のポケモンに合わせる", "図鑑で選ぶ…", "代表ポケモンに設定"),
-            (.es, "Pokémon representativo", "Seguir al compañero actual", "Elegir en la Pokédex…",
+            (.es, "Pokémon visible", "Compañero actual", "Elegir en la Pokédex…",
              "Establecer como representante"),
         ]
 

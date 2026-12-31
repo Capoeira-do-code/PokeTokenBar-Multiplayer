@@ -4,10 +4,12 @@
 
 # PokeTokenBar
 
+[Guía de inicio en español](../docs/inicio.md) · [Multiplayer build and screenshots](../README.md)
+
 ## Cross-platform saves
 
-Settings can export the canonical `.ptbsave` format shared with PokeTokenBar
-for Windows. Import accepts that format, the previous Mac export envelope, a raw
+**Settings → Saves** exports the canonical `.ptbsave` format shared with
+Windows and Linux. Import accepts that format, the previous Mac export envelope, a raw
 Mac state, or a Windows `save.json`. The app shows a concrete replacement
 preview, creates a timestamped pre-import backup, preserves Mac-local language
 and usage baselines, then writes atomically. Active and graduated Pokemon carry
@@ -20,10 +22,10 @@ credits.
 
 ## Trading and device sync
 
-Open the menu-bar popover and select the **Trade** arrows to open a persistent,
-standalone trade window. Device synchronization is under **Settings → Devices
-& Sync**. Both macOS and Windows use the same `PTB1` trade and `PTBSYNC1`
-synchronization codes. LAN works directly; **Start/Host on Internet** launches
+Open the menu-bar popover and select **Trade** to open a persistent,
+standalone trade window. Select **Devices** at the bottom of the popover
+to manage synchronization. All three platforms use the same `PTB1` trade
+and `PTBSYNC1` synchronization codes. LAN works directly. Internet hosting launches
 a loopback-only Cloudflare Quick Tunnel. If necessary, the app downloads a
 pinned official `cloudflared` archive into Application Support and verifies its
 SHA-256 before execution; no Homebrew or administrator access is required.

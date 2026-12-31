@@ -45,6 +45,7 @@ public final class TradeDriver {
     /// the apps can durably record reservations/certificates before frames
     /// announcing those transitions leave the process.
     private let persistLedger: ((TradeLedger) throws -> Void)?
+    private let validateLiveOffer: ((TradeProtocol.Offer) throws -> Void)?
     private var collectionSent = false
 
     public init(sessionID: UUID, isHost: Bool, trainerID: UUID, displayName: String,
@@ -52,6 +53,7 @@ public final class TradeDriver {
                 ownedPokemon: [UUID: TradePokemon], walletSpendable: Int,
                 ownedItems: PortableInventory = PortableInventory(),
                 clock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+                validateLiveOffer: ((TradeProtocol.Offer) throws -> Void)? = nil,
                 persistLedger: ((TradeLedger) throws -> Void)? = nil,
                 applyProjection: ((TradeLedger.AppliedTrade) throws -> Void)? = nil) {
         self.sessionID = sessionID
@@ -64,6 +66,7 @@ public final class TradeDriver {
         self.walletSpendable = walletSpendable
         self.ownedItems = ownedItems
         self.clock = clock
+        self.validateLiveOffer = validateLiveOffer
         self.persistLedger = persistLedger
         self.applyProjection = applyProjection
         self.session = TradeProtocol.Session(selfTrainer: trainerID, isHost: isHost)
@@ -198,7 +201,7 @@ public final class TradeDriver {
     @discardableResult
     public func abortTrade(reason: String) throws -> [Data] {
         let frames = [try send(.abort, .object(["reason": .string(reason)]))]
-        try release()
+        try releaseUncommitted()
         session.abort()
         return frames
     }
@@ -215,13 +218,13 @@ public final class TradeDriver {
         }
         switch type {
         case .hello:
-            absorbPeer(payload)
+            try absorbPeer(payload)
             var out = [try send(.helloAck, TradeProtocol.helloPayload(
                 trainerID: trainerID, displayName: displayName, platform: platform))]
             out += try sendCollection()
             return out
         case .helloAck:
-            absorbPeer(payload)
+            try absorbPeer(payload)
             return try sendCollection()
         case .collection:
             peerCollection = payload.list("pokemon").compactMap(TradePokemon.init(stored:))
@@ -296,7 +299,7 @@ public final class TradeDriver {
             return []
         case .abort:
             lastError = payload.strOrNil("reason") ?? "the other trainer cancelled"
-            try release()
+            try releaseUncommitted()
             session.abort()
             return []
         case .error:
@@ -316,6 +319,11 @@ public final class TradeDriver {
         let proposal = currentProposal()
         let wanted = Set(proposal.counterOffer(for: trainerID).pokemon)
         let incoming = peerCollection.filter { wanted.contains($0.id) }
+        guard Set(incoming.map(\.id)) == wanted, incoming.count == wanted.count,
+              wanted.isDisjoint(with: ownedPokemon.keys) else {
+            throw TradeProtocol.ProtocolError.peerRejected("The offered collection changed. Reconnect and review it.")
+        }
+        try validateLiveOffer?(selfOffer)
         _ = try ledger.reserve(tradeID: proposal.tradeID, proposal: proposal,
                                selfTrainer: trainerID,
                                peerTrainer: session.peerTrainer ?? trainerID,
@@ -344,16 +352,26 @@ public final class TradeDriver {
         return [try send(.committed, .object(["tradeId": .string(proposal.tradeID.ptbString)]))]
     }
 
-    private func release() throws {
-        guard let proposal = session.proposal else { return }
+    /// Disconnecting before PREPARED/commit must not leave the live shop
+    /// locked until restart. A certified transaction must still be replayed.
+    public func releaseUncommitted() throws {
+        guard let proposal = session.proposal, let journal = ledger.journals[proposal.tradeID],
+              journal.stage == .reserved || journal.stage == .prepared else { return }
         try ledger.abort(tradeID: proposal.tradeID, nowMs: clock())
         try persistLedger?(ledger)
     }
 
     // MARK: helpers
 
-    private func absorbPeer(_ payload: CanonicalValue) {
-        if let trainer = payload.uuidOrNil("trainerId") { session.connected(peerTrainer: trainer) }
+    private func absorbPeer(_ payload: CanonicalValue) throws {
+        guard let trainer = payload.uuidOrNil("trainerId") else {
+            throw Wire.WireError.malformed("The other trainer did not provide an identity.")
+        }
+        guard trainer != trainerID else {
+            throw TradeProtocol.ProtocolError.peerRejected(
+                "These devices share a trainer. Use Devices & Sync instead.")
+        }
+        session.connected(peerTrainer: trainer)
         peerDisplayName = payload.str("displayName")
         peerPlatform = payload.str("platform")
     }

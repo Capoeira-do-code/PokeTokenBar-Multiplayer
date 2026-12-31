@@ -111,7 +111,7 @@ enum CrossSyncChecks {
 
         for frame in try driver.startAsJoiner(hostPublicKey: invitePayload.hostPublicKey,
                                               inviteSecret: invitePayload.inviteSecret) {
-            socket.write(frame)
+            try socket.write(frame)
         }
 
         var buffer = Data()
@@ -120,7 +120,9 @@ enum CrossSyncChecks {
             guard let chunk = socket.read(timeout: 5), !chunk.isEmpty else { break }
             buffer.append(chunk)
             while let body = try Wire.nextFrame(from: &buffer) {
-                for reply in try driver.handle(frameBody: body) { socket.write(reply) }
+                for reply in try driver.handle(frameBody: body) {
+                    try socket.write(reply, afterCommit: driver.committed)
+                }
             }
         }
 

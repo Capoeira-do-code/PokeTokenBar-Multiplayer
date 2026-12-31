@@ -2,6 +2,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
+    @Environment(PopoverNavigation.self) private var navigation
+    @Environment(MacTradeController.self) private var trade
+    @Environment(MacSyncController.self) private var sync
+    private var sessionBusy: Bool { trade.isActive || sync.isActive }
     @Environment(UsageStore.self) private var store
     @Environment(CompanionStore.self) private var companion
     @Environment(UpdateChecker.self) private var updater
@@ -41,55 +45,73 @@ struct SettingsView: View {
     // MARK: 레이아웃 — 헤더 고정 / 본문 스크롤 / 푸터 고정
 
     var body: some View {
-        @Bindable var store = store
+        @Bindable var navigation = navigation
         VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    generalGroup(store)
-                    menuBarGroup(store)
-                    floatingPetGroup(store)
-                    notificationsGroup(store)
-                    updateGroup(store)
-                    transferGroup(store)
-                    devicesAndSyncGroup
-                    advancedGroup(store)
-                    aboutSupportGroup
+            HStack {
+                Button(action: onClose) {
+                    Label(l.back, systemImage: "chevron.backward")
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.borderless)
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+            }
+            .overlay { Text(l.settings).font(.headline) }
+            .padding(.horizontal, PopoverMetrics.padding)
+            .padding(.top, PopoverMetrics.padding)
+            .padding(.bottom, 10)
+            Picker(l.settings, selection: $navigation.settingsPage) {
+                Text(l.generalSectionTitle).tag(PopoverNavigation.SettingsPage.general)
+                Text(l.devices).tag(PopoverNavigation.SettingsPage.devices)
+                Text(l.backups).tag(PopoverNavigation.SettingsPage.saves)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: PopoverMetrics.contentWidth)
+            .padding(.bottom, 2)
+            if navigation.settingsPage == .saves {
+                ViewThatFits(in: .vertical) {
+                    settingsContent.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { settingsContent }
+                }
+                .frame(maxHeight: 484)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView { settingsContent }
+                    .frame(height: 484)
+                    .id(navigation.settingsPage)
             }
             Divider()
             footer
         }
-        .frame(height: 460)
     }
 
-    private var header: some View {
-        HStack(spacing: 6) {
-            Button(action: onClose) {
-                HStack(spacing: 2) {
-                    Image(systemName: "chevron.backward")
-                    Text(l.back)
+    private var settingsContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            switch navigation.settingsPage {
+            case .general:
+                generalGroup(store)
+                menuBarGroup(store)
+                floatingPetGroup(store)
+                notificationsGroup(store)
+                updateGroup(store)
+                advancedGroup(store)
+                aboutSupportGroup
+            case .devices:
+                SyncSettingsView()
+            case .saves:
+                transferGroup(store)
+                if sessionBusy {
+                    Label(l.sessionBusy, systemImage: "lock.fill").font(.callout)
                 }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
-            .keyboardShortcut(.cancelAction)
-            Spacer()
-            Text(l.settings).font(.headline)
-            Spacer()
-            // 좌측 뒤로 버튼과 시각적 균형 (제목 중앙 정렬 유지)
-            Text(l.back).opacity(0).accessibilityHidden(true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var footer: some View {
         HStack(spacing: 5) {
-            Text("v\(Self.appVersion)")
+            Text(isBundledApp ? "v\(Self.appVersion)" : "PokeTokenBar")
             Text("·")
             footerLink("GitHub", "https://github.com/Capoeira-do-code/PokeTokenBar-Multiplayer")
             Text("·")
@@ -97,21 +119,17 @@ struct SettingsView: View {
             Spacer()
         }
         .font(.caption2)
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
     // MARK: 그룹 섹션
 
-    private var devicesAndSyncGroup: some View {
-        SyncSettingsView()
-    }
-
     @ViewBuilder
     private func generalGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        settingsSection(l.generalSectionTitle) {
+        InsetSection(title: l.generalSectionTitle) {
             groupRow {
                 Text(l.language)
                 Spacer()
@@ -169,7 +187,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(l.launchAtLogin)
                     if !isBundledApp {
-                        Text(l.bundledOnly).font(.caption2).foregroundStyle(.tertiary)
+                        Text(l.bundledOnly).font(.caption2).foregroundStyle(.secondary)
                     }
                     if let launchAtLoginError {
                         Text(launchAtLoginError).font(.caption2).foregroundStyle(.red)
@@ -196,28 +214,28 @@ struct SettingsView: View {
     private func menuBarGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
         VStack(alignment: .leading, spacing: 6) {
-            settingsSection(l.menuBarSectionTitle) {
+            InsetSection(title: l.menuBarSectionTitle) {
                 toggleRow(l.todayTokensShort, $store.showTokensInMenu)
                 Divider()
                 toggleRow(l.todayCost, $store.showCostInMenu)
                 Text(l.costEstimateNote)
-                    .font(.caption2).foregroundStyle(.tertiary)
+                    .font(.caption2).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                 Divider()
                 toggleRow(l.limitPercent, $store.showLimitInMenu)
             }
-            Text(l.allOffHint).font(.caption2).foregroundStyle(.tertiary).padding(.leading, 4)
+            Text(l.allOffHint).font(.caption2).foregroundStyle(.secondary).padding(.leading, 4)
         }
     }
 
     @ViewBuilder
     private func floatingPetGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        settingsSection(l.floatingPetSectionTitle) {
+        InsetSection(title: l.floatingPetSectionTitle) {
             groupRow {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(l.floatingPetEnableLabel)
-                    Text(l.floatingPetHint).font(.caption2).foregroundStyle(.tertiary)
+                    Text(l.floatingPetHint).font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Toggle("", isOn: $store.floatingPetEnabled)
@@ -240,7 +258,7 @@ struct SettingsView: View {
     @ViewBuilder
     private func notificationsGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        settingsSection(l.notificationsSection) {
+        InsetSection(title: l.notificationsSection) {
             toggleRow(l.limitNotificationsLabel, $store.limitNotifications)
             if store.limitNotifications {
                 Divider()
@@ -264,7 +282,7 @@ struct SettingsView: View {
             groupRow {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(l.statusChecksLabel)
-                    Text(l.statusChecksHint).font(.caption2).foregroundStyle(.tertiary)
+                    Text(l.statusChecksHint).font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Toggle("", isOn: $store.statusChecksEnabled)
@@ -276,7 +294,7 @@ struct SettingsView: View {
     @ViewBuilder
     private func updateGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        settingsSection(l.updateSectionTitle) {
+        InsetSection(title: l.updateSectionTitle) {
             toggleRow(l.updateNotificationsLabel, $store.updateNotificationsEnabled)
             Divider()
             groupRow {
@@ -320,11 +338,28 @@ struct SettingsView: View {
     /// 파일 선택창으로 고르게 한다.
     @ViewBuilder
     private func transferGroup(_ store: UsageStore) -> some View {
-        settingsSection(l.transferSectionTitle) {
+        InsetSection(title: l.trainerCard) {
+            groupRow {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(multiplayer.displayName).lineLimit(1)
+                    Text("ID " + multiplayer.identity.profileID.uuidString.prefix(8))
+                        .font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(l.dexSpeciesTotal(companion.dexSpecies.count))
+                    Label(TokenFormatter.compact(companion.availableTokens), systemImage: "circle.grid.2x2")
+                        .help(l.gameBalance)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        InsetSection(title: l.transferSectionTitle) {
             groupRow {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(l.exportSaveLabel)
-                    Text(l.exportSaveHint).font(.caption2).foregroundStyle(.tertiary)
+                    Text(l.exportSaveHint).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Button(l.exportSaveButton) { exportSave() }
@@ -333,10 +368,11 @@ struct SettingsView: View {
             groupRow {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(l.importSaveLabel)
-                    Text(l.importSaveHint).font(.caption2).foregroundStyle(.tertiary)
+                    Text(l.importSaveHint).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button(l.importSaveButton) { importSave(store) }
+                Button(l.importSaveButton) { importSave(store) }.disabled(sessionBusy)
             }
         }
     }
@@ -344,7 +380,7 @@ struct SettingsView: View {
     @ViewBuilder
     private func advancedGroup(_ store: UsageStore) -> some View {
         @Bindable var store = store
-        settingsSection(l.advancedSectionTitle) {
+        InsetSection(title: l.advancedSectionTitle) {
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { advancedExpanded.toggle() }
             } label: {
@@ -365,7 +401,7 @@ struct SettingsView: View {
                 groupRow {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(l.disableKeychain)
-                        Text(l.disableKeychainHint).font(.caption2).foregroundStyle(.tertiary)
+                        Text(l.disableKeychainHint).font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Toggle("", isOn: $store.disableKeychainAccess)
@@ -375,7 +411,7 @@ struct SettingsView: View {
                 groupRow {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(l.refreshLimitToken)
-                        Text(l.onlyOnPress).font(.caption2).foregroundStyle(.tertiary)
+                        Text(l.onlyOnPress).font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button {
@@ -396,18 +432,18 @@ struct SettingsView: View {
                 }
                 Divider()
                 Text(l.aggregationNote)
-                    .font(.caption2).foregroundStyle(.tertiary)
+                    .font(.caption2).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.vertical, 8)
             }
         }
     }
 
     private var aboutSupportGroup: some View {
-        settingsSection(l.aboutSupportSectionTitle) {
+        InsetSection(title: l.aboutSupportSectionTitle) {
             groupRow {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(l.reportProblem)
-                    Text(l.reportAttachHint).font(.caption2).foregroundStyle(.tertiary)
+                    Text(l.reportAttachHint).font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(l.reportProblem) { reportProblem() }
@@ -432,23 +468,6 @@ struct SettingsView: View {
     // MARK: 공용 빌더
 
     /// 섹션 = 소문자 회색 타이틀 + 라운드 카드 (macOS inset grouped 룩).
-    @ViewBuilder
-    private func settingsSection<Content: View>(
-        _ title: String, @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.caption).fontWeight(.semibold).foregroundStyle(.secondary)
-                .textCase(.uppercase).padding(.leading, 4)
-            VStack(spacing: 0) { content() }
-                .background(Color(nsColor: .controlBackgroundColor),
-                           in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1))
-        }
-    }
-
-    /// 카드 내부 한 줄 — 좌 라벨 / 우 컨트롤.
     private func groupRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 10) { content() }
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -513,13 +532,24 @@ struct SettingsView: View {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let data = try companion.exportedPortableSaveData(
-                appVersion: Self.appVersion, deviceName: Self.deviceName)
+            let data = try multiplayer.currentPortableSave().encoded()
             try data.write(to: url, options: .atomic)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } catch {
             presentAlert(title: l.exportSaveLabel, message: error.localizedDescription, style: .warning)
         }
+    }
+
+    /// Cap the read itself, including when a file grows after the panel opens.
+    static func readSave(at url: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let limit = SaveTransfer.maxFileBytes
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else {
+            throw SaveTransferError.fileTooLarge(bytes: data.count, limit: limit)
+        }
+        return data
     }
 
     private func importSave(_ store: UsageStore) {
@@ -534,7 +564,7 @@ struct SettingsView: View {
         let decoded: PortableTransfer.Decoded
         do {
             decoded = try companion.decodedTransfer(
-                Data(contentsOf: url), appVersion: Self.appVersion,
+                try Self.readSave(at: url), appVersion: Self.appVersion,
                 deviceName: Self.deviceName)
         } catch {
             presentAlert(title: l.importSaveLabel, message: l.importErrorMessage(error), style: .warning)
@@ -566,12 +596,20 @@ struct SettingsView: View {
         }
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
 
+        // The modal panels run nested event loops. A trusted device may have
+        // connected since the button was clicked.
+        guard !sessionBusy else {
+            presentAlert(title: l.importSaveLabel, message: l.sessionBusy, style: .warning)
+            return
+        }
+        sync.shutdown()
+        defer { sync.startLocalService() }
         do {
             try companion.applySave(envelope,
                                     todayTokensByProvider: store.todayTokensByProvider,
                                     todayDate: LocalUsageReader.todayKey(),
                                     hasUsageData: store.hasUsageData)
-            PortableTransfer.commitMetadata(decoded.portable)
+            try PortableTransfer.commitMetadata(decoded.portable)
             try multiplayer.reloadAfterImport()
         } catch {
             presentAlert(title: l.importSaveLabel, message: l.importErrorMessage(error), style: .warning)

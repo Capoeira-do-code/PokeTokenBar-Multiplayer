@@ -48,26 +48,66 @@ enum PortableTransfer {
             stateObject: state, identity: identity(deviceName: deviceName),
             appVersion: appVersion, sourceDevice: deviceName,
             exportedAtMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()))
-        // The current app does not yet project every event into its ledger, but
-        // it does preserve ledger/trade fields whenever a portable save was
-        // imported, so a Mac -> Windows -> Mac transfer never strips them.
-        if let stored = try? loadPortableMetadata() {
-            converted.save.payload.ledger = stored.payload.ledger
-            converted.save.payload.tradeHistory = stored.payload.tradeHistory
-            converted.save.payload.devices = stored.payload.devices
+        if let stored = try? loadPortableMetadata(),
+           stored.payload.identity.profileID == converted.save.payload.identity.profileID {
+            mergeMetadata(stored.payload, into: &converted.save.payload)
         }
         return converted.save.encoded()
+    }
+
+    /// The native save has one active slot plus graduated records. Keep
+    /// ownership of any other received individuals, and preserve provenance
+    /// and historical Dex entries even after a trade or a second transfer.
+    static func mergeMetadata(_ stored: PortableSave.Payload, into live: inout PortableSave.Payload) {
+        live.ledger = stored.ledger
+        live.tradeHistory = stored.tradeHistory
+        live.devices = stored.devices
+        let previous = Dictionary(stored.collection.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let nativeIDs = Set(live.collection.map(\.id))
+        for index in live.collection.indices {
+            guard let prior = previous[live.collection[index].id] else { continue }
+            live.collection[index].originalTrainerID = prior.originalTrainerID
+            live.collection[index].originalPlatform = prior.originalPlatform
+            if prior.rarity == .veryRare { live.collection[index].rarity = .veryRare }
+            if live.collection[index].names == nil { live.collection[index].names = prior.names }
+        }
+        live.collection += stored.collection.filter {
+            !$0.graduated && $0.id != stored.active?.pokemonID && !nativeIDs.contains($0.id)
+        }
+        var dex = Dictionary(live.dex.map { ($0.speciesID, $0) }, uniquingKeysWith: PortableDexRecord.merged)
+        for record in stored.dex {
+            if let current = dex[record.speciesID] {
+                dex[record.speciesID] = .merged(current, record)
+            } else {
+                dex[record.speciesID] = record
+            }
+        }
+        live.dex = Array(dex.values)
+        // Native saves store one signed net credit. Restore the breakdown
+        // when it describes the same balance, keeping native usage/spending.
+        let prior = stored.wallet
+        if prior.tradeCredits + prior.adjustments == live.wallet.tradeCredits {
+            live.wallet.tradeReceived = prior.tradeReceived
+            live.wallet.tradeSent = prior.tradeSent
+            live.wallet.adjustments = prior.adjustments
+        }
     }
 
     static func decode(_ data: Data, current: CompanionState,
                        appVersion: String, deviceName: String) throws -> Decoded {
         switch try SaveDetection.detect(data) {
         case .macEnvelope:
-            return Decoded(envelope: try SaveTransfer.decode(data), notes: [], portable: nil)
+            let envelope = try SaveTransfer.decode(data)
+            let native = try JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope.state))
+            guard let state = native as? [String: Any] else { throw SaveTransferError.notASaveFile }
+            let converted = SaveConverter.fromMac(
+                stateObject: state, identity: identity(deviceName: deviceName),
+                appVersion: envelope.appVersion, sourceDevice: envelope.sourceDevice,
+                exportedAtMs: Int64(envelope.exportedAt.timeIntervalSince1970 * 1000))
+            return Decoded(envelope: envelope, notes: converted.notes, portable: converted.save)
 
         case .portable:
             let portable = try PortableSave.decode(data)
-            try validate(portable)
             let (state, notes) = SaveConverter.toMac(
                 portable, language: current.language.rawValue,
                 existingCandyGrantTier: current.candyGrantTier.mapValues { $0 as Any })
@@ -130,22 +170,6 @@ enum PortableTransfer {
         return value
     }
 
-    private static func validate(_ save: PortableSave) throws {
-        let ids = save.payload.collection.map(\.id)
-        guard Set(ids).count == ids.count else { throw PortableSave.PortableError.unreadablePayload }
-        if let active = save.payload.active {
-            guard ids.contains(active.pokemonID) else {
-                throw PortableSave.PortableError.unreadablePayload
-            }
-        }
-        guard save.payload.wallet.spendable >= 0,
-              save.payload.inventory.rareCandy >= 0,
-              save.payload.inventory.mint >= 0,
-              save.payload.inventory.shinyCharm >= 0 else {
-            throw PortableSave.PortableError.unreadablePayload
-        }
-    }
-
     private static func adoptProfile(_ imported: PortableIdentity) {
         let defaults = UserDefaults.standard
         defaults.set(imported.profileID.uuidString.lowercased(), forKey: Key.profile)
@@ -154,10 +178,10 @@ enum PortableTransfer {
 
     /// Called only after the user confirmed and CompanionStore durably applied
     /// the imported state. Preview/cancel must have no identity side effects.
-    static func commitMetadata(_ save: PortableSave?) {
+    static func commitMetadata(_ save: PortableSave?) throws {
         guard let save else { return }
+        try persistPortableMetadata(save)
         adoptProfile(save.payload.identity)
-        try? persistPortableMetadata(save)
     }
 
     /// Product multiplayer bridge access. The metadata remains inside the app
@@ -171,9 +195,7 @@ enum PortableTransfer {
     }
 
     private static var metadataURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory,
-                                            in: .userDomainMask).first!
-        return base.appendingPathComponent("PokeTokenBar", isDirectory: true)
+        CompanionStore.defaultURL().deletingLastPathComponent()
             .appendingPathComponent("portable-metadata.ptbsave")
     }
 

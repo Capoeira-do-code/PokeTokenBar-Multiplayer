@@ -82,6 +82,7 @@ struct SpriteSubject: Equatable {
 /// 스프라이트 1개(런타임 로드 + 캐시). 없으면 알 글리프. bob 으로 가벼운 상하 움직임.
 /// animated=true 면 Gen-V GIF 프레임을 순환(미지원/오프라인이면 정적+bob 으로 폴백).
 struct SpriteView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let speciesID: Int?
     var size: CGFloat = 84
     var bob: Bool = false
@@ -166,15 +167,21 @@ struct SpriteView: View {
                 // GIF 애니메이션 경로 — 현재 프레임만 렌더. Gen-V GIF 캔버스는 종마다 비정사각이라
                 // (잭키 36×66) 정사각으로 늘리면 뚱뚱해진다 → fitted 로 비율 유지.
                 fitted(frames[frameIndex % frames.count].image)
-            } else if let img {
+            } else if let img, loadedID == speciesID {
                 fitted(img)
+            } else if let speciesID {
+                Image(systemName: "pawprint.fill")
+                    .font(.system(size: size * 0.46))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: size, height: size)
+                    .accessibilityLabel("#\(speciesID)")
             } else {
                 Text("🥚").font(.system(size: size * 0.62)).frame(width: size, height: size)
             }
         }
         // GIF 재생 중엔 bob 정지(프레임 자체가 움직임) — 폴백/정적일 때만 상하 움직임
         .offset(y: bob && frames.isEmpty && up ? -3 : 0)
-        .task(id: "\(speciesID.map(String.init) ?? "nil")-\(shiny)") {
+        .task(id: "\(speciesID.map(String.init) ?? "nil")-\(shiny)-\(reduceMotion)") {
             // animated 프레임은 id/shiny 변경 시 항상 초기화(이전 개체 프레임 잔상 방지)
             frames = []
             frameIndex = 0
@@ -200,7 +207,7 @@ struct SpriteView: View {
                     loadedShiny = shiny
                 }
             }
-            guard animated else { return }
+            guard animated, !reduceMotion else { return }
             // animated GIF 시도(shiny 미제공 종은 일반 GIF 폴백) → 프레임 2개 이상이면 순환 루프
             var gifData = await SpriteStore.shared.data(speciesID: id, animated: true, shiny: shiny)
             if gifData == nil, shiny {
@@ -222,8 +229,8 @@ struct SpriteView: View {
                 frameIndex = (frameIndex + 1) % frames.count
             }
         }
-        .onAppear {
-            guard bob else { return }
+        .onChange(of: reduceMotion, initial: true) { _, reduced in
+            guard bob, !reduced else { up = false; return }
             withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { up = true }
         }
     }
@@ -436,6 +443,9 @@ struct EvoLineView: View {
 
 /// 팝오버 상단 — 현재 포켓몬 + 진화 진행 + 부화/진화 연출.
 struct CompanionHeader: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(PopoverNavigation.self) private var navigation
+    @State private var hovering = false
     let store: CompanionStore
     // 연출 상태 — 부화/진화 순간 흰 플래시 + 스프링 스케일(본가 진화 신 오마주)
     @State private var flashOpacity: Double = 0
@@ -457,99 +467,14 @@ struct CompanionHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 12) {
-                SpriteView(speciesID: store.currentSpeciesID, size: 76, bob: true, animated: true,
-                           shiny: store.currentIsShiny)
-                    .frame(width: 76, height: 76)
-                    .background(Color.secondary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .rotationEffect(.degrees(eggImminent && eggWiggle ? 5 : (eggImminent ? -5 : 0)))
-                    .scaleEffect(celebScale)
-                    .overlay(RoundedRectangle(cornerRadius: 12).fill(.white).opacity(flashOpacity))
-                    .overlay(alignment: .topTrailing) {
-                        if shinyBurst {
-                            Text("✨").font(.system(size: 22))
-                                .transition(.scale.combined(with: .opacity))
-                                .offset(x: 6, y: -6)
-                        }
-                    }
-                    .overlay(alignment: .top) {
-                        if dittoBurst {
-                            Text("🎭").font(.system(size: 26))
-                                .transition(.scale.combined(with: .opacity))
-                                .offset(y: -12)
-                        }
-                    }
-                    .overlay(alignment: .top) {
-                        if candyXPShown {
-                            Text("+\(TokenFormatter.compact(candyXPAmount)) XP")
-                                .font(.caption.weight(.bold)).foregroundStyle(.orange)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(.regularMaterial, in: Capsule())
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                                .offset(y: -16)
-                        }
-                    }
-                    .overlay {
-                        if mintSparkle {
-                            ZStack {
-                                Text("✨").font(.system(size: 22)).offset(x: -11, y: -9)
-                                Text("✨").font(.system(size: 15)).offset(x: 13, y: 5)
-                                Text("✨").font(.system(size: 12)).offset(x: 1, y: 13)
-                            }
-                            .transition(.scale.combined(with: .opacity))
-                        }
-                    }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(store.displayName).font(.callout.weight(.semibold))
-                        if store.currentIsShiny { Text("✨").font(.system(size: 11)) }
-                        if let r = store.rarity {
-                            Text(store.l.rarityLabel(r).uppercased()).font(.system(size: 8, weight: .bold))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(rarityColor(r)).foregroundStyle(.white)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    if store.hasActive {
-                        // 단계 + 성격(부화 시 확정된 개체 아이덴티티)
-                        let nature = store.currentNature.map { " · \($0.name(store.language))" } ?? ""
-                        Text(store.stageText + nature).font(.caption2).foregroundStyle(.secondary)
-                        ProgressView(value: store.progress).controlSize(.small).tint(.orange)
-                        if store.tokensToNext > 0 {
-                            let amount = TokenFormatter.compact(store.tokensToNext)
-                            Text(store.isFinalStage ? store.l.toGraduation(amount) : store.l.toNextEvolution(amount))
-                                .font(.caption2).foregroundStyle(.tertiary)
-                        }
-                    } else {
-                        // 알 인큐베이션 — 부화까지 진행 (임박 시 문구·색 전환)
-                        HStack(spacing: 6) {
-                            Text(eggImminent ? store.l.eggImminent : store.l.eggIncubating)
-                                .font(.caption2)
-                                .foregroundStyle(eggImminent ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                            // 등급 보증 알이면 무엇을 품고 있는지 — 도감 칩과 같은 라벨·색.
-                            // 알 스프라이트는 한 장뿐이라 등급 구분은 이 배지가 유일한 신호다.
-                            if let guarantee = store.eggGuarantee {
-                                Text(store.l.eggGuaranteeHint(guarantee)).font(.system(size: 8, weight: .bold))
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(rarityColor(guarantee)).foregroundStyle(.white)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        ProgressView(value: store.eggProgress).controlSize(.small).tint(.orange)
-                        Text(store.l.eggToHatch(TokenFormatter.compact(store.eggTokensToHatch)))
-                            .font(.caption2).foregroundStyle(.tertiary)
-                        // 첫 실행(적립 0) — 정적 알 앞에서 "고장났나" 오해 방지용 한 줄 안내
-                        if !store.eggStarted {
-                            Text(store.l.eggFirstRunHint)
-                                .font(.caption2).foregroundStyle(.tertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    Text(statusLine).font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
+            Button { navigation.showsTrainerCard.toggle() } label: {
+                summary
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain).help(store.l.trainerCard)
+            .accessibilityHint(store.l.trainerCard)
+            .accessibilityAddTraits(navigation.showsTrainerCard ? .isSelected : [])
+            .onHover { hovering = $0 }
             if store.hasActive, !store.lineNodes.isEmpty {
                 // 폭을 안 주면 분기 라인(이브이)이 넘쳐 팝오버 콘텐츠 전체가 좌우로 잘린다.
                 EvoLineView(nodes: store.lineNodes, mysteryLabel: store.l.unknownNextEvolution, shiny: store.currentIsShiny,
@@ -570,13 +495,124 @@ struct CompanionHeader: View {
         .onChange(of: store.candyFeedbackSeq) { showCandyXPIfNeeded() }
         .onChange(of: store.mintFeedbackSeq) { showMintIfNeeded() }
         .onChange(of: eggImminent) { syncEggWiggle() }
+        .onChange(of: reduceMotion) { syncEggWiggle() }
     }
 
-    /// 부화/진화 연출 1회 재생 — 흰 플래시 페이드아웃 + 스프링 팝. shiny 부화는 ✨ 버스트 추가.
+    private var summary: some View {
+        HStack(alignment: .center, spacing: 12) {
+            SpriteView(speciesID: store.currentSpeciesID, size: 76, bob: true, animated: true,
+                       shiny: store.currentIsShiny)
+                .frame(width: 76, height: 76)
+                .background(Color.secondary.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .rotationEffect(.degrees(eggImminent && !reduceMotion ? (eggWiggle ? 5 : -5) : 0))
+                .scaleEffect(celebScale)
+                .overlay(RoundedRectangle(cornerRadius: 12).fill(.white).opacity(flashOpacity))
+                .overlay(alignment: .topTrailing) {
+                    if shinyBurst {
+                        Text("✨").font(.system(size: 22))
+                            .transition(.scale.combined(with: .opacity))
+                            .offset(x: 6, y: -6)
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if dittoBurst {
+                        Text("🎭").font(.system(size: 26))
+                            .transition(.scale.combined(with: .opacity))
+                            .offset(y: -12)
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if candyXPShown {
+                        Text("+\(TokenFormatter.compact(candyXPAmount)) XP")
+                            .font(.caption.weight(.bold)).foregroundStyle(.orange)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(.regularMaterial, in: Capsule())
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .offset(y: -16)
+                    }
+                }
+                .overlay {
+                    if mintSparkle {
+                        ZStack {
+                            Text("✨").font(.system(size: 22)).offset(x: -11, y: -9)
+                            Text("✨").font(.system(size: 15)).offset(x: 13, y: 5)
+                            Text("✨").font(.system(size: 12)).offset(x: 1, y: 13)
+                        }
+                        .transition(.scale.combined(with: .opacity))
+                    }
+                }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(store.isEgg ? store.l.eggTitle : store.displayName)
+                        .font(.headline).lineLimit(1).minimumScaleFactor(0.8)
+                    if store.currentIsShiny { Text("✨").font(.system(size: 11)) }
+                    if let r = store.rarity {
+                        Text(store.l.rarityLabel(r).uppercased()).font(.system(size: 8, weight: .bold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(rarityColor(r)).foregroundStyle(.white)
+                            .clipShape(Capsule())
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: navigation.showsTrainerCard ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(hovering ? Color.accentColor : Color.secondary)
+                }
+                if store.hasActive {
+                    // 단계 + 성격(부화 시 확정된 개체 아이덴티티)
+                    let nature = store.currentNature.map { " · \($0.name(store.language))" } ?? ""
+                    Text(store.stageText + nature).font(.caption).foregroundStyle(.secondary)
+                    progressBar(store.progress)
+                    if store.tokensToNext > 0 {
+                        let amount = TokenFormatter.compact(store.tokensToNext)
+                        Text(store.isFinalStage ? store.l.toGraduation(amount) : store.l.toNextEvolution(amount))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    // 알 인큐베이션 — 부화까지 진행 (임박 시 문구·색 전환)
+                    HStack(spacing: 6) {
+                        Text(eggImminent ? store.l.eggImminent : store.l.eggIncubating.replacingOccurrences(of: "🥚 ", with: ""))
+                            .font(.caption)
+                            .foregroundStyle(eggImminent ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        // 등급 보증 알이면 무엇을 품고 있는지 — 도감 칩과 같은 라벨·색.
+                        // 알 스프라이트는 한 장뿐이라 등급 구분은 이 배지가 유일한 신호다.
+                        if let guarantee = store.eggGuarantee {
+                            Text(store.l.eggGuaranteeHint(guarantee)).font(.system(size: 8, weight: .bold))
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(rarityColor(guarantee)).foregroundStyle(.white)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    progressBar(store.eggProgress)
+                    Text(store.l.eggToHatch(TokenFormatter.compact(store.eggTokensToHatch)))
+                        .font(.caption).foregroundStyle(.secondary)
+                    // 첫 실행(적립 0) — 정적 알 앞에서 "고장났나" 오해 방지용 한 줄 안내
+                    if !store.eggStarted {
+                        Text(store.l.eggFirstRunHint)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if store.hasActive { Text(statusLine).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+    }
+
+    private func progressBar(_ progress: Double) -> some View {
+        HStack(spacing: 8) {
+            ProgressView(value: min(1, max(0, progress)))
+                .progressViewStyle(.linear).controlSize(.small)
+                .accessibilityHidden(true)
+            Text(progress, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
     private func playCelebrationIfNeeded() {
         guard let c = store.celebration, store.celebrationSeq != seenSeq else { return }
         seenSeq = store.celebrationSeq
         store.consumeCelebration()
+        guard !reduceMotion else { return }
         flashOpacity = 0.85
         celebScale = 0.6
         withAnimation(.easeOut(duration: 0.8)) { flashOpacity = 0 }
@@ -628,7 +664,7 @@ struct CompanionHeader: View {
     }
 
     private func syncEggWiggle() {
-        if eggImminent {
+        if eggImminent && !reduceMotion {
             withAnimation(.easeInOut(duration: 0.35).repeatForever(autoreverses: true)) { eggWiggle = true }
         } else {
             withAnimation(.default) { eggWiggle = false }
@@ -660,21 +696,21 @@ struct RarityTally: View {
     var isSelected: Bool = false      // 이 희귀도로 필터 활성 → 원색 링 + 체크
     var body: some View {
         HStack(spacing: 3) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(label).font(.system(size: 9, weight: isSelected ? .semibold : .medium))
-            Text("\(count)").font(.system(size: 9, weight: .bold))
             if isSelected {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 7, weight: .bold)).foregroundStyle(color)
+                Image(systemName: "checkmark").font(.system(size: 8, weight: .bold))
+            } else {
+                Circle().fill(color).frame(width: 6, height: 6)
             }
+            Text(label)
+            Text("\(count)").fontWeight(.semibold).fixedSize()
         }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 6).padding(.vertical, 2)
-        .background(color.opacity(isSelected ? 0.22 : 0.12))
-        .clipShape(Capsule())
-        .overlay(Capsule().strokeBorder(isSelected ? color : color.opacity(0.35),
-                                        lineWidth: isSelected ? 1.5 : 0.5))
-        .opacity(count == 0 ? 0.4 : 1)
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .font(.system(size: 10))
+        .padding(.horizontal, 4).padding(.vertical, 4)
+        .background(isSelected ? Color.accentColor.opacity(0.15) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5))
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -726,7 +762,7 @@ struct CollectionView: View {
     ///
     /// 예산: 520 − 세그먼트 24 − 헤더 39 − 하단 줄 18 − 간격 24 = 격자 415. 6행 spacing 4 면
     /// 행이 65.8 이고, 칸 여백 6 과 이름 12 를 빼면 스프라이트에 47.8 이 남는다(현재 44).
-    private static let contentHeight: CGFloat = 520
+    private static let contentHeight: CGFloat = 486
 
     /// 선택된 희귀도만 노출(없으면 전체). 상단 캡슐 토글로 설정.
     private var visibleEntries: [DexEntry] {
@@ -746,6 +782,7 @@ struct CollectionView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .frame(maxWidth: .infinity)
                 if nav.showingCollectionLog { catchLog } else { DexGridView(store: store) }
             }
             .frame(height: Self.contentHeight)
@@ -765,7 +802,7 @@ struct CollectionView: View {
             // 문제가 있어, 바깥 VStack 을 height 로 고정해 스크롤 영역이 나머지를 채우게 한다.
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         Color.clear.frame(height: 0).id("dexTop")   // 스크롤 최상단 앵커
                         ForEach(visibleEntries) { entry in
                             DexEntryRow(store: store, entry: entry)
@@ -781,22 +818,21 @@ struct CollectionView: View {
         }
     }
 
-    /// 빈 도감 — 안내 마스코트(피카츄, PokéAPI) + 포켓몬을 모으라는 문구.
+    /// Show progress towards the first entry and a way back to training.
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            SpriteView(speciesID: 25, size: 96, animated: true)   // 피카츄(움직임)
-            Text(store.l.dexEmptyTitle).font(.callout.weight(.semibold))
-            Text(store.l.dexEmptyHint)
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+        VStack(spacing: 8) {
+            Image(systemName: "square.grid.2x2").font(.largeTitle).foregroundStyle(.secondary)
+            Text(store.l.dexEmptyTitle).font(.headline)
+            Text(store.l.dexEmptyHint).font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(store.l.home) { navigation.tab = .home }.padding(.top, 4)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, minHeight: 208)
     }
 }
 
-/// 도감 하단의 대표 설정 액션. 문구는 툴팁·접근성에 유지하되 시각적으로는 아이콘만 써서,
-/// 긴 en/es 문구가 선택한 종의 이름·희귀도를 밀어내지 않게 한다.
 struct RepresentativeFooterButton: View {
     let localization: L
     let isRepresentative: Bool
@@ -828,6 +864,7 @@ struct RepresentativeFooterButton: View {
 private struct DexGridView: View {
     let store: CompanionStore
     @State private var selectedRarity: Rarity?
+    @State private var query = ""
     @State private var page = 0
 
     /// 선택한 칸 — 하단 줄에 희귀도를 띄우고, 이로치를 잡은 종이면 스프라이트를 그 색으로 바꾼다.
@@ -841,13 +878,22 @@ private struct DexGridView: View {
     var body: some View {
         // 종별 집계는 한 번만 훑고 하위로 넘긴다 — 칸마다 재집계하면 도감이 O(칸×도감) 이 된다.
         let all = store.dexSpecies
-        let visible = selectedRarity.map { r in all.filter { $0.rarity == r } } ?? all
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = all.filter { species in
+            (selectedRarity == nil || selectedRarity == species.rarity)
+                && (needle.isEmpty || species.name.localizedCaseInsensitiveContains(needle)
+                    || "#\(species.id)".contains(needle))
+        }
         let pageCount = max(1, (visible.count + Self.pageSize - 1) / Self.pageSize)
         let current = min(page, pageCount - 1)   // 보유 종이 줄어든 경우(필터 등) 범위 방어
         let slice = Array(visible.dropFirst(current * Self.pageSize).prefix(Self.pageSize))
         VStack(alignment: .leading, spacing: 8) {
             header(all)
-            grid(slice)
+            if slice.isEmpty {
+                ContentUnavailableView(store.l.noResults, systemImage: "magnifyingglass")
+            } else {
+                grid(slice)
+            }
             footer(slice, current: current, pageCount: pageCount)
         }
         // 이름이 저장돼 있지 않은 구버전 졸업분을 채운다 — 격자는 저장분만 읽으므로 이게 없으면
@@ -865,6 +911,10 @@ private struct DexGridView: View {
                 // 총계는 필터와 무관한 전체 종 수 — 로그 헤더(dexTotal)와 같은 규칙.
                 // 필터 중인 희귀도의 개수는 아래 캡슐이 이미 보여준다.
                 Text(store.l.dexSpeciesTotal(all.count)).font(.caption2).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                TextField(store.l.searchDex, text: $query)
+                    .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 142)
+                    .onChange(of: query) { page = 0; selectedID = nil }
             }
             HStack(spacing: 4) {
                 ForEach(rarityDisplayOrder, id: \.self) { r in
@@ -965,7 +1015,7 @@ private struct DexSpeciesCell: View {
 
     /// 로그(56)보다 작다 — 24칸 격자에 이름까지 담아야 한다. 원본 96×96 픽셀아트를
     /// interpolation(.none) 으로 축소하므로 이 크기에서도 식별에 문제없다.
-    private static let thumb: CGFloat = 44
+    private static let thumb: CGFloat = 41
 
     var body: some View {
         Button(action: onTap) {
@@ -991,7 +1041,9 @@ private struct DexSpeciesCell: View {
             // 번호·이로치는 스프라이트(44)가 아니라 **칸 안쪽 폭**(74)에 건다 — 스프라이트에 걸면
             // 가운데 정렬된 44 기준이라 좌우 15 씩 안으로 밀려 번호가 칸 중앙 쪽에 떠 보인다.
             // 칸 기준으로 두면 양 끝으로 붙고, 픽셀아트 몸통과 겹치는 폭도 줄어든다.
-            .overlay(alignment: .topLeading) { numberTag }
+            .overlay(alignment: .topLeading) {
+                if isRepresentative || species.name != "#\(species.id)" { numberTag }
+            }
             .overlay(alignment: .topTrailing) {
                 // ✨ = 이 종의 이로치를 잡은 적이 있다는 표식(탭하면 그 색으로 바뀐다).
                 if species.isShiny {

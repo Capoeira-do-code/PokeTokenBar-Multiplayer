@@ -114,6 +114,10 @@ class MultiplayerStore:
         self._known_inventory = (0, 0, 0)
         self._load()
 
+    def game_transaction(self):
+        """Keep game mutations and their ledger events together during sync."""
+        return self._lock
+
     # ---- persistence -------------------------------------------------
 
     def _load(self) -> None:
@@ -214,6 +218,7 @@ class MultiplayerStore:
 
             if not self.ledger.events:
                 self._seed_ledger(converted.payload, lifetime_tokens)
+                self.observed_lifetime = lifetime_tokens
 
             self._recover_pending_sync(lifetime_tokens)
 
@@ -221,20 +226,23 @@ class MultiplayerStore:
             self.trade_ledger.recover(
                 _now_ms(), lambda value: self.finish_trade(value, lifetime_tokens))
             self._sync_reservations()
-            self.observed_lifetime = max(self.observed_lifetime, lifetime_tokens)
+            # For an existing ledger the first capture_refresh must see
+            # usage accrued while the app was closed.
             self._take_snapshot()
             self.persist()
 
     def _recover_pending_sync(self, lifetime_tokens: int) -> None:
-        """Finish a READY/COMMITTED merge, but never apply an unapproved preview."""
+        """Only a committed journal proves both users approved this result."""
         if not self.pending_sync_journal:
             return
         journal = SyncJournal.from_canonical(self.pending_sync_journal)
         if journal is None:
             raise MultiplayerStateError("The pending sync journal is unreadable.")
-        if journal.stage == "preview":
+        if journal.stage in ("preview", "ready"):
             self.pending_sync_journal = None
             return
+        if journal.stage != "committed" or journal.profile_id != self.identity.profile_id:
+            raise MultiplayerStateError("The pending sync journal belongs to a different profile.")
         recovered = EventLedger()
         recovered.insert_many(journal.merged_events)
         recovered.watermarks = recovered.watermarks.merged(journal.peer_watermarks)
@@ -282,6 +290,11 @@ class MultiplayerStore:
                                    payloads.pokemon_graduated(
                                        mon.id, mon.final_species_id,
                                        mon.caught_at_ms or now))
+        if payload.active:
+            self.ledger.append(profile, device, now, ev.POKEMON_PROGRESSED,
+                               payloads.pokemon_progressed(
+                                   payload.active.pokemon_id, 0,
+                                   self.game.companion.stage, payload.active.stage_progress_ppm))
         for item, count in (("rare_candy", payload.inventory.rare_candy),
                             ("mint", payload.inventory.mint),
                             ("shiny_charm", payload.inventory.shiny_charm)):
@@ -368,6 +381,12 @@ class MultiplayerStore:
     # ---- actions which must enter the event ledger --------------------
 
     def buy(self, item: str, lifetime_tokens: int) -> str:
+        with self._lock:
+            if item.startswith("egg") and self.game.companion.uuid in self.trade_ledger.reserved_pokemon:
+                return "This companion is reserved for a trade."
+            return self._buy(item, lifetime_tokens)
+
+    def _buy(self, item: str, lifetime_tokens: int) -> str:
         before_spent = self.game.spent
         active_before = self.game.companion.uuid
         result = self.game.buy(item, lifetime_tokens)
@@ -392,6 +411,10 @@ class MultiplayerStore:
         return result
 
     def use_item(self, item: str, lifetime_tokens: int) -> str | None:
+        with self._lock:
+            return self._use_item(item, lifetime_tokens)
+
+    def _use_item(self, item: str, lifetime_tokens: int) -> str | None:
         fn = self.game.use_candy if item == "rare_candy" else self.game.use_mint
         before = (self.game.candies, self.game.mints, self.game.shiny_charms)
         before_bonus = int(self.game.companion.bonus)
@@ -492,41 +515,57 @@ class MultiplayerStore:
             incoming, lifetime_tokens, self.game.started_at or
             datetime.now(timezone.utc).isoformat())
         native["collection"] = [m.stored() for m in incoming.payload.collection]
-        if incoming.payload.active:
-            native["companion"]["uuid"] = incoming.payload.active.pokemon_id
-        native["companion"]["original_trainer"] = (
-            next((m.original_trainer_id for m in incoming.payload.collection
-                  if incoming.payload.active and m.id == incoming.payload.active.pokemon_id),
-                 incoming.payload.identity.trainer_id) or "")
-        native["companion"]["original_platform"] = incoming.source_platform
+        self._preserve_native_fields(native, incoming.payload)
         preview = incoming.preview(self._species_name)
         return ImportPlan(incoming, native, preview,
                           list(incoming.conversion_notes) + notes)
 
+    def _preserve_native_fields(self, native: dict, payload: Payload) -> None:
+        # Reward windows are local. Clearing them would pay out the same
+        # completed window again after every import or sync.
+        native["credited_blocks"] = list(self.game.credited_blocks)
+        if payload.active:
+            mon = next(p for p in payload.collection if p.id == payload.active.pokemon_id)
+            native["companion"].update(
+                uuid=mon.id, original_trainer=mon.original_trainer_id or payload.identity.trainer_id,
+                original_platform=mon.original_platform)
+
     def apply_import(self, plan: ImportPlan, lifetime_tokens: int) -> None:
         with self._lock:
+            previous = self.game.native_state()
+            previous_store = vars(self).copy()
             self._backup("pre-import")
-            old_trust = self.trust
-            self.identity = self.identity.adopting_profile(plan.portable.payload.identity)
-            # Persistent authorisation is profile-scoped. A different imported
-            # profile must pair again, but the device private key stays local.
-            if any(peer.profile_id != self.identity.profile_id
-                   for peer in old_trust.peers.values()):
-                self.trust = TrustStore.from_canonical({
-                    "identityPrivateKeyHex": old_trust.canonical()["identityPrivateKeyHex"],
-                    "peers": [],
-                })
-            self.ledger = plan.portable.payload.ledger
-            self.trade_history = list(plan.portable.payload.trade_history)
-            self.trade_ledger = TradeLedger()
-            self.trade_ledger.completed_trade_ids.update(
-                record.trade_id for record in self.trade_history)
             self.game.replace_state(plan.native_state)
-            if not self.ledger.events:
-                self._seed_ledger(plan.portable.payload, lifetime_tokens)
-            self.observed_lifetime = lifetime_tokens
-            self._take_snapshot()
-            self.persist()
+            try:
+                self._adopt_import(plan, lifetime_tokens)
+            except Exception:
+                vars(self).update(previous_store)
+                self.game.replace_state(previous)
+                raise
+
+    def _adopt_import(self, plan: ImportPlan, lifetime_tokens: int) -> None:
+        old_trust = self.trust
+        self.identity = self.identity.adopting_profile(plan.portable.payload.identity)
+        # Persistent authorisation is profile-scoped. A different imported
+        # profile must pair again, but the device private key stays local.
+        if any(peer.profile_id != self.identity.profile_id
+               for peer in old_trust.peers.values()):
+            self.trust = TrustStore.from_canonical({
+                "identityPrivateKeyHex": old_trust.canonical()["identityPrivateKeyHex"],
+                "peers": [],
+            })
+        self.ledger = plan.portable.payload.ledger
+        self.trade_history = list(plan.portable.payload.trade_history)
+        self.trade_ledger = TradeLedger()
+        self.trade_ledger.completed_trade_ids.update(
+            record.trade_id for record in self.trade_history)
+        self.pending_sync_journal = None
+        self.last_sync_notes = []
+        if not self.ledger.events:
+            self._seed_ledger(plan.portable.payload, lifetime_tokens)
+        self.observed_lifetime = lifetime_tokens
+        self._take_snapshot()
+        self.persist()
 
     def _validate_portable(self, save: PortableSave) -> None:
         ids = [mon.id for mon in save.payload.collection]
@@ -601,8 +640,14 @@ class MultiplayerStore:
     # ---- sync projection ---------------------------------------------
 
     def set_pending_sync_journal(self, journal) -> None:
-        self.pending_sync_journal = journal.canonical() if journal else None
-        self.persist()
+        with self._lock:
+            if journal and journal.stage in ("ready", "committed"):
+                included = {event.event_id for event in journal.merged_events}
+                if not self.ledger.events.keys() <= included:
+                    raise MultiplayerStateError(
+                        "Local progress changed during sync. Reconnect for a fresh preview.")
+            self.pending_sync_journal = journal.canonical() if journal else None
+            self.persist()
 
     def apply_reconciled(self, state: reconciler.GameState, ledger: EventLedger,
                          lifetime_tokens: int) -> None:
@@ -629,8 +674,11 @@ class MultiplayerStore:
                 portable, lifetime_tokens, self.game.started_at or
                 datetime.now(timezone.utc).isoformat())
             native["collection"] = [mon.stored() for mon in payload.collection]
-            if payload.active:
-                native["companion"]["uuid"] = payload.active.pokemon_id
+            self._preserve_native_fields(native, payload)
+            if not payload.active and not self.game.companion.hatched:
+                # The v1 ledger does not encode egg progress. Reapplying an
+                # otherwise unchanged sync must not reset the local incubator.
+                native["companion"] = self.game.companion.to_dict()
             if state.pending_recovery_xp:
                 native["companion"]["bonus"] = int(
                     native["companion"].get("bonus") or 0) + state.pending_recovery_xp

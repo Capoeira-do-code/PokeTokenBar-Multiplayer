@@ -232,24 +232,33 @@ class Game:
         immediately; no process restart is required.
         """
         with self._lock:
-            self.companion = Companion.from_dict(data.get("companion", {}))
-            self.pokedex = {int(k): v for k, v in (data.get("pokedex") or {}).items()}
-            self.catch_log = list(data.get("catch_log") or [])
-            self.collection = {
-                str(row.get("id")): dict(row) for row in (data.get("collection") or [])
-                if isinstance(row, dict) and row.get("id")
-            }
-            self.collection_migrated = True
-            self.candies = max(0, int(data.get("candies") or 0))
-            self.mints = max(0, int(data.get("mints") or 0))
-            self.shiny_charms = max(0, int(data.get("shiny_charms") or 0))
-            self.spent = max(0, int(data.get("spent") or 0))
-            self.trade_credits = int(data.get("trade_credits") or 0)
-            self.currency_anchor = int(data.get("currency_anchor") or 0)
-            self.started_at = str(data.get("started_at") or self.started_at)
-            self.credited_blocks = list(data.get("credited_blocks") or [])[-500:]
-            self.initialized = True
-            self._write_atomic(self.native_state())
+            # Build a candidate first. Conversion errors or an atomic-write
+            # failure must leave the running game on the same save as disk.
+            candidate = Game(self.dex, self.path)
+            candidate._load_replacement(data, self.started_at)
+            self._write_atomic(candidate.native_state())
+            for key, value in vars(candidate).items():
+                if key not in {"dex", "path", "rng", "_lock"}:
+                    setattr(self, key, value)
+
+    def _load_replacement(self, data: dict, started_at: str) -> None:
+        self.companion = Companion.from_dict(data.get("companion", {}))
+        self.pokedex = {int(k): v for k, v in (data.get("pokedex") or {}).items()}
+        self.catch_log = list(data.get("catch_log") or [])
+        self.collection = {
+            str(row.get("id")): dict(row) for row in (data.get("collection") or [])
+            if isinstance(row, dict) and row.get("id")
+        }
+        self.collection_migrated = True
+        self.candies = max(0, int(data.get("candies") or 0))
+        self.mints = max(0, int(data.get("mints") or 0))
+        self.shiny_charms = max(0, int(data.get("shiny_charms") or 0))
+        self.spent = max(0, int(data.get("spent") or 0))
+        self.trade_credits = int(data.get("trade_credits") or 0)
+        self.currency_anchor = int(data.get("currency_anchor") or 0)
+        self.started_at = str(data.get("started_at") or started_at)
+        self.credited_blocks = list(data.get("credited_blocks") or [])[-500:]
+        self.initialized = True
 
     def _write_atomic(self, payload: dict) -> None:
         """Flush a complete save, then publish it with one atomic replace."""
